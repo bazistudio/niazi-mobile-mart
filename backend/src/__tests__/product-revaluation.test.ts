@@ -32,22 +32,13 @@ import {
   completeSale,
   getSaleLines,
 } from '../repositories/sale.repo.js';
+import { loadAndEnforceTestEnvironment } from './test-db-guard.js';
 
-// ─── Environment bootstrap ────────────────────────────────────────────────────
+// ─── Environment bootstrap (strictly guarded — never reads backend/.env) ─────
 
-const envPath = path.join(process.cwd(), '.env');
-if (fs.existsSync(envPath) && !process.env['DATABASE_URL']) {
-  const lines = fs.readFileSync(envPath, 'utf8').split('\n');
-  for (const line of lines) {
-    const m = line.match(/^DATABASE_URL\s*=\s*(.+)$/);
-    if (m) process.env['DATABASE_URL'] = m[1].trim().replace(/^["']|["']$/g, '');
-  }
-}
+const DATABASE_URL = loadAndEnforceTestEnvironment();
 
-const DATABASE_URL = process.env['DATABASE_URL'];
-const SKIP_DB = !DATABASE_URL;
-
-describe('FIX 02 — Product Edit Average-Cost Revaluation Suite', { skip: SKIP_DB ? 'DATABASE_URL not set' : false }, () => {
+describe('FIX 02 — Product Edit Average-Cost Revaluation Suite', () => {
   let pool: Pool;
   const createdProductIds: string[] = [];
   const createdSaleIds: string[] = [];
@@ -55,7 +46,7 @@ describe('FIX 02 — Product Edit Average-Cost Revaluation Suite', { skip: SKIP_
   const testTypeId = uuidv4();
 
   before(async () => {
-    pool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
+    pool = new Pool({ connectionString: DATABASE_URL });
     const now = new Date().toISOString();
     await pool.query(
       `INSERT INTO product_types (id, name, code, is_active, created_at, updated_at)

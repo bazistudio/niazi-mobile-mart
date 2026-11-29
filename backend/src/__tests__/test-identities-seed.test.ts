@@ -23,14 +23,9 @@ import {
   CANONICAL_TEST_SPECS,
   APPROVED_TEST_DATABASES,
 } from '../seeds/test_identities.seed.js';
+import { loadAndEnforceTestEnvironment } from './test-db-guard.js';
 
-const TEST_DB_URL = process.env['TEST_DATABASE_URL'] ?? process.env['DATABASE_URL'] ?? '';
-
-// Ensure safety: never execute tests against non-local host
-if (!TEST_DB_URL.includes('localhost') && !TEST_DB_URL.includes('127.0.0.1')) {
-  console.error('[BLOCKED] DATABASE_URL is not local. Refusing to run tests.');
-  process.exit(1);
-}
+const TEST_DB_URL = loadAndEnforceTestEnvironment();
 
 describe('Test Account Seed Safety & Verification Suite', () => {
   let pool: Pool;

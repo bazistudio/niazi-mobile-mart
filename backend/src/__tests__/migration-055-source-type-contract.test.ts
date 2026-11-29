@@ -165,17 +165,22 @@ describe('Migration 055 — Runner discoverability', () => {
     );
   });
 
-  test('B6: 055 is the highest version in the current inventory', () => {
+  test('B6: 055 precedes 056 and 056 is the highest version in the current inventory', () => {
     const allFiles = fs.readdirSync(MIGRATIONS_DIR)
       .filter(f => f.endsWith('.sql'))
       .sort();
 
     const filtered = filterMigrationFiles(allFiles);
+    const idx055 = filtered.indexOf('055_repair_parts_source_type.sql');
+    const idx056 = filtered.indexOf('056_reconcile_cash_movement_types.sql');
+    assert.ok(idx055 !== -1, '055_repair_parts_source_type.sql must exist in inventory');
+    assert.ok(idx056 !== -1, '056_reconcile_cash_movement_types.sql must exist in inventory');
+    assert.ok(idx055 < idx056, '055_repair_parts_source_type.sql must be ordered before 056_reconcile_cash_movement_types.sql');
     const last = filtered[filtered.length - 1];
     assert.strictEqual(
       last,
-      '055_repair_parts_source_type.sql',
-      '055 must be the last (highest) migration in the current inventory'
+      '056_reconcile_cash_movement_types.sql',
+      '056 must be the last (highest) migration in the current inventory'
     );
   });
 });

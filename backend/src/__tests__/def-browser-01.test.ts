@@ -69,29 +69,10 @@ for (const p of pubCandidates) {
   }
 }
 
-// Read test DB URL
-const envPath = path.join(process.cwd(), '.env');
-const backendEnvPath = path.join(process.cwd(), 'backend', '.env');
-const targetEnv = fs.existsSync(backendEnvPath) ? backendEnvPath : envPath;
-if (fs.existsSync(targetEnv)) {
-  const envContent = fs.readFileSync(targetEnv, 'utf8');
-  for (const line of envContent.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('DATABASE_URL=')) {
-      const val = trimmed.substring('DATABASE_URL='.length).trim();
-      process.env['DATABASE_URL'] = val;
-    }
-  }
-}
+// Strictly guarded test DB target (never reads backend/.env)
+import { loadAndEnforceTestEnvironment } from './test-db-guard.js';
 
-const rawUrl = process.env['TEST_DATABASE_URL'] || process.env['DATABASE_URL'] || '';
-const TEST_DB_URL = rawUrl.replace('/niazi_mobile_mart?', '/niazi_local_test?');
-
-// STRICT SAFETY: never run against production or operational DB
-if (!TEST_DB_URL.includes('niazi_local_test')) {
-  console.error('[SAFETY ERROR] TEST_DB_URL must target niazi_local_test. Current:', TEST_DB_URL);
-  process.exit(1);
-}
+const TEST_DB_URL = loadAndEnforceTestEnvironment();
 
 describe('DEF-BROWSER-01: Terminal PIN Unlock & Password Separation Suite', () => {
   let pool: Pool;

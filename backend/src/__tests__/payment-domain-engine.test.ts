@@ -170,37 +170,32 @@ describe('Shared Payment Domain Engine — Unit Test Suite', () => {
     assert.equal(res.cashToDrawer, 5000);
   });
 
-  it('Scenario 8: Excess Digital Settling Previous Debit (Registered)', () => {
-    const res = calculatePaymentAllocation({
-      invoiceTotal: 2600,
-      tenders: [{ method: 'CARD', amount: 5000 }],
-      customerId: 'cust-1',
-      previousCustomerBalance: 45600,
-      customerCreditLimit: 100000,
-    });
-
-    assert.equal(res.tenderAppliedToInvoice, 2600);
-    assert.equal(res.previousBalanceSettled, 2400);
-    assert.equal(res.customerAdvanceCreated, 0);
-    assert.equal(res.projectedCustomerBalance, 43200);
-    assert.equal(res.cashToDrawer, 0);
+  it('Scenario 8: Excess Digital Settling Previous Debit (Registered) is prohibited (Policy 4.3)', () => {
+    assert.throws(
+      () =>
+        calculatePaymentAllocation({
+          invoiceTotal: 2600,
+          tenders: [{ method: 'CARD', amount: 5000 }],
+          customerId: 'cust-1',
+          previousCustomerBalance: 45600,
+          customerCreditLimit: 100000,
+        }),
+      (err: any) => err?.code === 'DIGITAL_OVERPAYMENT_PROHIBITED' && err?.statusCode === 400
+    );
   });
 
-  it('Scenario 9: Excess Digital Creating Customer Advance (Registered)', () => {
-    const res = calculatePaymentAllocation({
-      invoiceTotal: 2600,
-      tenders: [{ method: 'CARD', amount: 5000 }],
-      customerId: 'cust-1',
-      previousCustomerBalance: 0,
-      customerCreditLimit: 100000,
-    });
-
-    assert.equal(res.tenderAppliedToInvoice, 2600);
-    assert.equal(res.previousBalanceSettled, 0);
-    assert.equal(res.customerAdvanceCreated, 2400);
-    assert.equal(res.projectedCustomerBalance, -2400);
-    assert.equal(res.remainingAdvanceBalance, 2400);
-    assert.equal(res.cashToDrawer, 0);
+  it('Scenario 9: Excess Digital Creating Customer Advance (Registered) is prohibited (Policy 4.3)', () => {
+    assert.throws(
+      () =>
+        calculatePaymentAllocation({
+          invoiceTotal: 2600,
+          tenders: [{ method: 'CARD', amount: 5000 }],
+          customerId: 'cust-1',
+          previousCustomerBalance: 0,
+          customerCreditLimit: 100000,
+        }),
+      (err: any) => err?.code === 'DIGITAL_OVERPAYMENT_PROHIBITED' && err?.statusCode === 400
+    );
   });
 
   it('Scenario 10: Existing Advance Fully Covering Invoice (Registered)', () => {

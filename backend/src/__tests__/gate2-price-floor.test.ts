@@ -196,6 +196,14 @@ function makeRepairJobPool(opts: {
       // Advisory lock
       if (sql.includes('pg_advisory_xact_lock')) return { rows: [] };
 
+      // Branch-organization ownership check (resolveAuditBranchId)
+      if (sql.includes('FROM branches') && sql.includes('organization_id')) {
+        if (params?.[0] === 'branch-uuid-001' && params?.[1] === 'niazi-org') {
+          return { rows: [{ id: 'branch-uuid-001' }] };
+        }
+        return { rows: [] };
+      }
+
       // Sequence for job_id
       if (sql.includes('nextval')) return { rows: [{ seq: 1 }] };
 
@@ -371,6 +379,14 @@ function makeCompleteRepairJobPool(opts: {
       // Advisory lock
       if (sql.includes('hashtext') || sql.includes('pg_advisory_xact_lock')) {
         return { rows: [{ h: 12345 }] };
+      }
+
+      // Branch-organization ownership check (resolveAuditBranchId)
+      if (sql.includes('FROM branches') && sql.includes('organization_id')) {
+        if (params?.[0] === 'branch-uuid-001' && params?.[1] === 'niazi-org') {
+          return { rows: [{ id: 'branch-uuid-001' }] };
+        }
+        return { rows: [] };
       }
 
       // Job select FOR UPDATE

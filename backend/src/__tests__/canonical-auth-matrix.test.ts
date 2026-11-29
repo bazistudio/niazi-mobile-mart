@@ -28,6 +28,7 @@ import { createSaleRouter } from '../routes/sale.routes.js';
 import { createCashRouter } from '../routes/cash.routes.js';
 import { createProductRouter } from '../routes/product.routes.js';
 import { issueToken } from '../services/jwt.service.js';
+import { loadAndEnforceTestEnvironment } from './test-db-guard.js';
 import { isOrgAdmin, isBranchAdmin, isAdmin, canAccessBranch, authorizePermission, NIAZI_ORGANIZATION_ID } from '../auth.js';
 
 // Setup JWT keys from disk if not already in process.env
@@ -56,25 +57,8 @@ for (const p of pubCandidates) {
   }
 }
 
-const envPath = path.join(process.cwd(), '.env');
-if (fs.existsSync(envPath) && !process.env['DATABASE_URL']) {
-  const envContent = fs.readFileSync(envPath, 'utf8');
-  for (const line of envContent.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('DATABASE_URL=')) {
-      process.env['DATABASE_URL'] = trimmed.substring('DATABASE_URL='.length).trim();
-      break;
-    }
-  }
-}
-
-const TEST_DB_URL = process.env['TEST_DATABASE_URL'] ?? process.env['DATABASE_URL'] ?? '';
-
-// Ensure test safety: never run against production
-if (!TEST_DB_URL.includes('localhost') && !TEST_DB_URL.includes('127.0.0.1')) {
-  console.error('[BLOCKED] DATABASE_URL is not local. Refusing to run tests.');
-  process.exit(1);
-}
+// Strictly guarded test DB target (never reads backend/.env)
+const TEST_DB_URL = loadAndEnforceTestEnvironment();
 
 describe('Phase 2 — Canonical Authorization Matrix Suite', () => {
   let pool: Pool;

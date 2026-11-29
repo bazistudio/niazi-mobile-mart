@@ -140,7 +140,7 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
     assert.strictEqual(canViewProductCost(accountantIdentity), true);
   });
 
-  it('strictly scrubs purchase_price and average_cost for SALESMAN', () => {
+  it('allows purchase_price and average_cost for SALESMAN while keeping PUBLIC_USER blocked', () => {
     const salesmanIdentity: RequestIdentity = {
       user_id: 'usr-salesman',
       username: 'salesman1',
@@ -161,18 +161,29 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       authenticated_at_ms: Date.now(),
     };
 
-    assert.strictEqual(canViewProductCost(salesmanIdentity), false);
-    const sanitized = sanitizeProductCost(sampleProducts[0], false);
-    assert.strictEqual(sanitized.purchase_price, 0);
-    assert.strictEqual(sanitized.average_cost, 0);
-    assert.strictEqual(sanitized.id, 'prod-001');
-    assert.strictEqual(sanitized.name, 'Sample OLED Display');
-    assert.strictEqual(sanitized.sale_price, 5000);
-    assert.strictEqual(sanitized.stock, 10);
-    assert.strictEqual(sanitized.sku, 'DISP-OLED-01');
+    assert.strictEqual(canViewProductCost(salesmanIdentity), true);
+    const preserved = sanitizeProductCost(sampleProducts[0], true);
+    assert.strictEqual(preserved.purchase_price, 3200);
+    assert.strictEqual(preserved.average_cost, 3150);
+    assert.strictEqual(preserved.id, 'prod-001');
+    assert.strictEqual(preserved.name, 'Sample OLED Display');
+    assert.strictEqual(preserved.sale_price, 5000);
+    assert.strictEqual(preserved.stock, 10);
+    assert.strictEqual(preserved.sku, 'DISP-OLED-01');
+
+    const publicIdentity: RequestIdentity = {
+      ...salesmanIdentity,
+      user_id: 'usr-public',
+      username: 'public1',
+      role: 'PUBLIC_USER',
+    };
+    assert.strictEqual(canViewProductCost(publicIdentity), false);
+    const scrubbedPublic = sanitizeProductCost(sampleProducts[0], false);
+    assert.strictEqual(scrubbedPublic.purchase_price, 0);
+    assert.strictEqual(scrubbedPublic.average_cost, 0);
   });
 
-  it('strictly scrubs purchase_price and average_cost for CASHIER', () => {
+  it('allows purchase_price and average_cost for CASHIER', () => {
     const cashierIdentity: RequestIdentity = {
       user_id: 'usr-cashier',
       username: 'cashier1',
@@ -193,12 +204,12 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       authenticated_at_ms: Date.now(),
     };
 
-    assert.strictEqual(canViewProductCost(cashierIdentity), false);
-    const sanitized = sanitizeProductCost(sampleProducts[0], false);
-    assert.strictEqual(sanitized.purchase_price, 0);
-    assert.strictEqual(sanitized.average_cost, 0);
-    assert.strictEqual(sanitized.sale_price, 5000);
-    assert.strictEqual(sanitized.name, 'Sample OLED Display');
+    assert.strictEqual(canViewProductCost(cashierIdentity), true);
+    const preserved = sanitizeProductCost(sampleProducts[0], true);
+    assert.strictEqual(preserved.purchase_price, 3200);
+    assert.strictEqual(preserved.average_cost, 3150);
+    assert.strictEqual(preserved.sale_price, 5000);
+    assert.strictEqual(preserved.name, 'Sample OLED Display');
   });
 
   // =========================================================================
@@ -300,7 +311,7 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       }
     });
 
-    it('GET /api/products serializes 0 purchase_price and 0 average_cost for SALESMAN', async () => {
+    it('GET /api/products serializes purchase_price and average_cost for SALESMAN', async () => {
       activeTestIdentity = {
         user_id: 'usr-salesman-1',
         username: 'salesman1',
@@ -338,10 +349,11 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       assert.strictEqual(Array.isArray(json), true);
       assert.strictEqual(json.length, 2);
 
-      // Verify negative assertion: purchase_price and average_cost MUST be 0
+      // Verify positive assertion: SALESMAN retains operational purchase_price and average_cost
       for (const item of json) {
-        assert.strictEqual(item.purchase_price, 0, `Expected purchase_price=0 for ${item.id}`);
-        assert.strictEqual(item.average_cost, 0, `Expected average_cost=0 for ${item.id}`);
+        const expected = sampleProducts.find(p => p.id === item.id)!;
+        assert.strictEqual(item.purchase_price, expected.purchase_price, `Expected purchase_price=${expected.purchase_price} for ${item.id}`);
+        assert.strictEqual(item.average_cost, expected.average_cost, `Expected average_cost=${expected.average_cost} for ${item.id}`);
         // Operational fields MUST remain intact
         assert.ok(item.sale_price > 0, `Expected sale_price > 0 for ${item.id}`);
         assert.ok(item.stock > 0, `Expected stock > 0 for ${item.id}`);
@@ -350,7 +362,7 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       }
     });
 
-    it('GET /api/products/:id serializes 0 purchase_price and 0 average_cost for CASHIER', async () => {
+    it('GET /api/products/:id serializes purchase_price and average_cost for CASHIER', async () => {
       activeTestIdentity = {
         user_id: 'usr-cashier-1',
         username: 'cashier1',
@@ -386,8 +398,8 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       const item = await res.json() as any;
 
       assert.strictEqual(item.id, 'prod-001');
-      assert.strictEqual(item.purchase_price, 0);
-      assert.strictEqual(item.average_cost, 0);
+      assert.strictEqual(item.purchase_price, 3200);
+      assert.strictEqual(item.average_cost, 3150);
       assert.strictEqual(item.sale_price, 5000);
       assert.strictEqual(item.name, 'Sample OLED Display');
     });
@@ -550,6 +562,61 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       assert.strictEqual(res.status, 403);
       const json = await res.json() as any;
       assert.ok(json.error.includes("Access denied: You do not have permission to access page 'products'"));
+    });
+
+    it('preserves read/write separation: SALESMAN and CASHIER cannot mutate product cost via PUT or POST', async () => {
+      activeTestIdentity = {
+        user_id: 'usr-cashier-rw',
+        username: 'cashier1',
+        role: 'CASHIER',
+        organization_id: NIAZI_ORGANIZATION_ID,
+        branch_id: '00000000-0000-0000-0000-000000000002',
+        access_profile: {
+          allowed_pages: ['pos', 'products', 'cash'],
+          allowed_actions: ['pos:sale', 'cash:open', 'cash:close'],
+          limits: {
+            max_discount_percent: 0,
+            can_price_override: false,
+            can_refund: false,
+            can_void_sale: false,
+            can_view_profit: false,
+          },
+        },
+        authenticated_at_ms: Date.now(),
+      };
+
+      const token = issueToken({
+        userId: activeTestIdentity.user_id,
+        username: activeTestIdentity.username,
+        role: activeTestIdentity.role,
+        accessProfile: activeTestIdentity.access_profile as any,
+        branchId: activeTestIdentity.branch_id,
+      });
+
+      const putRes = await fetch(`${baseUrl}/api/products/prod-001`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ purchase_price: 1 }),
+      });
+      assert.strictEqual(putRes.status, 403);
+
+      const postRes = await fetch(`${baseUrl}/api/products`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: 'Unauthorized', sale_price: 100, purchase_price: 50 }),
+      });
+      assert.strictEqual(postRes.status, 403);
+    });
+
+    it('rejects unauthenticated callers with 401 on GET /api/products', async () => {
+      const res = await fetch(`${baseUrl}/api/products`);
+      assert.strictEqual(res.status, 401);
     });
   });
 });

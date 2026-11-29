@@ -86,7 +86,7 @@ describe('Mobile POS Sales Integration Tests (Phase 6)', () => {
       },
       (err: any) => {
         assert(err instanceof MobileSaleRepoError);
-        assert.match(err.message, /Price cannot be negative/);
+        assert.match(err.message, /Price cannot be negative|Price must be a non-negative whole PKR integer/);
         return true;
       }
     );

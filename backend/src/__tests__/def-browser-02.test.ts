@@ -11,29 +11,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { completeSale, getSaleById, getSalePayments } from '../repositories/sale.repo.js';
+import { loadAndEnforceTestEnvironment } from './test-db-guard.js';
 
-// Setup test database target
-const envPath = path.join(process.cwd(), '.env');
-const backendEnvPath = path.join(process.cwd(), 'backend', '.env');
-const targetEnv = fs.existsSync(backendEnvPath) ? backendEnvPath : envPath;
-if (fs.existsSync(targetEnv)) {
-  const envContent = fs.readFileSync(targetEnv, 'utf8');
-  for (const line of envContent.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('DATABASE_URL=')) {
-      const val = trimmed.substring('DATABASE_URL='.length).trim();
-      process.env['DATABASE_URL'] = val;
-    }
-  }
-}
-
-const rawUrl = process.env['TEST_DATABASE_URL'] || process.env['DATABASE_URL'] || '';
-const TEST_DB_URL = rawUrl.replace('/niazi_mobile_mart?', '/niazi_local_test?');
-
-if (!TEST_DB_URL.includes('niazi_local_test')) {
-  console.error('[SAFETY ERROR] TEST_DB_URL must target niazi_local_test. Current:', TEST_DB_URL);
-  process.exit(1);
-}
+// Strictly guarded test DB target (never reads backend/.env)
+const TEST_DB_URL = loadAndEnforceTestEnvironment();
 
 describe('DEF-BROWSER-02: Automatic Customer Advance & Credit Financial Acceptance Suite', () => {
   let pool: Pool;

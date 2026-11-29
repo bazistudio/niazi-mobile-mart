@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "dev": "tsc && node dist/server.js",
     "migrate": "tsc && node dist/migrate.js",
+    "test:unit": "node --test dist/__tests__/cma-org-summary.test.js dist/__tests__/concurrency01-repo-invariant.test.js dist/__tests__/dashboard-profit-return.test.js dist/__tests__/defect02a-expense-amount-invariant.test.js dist/__tests__/f01-f03-bigint-safety.test.js dist/__tests__/g4-auth-01.test.js dist/__tests__/gate2-price-floor.test.js dist/__tests__/gate2b1-group2a-price-floor.test.js dist/__tests__/gate3-regression.test.js dist/__tests__/hr-phase2-security-and-attendance.test.js dist/__tests__/migration-055-source-type-contract.test.js dist/__tests__/mobile-inventory.test.js dist/__tests__/mobile-sale-pos.test.js dist/__tests__/payment-domain-engine.test.js dist/__tests__/phase1-auth-remediation.test.js dist/__tests__/product-cost-protection.test.js dist/__tests__/repair-commission.test.js dist/__tests__/sales-analytics-return-accounting.test.js dist/__tests__/sec01-expense-org-boundary.test.js dist/__tests__/voucher-accounting.test.js",
     "test": "node --test dist/__tests__/canonical-auth-matrix.test.js dist/__tests__/branch-checkout-cash-repair.test.js dist/__tests__/customer-ledger-branch.test.js dist/__tests__/test-identities-seed.test.js dist/__tests__/sales-acceptance.test.js dist/__tests__/p0-p1-regression.test.js dist/__tests__/exchange-atomic.test.js"
   },
   "dependencies": {
