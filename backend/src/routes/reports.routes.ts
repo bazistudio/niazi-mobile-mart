@@ -253,7 +253,7 @@ export function createReportsRouter(pool: Pool): Router {
         repair_agg AS (
           SELECT
             COUNT(*)                              AS repair_count,
-            COUNT(*) FILTER (WHERE rj.status IN ('COMPLETED','DELIVERED')) AS repair_completed,
+            COUNT(*) FILTER (WHERE rj.status = 'Delivered') AS repair_completed,
             COALESCE(SUM(rj.estimated_cost), 0)   AS repair_quoted_total
           FROM repair_jobs rj
           WHERE rj.technician_id = $1

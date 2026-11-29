@@ -16,17 +16,17 @@ export interface SaFilters {
 }
 
 function parseDateStart(d: string): string {
-  const p = d.split('-').map(Number);
-  if (p.length === 3 && p.every(n => !isNaN(n))) {
-    return new Date(p[0], p[1] - 1, p[2], 0, 0, 0, 0).toISOString();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const dt = new Date(`${d}T00:00:00.000+05:00`);
+    if (!isNaN(dt.getTime())) return dt.toISOString();
   }
   return d;
 }
 
 function parseDateEnd(d: string): string {
-  const p = d.split('-').map(Number);
-  if (p.length === 3 && p.every(n => !isNaN(n))) {
-    return new Date(p[0], p[1] - 1, p[2], 23, 59, 59, 999).toISOString();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const dt = new Date(`${d}T23:59:59.999+05:00`);
+    if (!isNaN(dt.getTime())) return dt.toISOString();
   }
   return d;
 }
@@ -354,10 +354,9 @@ export async function getProductAnalytics(pool: Pool, f: SaFilters): Promise<SaP
 // ─── Repair profitability ─────────────────────────────────────────────────────
 
 export async function getRepairAnalytics(pool: Pool, f: SaFilters): Promise<SaRepairSummary> {
-  // Gate 4 (G4-FIX-03 / SA-01 / NEW-SA-02): Fix status casing from mixed-case 'Delivered'
-    // to canonical all-caps 'DELIVERED' matching repair_jobs.status CHECK constraint values.
-    // Prior code returned zero rows for completed_jobs when DB stores 'DELIVERED'.
-    let where = "WHERE rj.status = 'DELIVERED'";
+  // Batch R1 (R100-REPAIR-STATUS-CASE-CONSISTENCY): Match repair_jobs_status_check
+  // and completeRepairJobTx(), which store title-case 'Delivered'.
+  let where = "WHERE rj.status = 'Delivered'";
   const params: unknown[] = [];
   let pIdx = 1;
   if (f.branch_id) {
