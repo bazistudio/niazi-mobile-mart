@@ -1979,6 +1979,7 @@ export async function receiveStock(
         product_id: productId,
         quantity:   qRec,
         unit_cost:  cNew,
+        new_sale_price: dto.new_sale_price ?? null,
       }],
       paid_amount:   0,     // No cash payment at stock receive time; pay separately
       payment_method: null,
@@ -2019,6 +2020,7 @@ export async function receiveStock(
       new_quantity:       newQty2,
       new_average_cost:   newWAC,
       new_purchase_price: newPurch,
+      new_sale_price:     Math.round(Number(productRow.rows[0]?.sale_price ?? 0)),
       movement_id:        actualMovementId, // actual stock_movements.id (IN row)
     };
   }

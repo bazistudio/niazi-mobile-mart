@@ -201,6 +201,12 @@ export async function createVoucher(
   const voucherQty = parseWholeRupee(dto.voucher_qty ?? 1, 'voucher_qty', false);
   const lockedPurchasePrice = parseWholeRupee(dto.locked_purchase_price, 'locked_purchase_price', true);
   const voucherSalePrice = parseWholeRupee(dto.voucher_sale_price, 'voucher_sale_price', false);
+  if (lockedPurchasePrice > 0 && voucherSalePrice < lockedPurchasePrice) {
+    throw new VoucherRepoError(
+      `Voucher selling price (Rs. ${voucherSalePrice.toLocaleString()}) cannot be below locked purchase cost (Rs. ${lockedPurchasePrice.toLocaleString()}).`,
+      400
+    );
+  }
 
   let catalogSalePrice: number | null = null;
   if (dto.catalog_sale_price !== undefined && dto.catalog_sale_price !== null) {
@@ -228,6 +234,12 @@ export async function createVoucher(
     const npOpenStock = parseWholeRupee(dto.new_product.open_stock ?? 1, 'new_product.open_stock', true);
     if (npCatalogSale < npPurchase) {
       throw new VoucherRepoError('new_product.catalog_sale_price cannot be less than purchase_price', 400);
+    }
+    if (npPurchase > 0 && voucherSalePrice < npPurchase) {
+      throw new VoucherRepoError(
+        `Voucher selling price (Rs. ${voucherSalePrice.toLocaleString()}) cannot be below new_product purchase_price (Rs. ${npPurchase.toLocaleString()}).`,
+        400
+      );
     }
     newProductPayload = {
       ...dto.new_product,

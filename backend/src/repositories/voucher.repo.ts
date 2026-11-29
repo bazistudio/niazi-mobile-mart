@@ -560,6 +560,18 @@ export async function createVoucherTx(
       throw new VoucherRepoError(`Product '${resolvedProductId}' not found`, 404);
     }
     registeredProduct = pRes.rows[0] ?? null;
+    if (registeredProduct) {
+      const dbPurchase = Math.round(Number(registeredProduct['purchase_price'] ?? 0));
+      const dbAvg = Math.round(Number(registeredProduct['average_cost'] ?? 0));
+      const dbCostBasis = dbPurchase > 0 ? dbPurchase : (dbAvg > 0 ? dbAvg : 0);
+      const authoritativeCost = Math.max(input.locked_purchase_price, dbCostBasis);
+      if (authoritativeCost > 0 && input.voucher_sale_price < authoritativeCost) {
+        throw new VoucherRepoError(
+          `Voucher selling price (Rs. ${input.voucher_sale_price.toLocaleString()}) cannot be below authoritative product cost (Rs. ${authoritativeCost.toLocaleString()}).`,
+          400
+        );
+      }
+    }
   }
 
   // 4. Allocate atomic branch-scoped voucher number
@@ -1084,6 +1096,27 @@ export async function deliverVoucherTx(
   if (voucher.delivered_qty + qtyToDeliver > voucher.voucher_qty) {
     throw new VoucherRepoError(
       `Cannot deliver ${qtyToDeliver} units: only ${voucher.voucher_qty - voucher.delivered_qty} undelivered units remain.`,
+      400
+    );
+  }
+
+  // Price-floor enforcement at delivery: trusted product DB cost takes precedence over locked_purchase_price if higher.
+  let deliveryCostFloor = voucher.locked_purchase_price;
+  if (voucher.product_id) {
+    const pCostRes = await client.query<{ purchase_price: unknown; average_cost: unknown }>(
+      'SELECT purchase_price, average_cost FROM products WHERE id = $1 LIMIT 1',
+      [voucher.product_id]
+    );
+    if (pCostRes.rows.length > 0) {
+      const dbPurchase = Math.round(Number(pCostRes.rows[0]!['purchase_price'] ?? 0));
+      const dbAvg = Math.round(Number(pCostRes.rows[0]!['average_cost'] ?? 0));
+      const dbCostBasis = dbPurchase > 0 ? dbPurchase : (dbAvg > 0 ? dbAvg : 0);
+      deliveryCostFloor = Math.max(deliveryCostFloor, dbCostBasis);
+    }
+  }
+  if (deliveryCostFloor > 0 && voucher.voucher_sale_price < deliveryCostFloor) {
+    throw new VoucherRepoError(
+      `Cannot deliver voucher: selling price (Rs. ${voucher.voucher_sale_price.toLocaleString()}) is below authoritative cost (Rs. ${deliveryCostFloor.toLocaleString()}).`,
       400
     );
   }

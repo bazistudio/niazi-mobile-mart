@@ -1049,6 +1049,38 @@ export async function addRepairPartTx(
     let stockMovementId: string | null = null;
     const productId = dto.product_id?.trim() || null;
 
+    // Gate 2B-1: Repair spare-part price-floor enforcement (equal-to-cost allowed, below-cost blocked, no admin bypass).
+    // Trusted catalog product DB cost takes precedence over untrusted client-supplied dto.cost when product_id is set.
+    const partPrice = Number(dto.price ?? 0);
+    const clientPartCost = Number(dto.cost ?? 0);
+    if (!Number.isFinite(partPrice) || partPrice < 0) {
+      throw new RepairRepoError('Part price cannot be negative', 400);
+    }
+    if (!Number.isFinite(clientPartCost) || clientPartCost < 0) {
+      throw new RepairRepoError('Part cost cannot be negative', 400);
+    }
+    let authoritativePartCost = clientPartCost;
+    if (productId) {
+      const pCostRes = await client.query<{ purchase_price: unknown; average_cost: unknown }>(
+        'SELECT purchase_price, average_cost FROM products WHERE id = $1 LIMIT 1',
+        [productId]
+      );
+      if (pCostRes.rows.length > 0) {
+        const dbPurchase = Number(pCostRes.rows[0]!['purchase_price'] ?? 0);
+        const dbAvg = Number(pCostRes.rows[0]!['average_cost'] ?? 0);
+        const dbCostBasis = dbPurchase > 0 ? dbPurchase : (dbAvg > 0 ? dbAvg : 0);
+        if (dbCostBasis > 0) {
+          authoritativePartCost = dbCostBasis;
+        }
+      }
+    }
+    if (authoritativePartCost > 0 && partPrice < authoritativePartCost) {
+      throw new RepairRepoError(
+        `Repair part selling price (Rs. ${partPrice.toLocaleString()}) cannot be below cost (Rs. ${authoritativePartCost.toLocaleString()}).`,
+        400
+      );
+    }
+
     if (productId && branchId) {
       // ── Acquire stock row lock (deadlock-safe single product here) ──────────
       const stockRes = await client.query(
@@ -1115,7 +1147,7 @@ export async function addRepairPartTx(
         dto.product_name.trim(),
         dto.product_sku?.trim() || '',
         dto.qty,
-        Number(dto.cost ?? 0),
+        authoritativePartCost,
         Number(dto.price ?? 0),
         now,
         stockDeducted, stockMovementId, branchId, sourceType,

@@ -222,6 +222,7 @@ export function buildPurchaseRouter(pool: Pool): Router {
         supplier_id:          req.body.supplier_id,
         branch_id:            branchId,
         lines:                rawLines,
+        discount:             req.body.discount ?? null,
         paid_amount:          req.body.paid_amount ?? 0,
         payment_method:       req.body.payment_method ?? null,
         payment_reference:    req.body.payment_reference ?? null,

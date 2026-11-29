@@ -102,6 +102,7 @@ export interface CompletePurchaseDto {
   supplier_id: string;
   branch_id: string;
   lines: PurchaseLineInputDto[];        // at least 1 line
+  discount?: number | null;             // optional: top-level invoice discount in whole PKR
   paid_amount?: number | null;          // immediate payment (0 = on credit)
   payment_method?: string | null;       // CASH | BANK | EASYPAISA | JAZZCASH | OTHER
   payment_reference?: string | null;
@@ -447,6 +448,15 @@ export async function completePurchase(
       subtotal      += qty * cost;
       totalDiscount += disc;
     }
+    let headerDiscount = 0;
+    if (dto.discount !== undefined && dto.discount !== null) {
+      const parsedDiscount = Number(dto.discount);
+      if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0) {
+        throw new PurchaseRepoError('discount must be a non-negative finite number', 400);
+      }
+      headerDiscount = Math.round(parsedDiscount);
+    }
+    totalDiscount += headerDiscount;
     const totalAmount = Math.max(0, subtotal - totalDiscount);
     const cappedPaid  = Math.min(paidAmount, totalAmount);
     const creditAmount = totalAmount - cappedPaid;
@@ -526,6 +536,12 @@ export async function completePurchase(
       if (line.new_sale_price !== undefined && line.new_sale_price !== null) {
         const sp = Math.round(Number(line.new_sale_price));
         if (sp < 0) throw new PurchaseRepoError('sale_price cannot be negative', 400);
+        if (sp < cNew) {
+          throw new PurchaseRepoError(
+            `Sale price (Rs. ${sp.toLocaleString()}) cannot be below purchase unit cost (Rs. ${cNew.toLocaleString()}).`,
+            400
+          );
+        }
         updatedSalePrice = sp;
       }
 
