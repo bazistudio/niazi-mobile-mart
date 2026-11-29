@@ -266,9 +266,9 @@ export class UsersRepo {
     if (input.status !== undefined) {
       setClauses.push(`status = $${paramIdx++}`);
       params.push(input.status);
-      // Keep is_active in sync
+      // Keep is_active in sync (PostgreSQL INT column: 1 / 0)
       setClauses.push(`is_active = $${paramIdx++}`);
-      params.push(input.status === 'ACTIVE');
+      params.push(input.status === 'ACTIVE' ? 1 : 0);
     }
     if (input.branch_id !== undefined) {
       setClauses.push(`branch_id = $${paramIdx++}`);
@@ -332,7 +332,7 @@ export class UsersRepo {
     const result = await executor.query(
       `UPDATE users
          SET status = 'DISABLED',
-             is_active = false,
+             is_active = 0,
              updated_at = NOW()
        WHERE id = $1
        RETURNING ${RETURNING_SAFE_COLS}`,
@@ -364,7 +364,7 @@ export class UsersRepo {
     const result = await executor.query(
       `UPDATE users
          SET status = 'ACTIVE',
-             is_active = true,
+             is_active = 1,
              updated_at = NOW()
        WHERE id = $1
          AND status = 'PENDING'
@@ -384,7 +384,7 @@ export class UsersRepo {
     const result = await executor.query(
       `UPDATE users
          SET status = 'REJECTED',
-             is_active = false,
+             is_active = 0,
              updated_at = NOW()
        WHERE id = $1
          AND status = 'PENDING'
@@ -415,7 +415,7 @@ export class UsersRepo {
              login_locked_until_ms = NULL,
              updated_at = NOW()
        WHERE id = $1`,
-      [id, newLoginKeyHash, mustChangePassword]
+      [id, newLoginKeyHash, mustChangePassword ? 1 : 0]
     );
     return (result.rowCount ?? 0) > 0;
   }
@@ -471,7 +471,7 @@ export class UsersRepo {
     const result = await executor.query(
       `UPDATE users
          SET status = 'DISABLED',
-             is_active = false,
+             is_active = 0,
              updated_at = NOW()
        WHERE id = $1
          AND status = 'ACTIVE'
@@ -491,7 +491,7 @@ export class UsersRepo {
     const result = await executor.query(
       `UPDATE users
          SET status = 'ACTIVE',
-             is_active = true,
+             is_active = 1,
              updated_at = NOW()
        WHERE id = $1
          AND status = 'DISABLED'

@@ -846,8 +846,8 @@ async function main(): Promise<void> {
     }
   });
 
-  // ── GET /api/inventory — P2/P7/F-12/F-13 fix: add authMiddleware, enforce branch scope ──
-  app.get(['/api/inventory', '/api/v1/inventory', '/api/stock'], authMiddleware, async (req: Request, res: Response) => {
+  // ── GET /api/inventory — P2/P7/F-12/F-13 + AUTH-02 fix: DB-authoritative auth, enforce branch scope ──
+  app.get(['/api/inventory', '/api/v1/inventory', '/api/stock'], buildAuthMiddleware(pool), async (req: Request, res: Response) => {
     try {
       const identity = req.identity as RequestIdentity;
       const callerIsOrgAdmin = isOrgAdmin(identity);
@@ -875,7 +875,7 @@ async function main(): Promise<void> {
   // ── POST /api/inventory/adjust — P2/P3/F-13 fix: require auth + admin-only ────────
   app.post(
     ['/api/inventory/adjust', '/api/v1/inventory/adjust', '/api/stock/adjust'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -952,7 +952,7 @@ async function main(): Promise<void> {
   // ── POST /api/v1/inventory/delta — Phase 7: atomic delta (increase/decrease) ──
   app.post(
     ['/api/inventory/delta', '/api/v1/inventory/delta', '/api/stock/delta'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -1028,7 +1028,7 @@ async function main(): Promise<void> {
   // ── POST /api/v1/inventory/transfer — P4: real stock transfer endpoint ────────
   app.post(
     ['/api/inventory/transfer', '/api/v1/inventory/transfer', '/api/stock/transfer'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -1135,7 +1135,7 @@ async function main(): Promise<void> {
   // ── POST /api/v1/inventory/transfer/batch — Atomic multi-product stock transfer ────────
   app.post(
     ['/api/inventory/transfer/batch', '/api/v1/inventory/transfer/batch', '/api/stock/transfer/batch'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -1241,7 +1241,7 @@ async function main(): Promise<void> {
   // and increments the branch stock. Requires Branch/Org Admin.
   app.post(
     ['/api/inventory/receive', '/api/v1/inventory/receive', '/api/stock/receive'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -1332,7 +1332,7 @@ async function main(): Promise<void> {
   // ── GET /api/v1/inventory/movements — F-08/F-12: stock movement ledger ────────
   app.get(
     ['/api/inventory/movements', '/api/v1/inventory/movements', '/api/stock/movements'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
@@ -1362,7 +1362,7 @@ async function main(): Promise<void> {
   // ── GET /api/v1/inventory/low-stock — F-08/F-12: branch low stock ────────────
   app.get(
     ['/api/inventory/low-stock', '/api/v1/inventory/low-stock', '/api/stock/low-stock'],
-    authMiddleware,
+    buildAuthMiddleware(pool),
     async (req: Request, res: Response) => {
       try {
         const identity = req.identity as RequestIdentity;
