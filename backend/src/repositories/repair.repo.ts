@@ -1682,13 +1682,21 @@ export async function completeRepairJobTx(
       }),
     });
 
-    // ── Completion notifications (non-fatal) ──────────────────────────────────
+    // ── Completion notifications (non-fatal, SAVEPOINT-isolated & org-scoped) ─
     try {
+      await client.query('SAVEPOINT rpr_notif_sp');
       const recipientsRes = await client.query<{ id: string }>(
-        `SELECT id FROM users
-         WHERE (role IN ('ADMIN', 'OWNER', 'SUPER_ADMIN') AND (is_active = 1 OR is_active::text = 'true'))
-            OR (role = 'SHOP_ADMIN' AND branch_id = $1 AND (is_active = 1 OR is_active::text = 'true'))`,
-        [branchId]
+        `SELECT u.id FROM users u
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE (u.is_active = 1 OR u.is_active::text = 'true')
+           AND (
+             (
+               u.role IN ('ADMIN', 'OWNER', 'SUPER_ADMIN')
+               AND (b.organization_id = $2 OR (u.branch_id IS NULL AND $2 = $3))
+             )
+             OR (u.role = 'SHOP_ADMIN' AND u.branch_id = $1 AND b.organization_id = $2)
+           )`,
+        [branchId, organizationId, '00000000-0000-0000-0000-000000000001']
       );
       const deviceLabel = `${job['device_brand']} ${job['device_model']}`;
       const notifTitle = 'Repair Job Completed';
@@ -1704,8 +1712,10 @@ export async function completeRepairJobTx(
            notifTitle, notifMessage, realId, now]
         );
       }
+      await client.query('RELEASE SAVEPOINT rpr_notif_sp');
     } catch {
-      // notifications are best-effort — do not roll back delivery on failure
+      // Roll back only the notification savepoint so main delivery TX remains committable
+      await client.query('ROLLBACK TO SAVEPOINT rpr_notif_sp').catch(() => {});
     }
 
     await client.query('COMMIT');

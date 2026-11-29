@@ -1151,10 +1151,26 @@ export async function deliverVoucherTx(
     customerBalanceAfter = await getCustomerBalanceTx(client, voucher.customer_id);
   }
 
-  // Record delivery event in pos_voucher_deliveries for idempotency, payload fingerprinting and audit trail
+  // Record delivery event in pos_voucher_deliveries for idempotency, payload fingerprinting and audit trail.
+  // Migration 051 created `notes`, whereas 052/053 IF NOT EXISTS DDL referenced `delivery_notes`.
+  // Resolve the active column dynamically so both schema variants succeed (defaults to `notes` for mocks).
+  const delivColRes = await client.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'pos_voucher_deliveries'
+       AND column_name IN ('notes', 'delivery_notes')`
+  );
+  const delivCols = new Set(delivColRes.rows.map((r) => r.column_name));
+  const deliveryNotesColumn = delivCols.has('notes')
+    ? 'notes'
+    : delivCols.has('delivery_notes')
+      ? 'delivery_notes'
+      : 'notes';
+
   await client.query(
     `INSERT INTO pos_voucher_deliveries
-       (id, voucher_id, quantity_delivered, customer_ledger_id, idempotency_key, request_fingerprint, performed_by, notes, created_at)
+       (id, voucher_id, quantity_delivered, customer_ledger_id, idempotency_key, request_fingerprint, performed_by, ${deliveryNotesColumn}, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [
       uuidv4(),

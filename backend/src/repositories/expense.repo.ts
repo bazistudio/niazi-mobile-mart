@@ -644,7 +644,7 @@ export class ExpenseRepo {
          LEFT JOIN users u ON u.id = e.performed_by
          LEFT JOIN branches b ON b.id = e.branch_id
          WHERE e.id = $1
-         FOR UPDATE`,
+         FOR UPDATE OF e`,
         [id]
       );
       const existing = existingResult.rows[0];
@@ -781,7 +781,7 @@ export class ExpenseRepo {
          LEFT JOIN users u ON u.id = e.performed_by
          LEFT JOIN branches b ON b.id = e.branch_id
          WHERE e.id = $1
-         FOR UPDATE`,
+         FOR UPDATE OF e`,
         [id]
       );
       const existing = existingResult.rows[0];

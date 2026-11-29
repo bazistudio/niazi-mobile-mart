@@ -1,3 +1,4 @@
+
 /**
  * Reports HTTP Route Handlers
  */
@@ -206,13 +207,13 @@ export function createReportsRouter(pool: Pool): Router {
           SELECT
             COUNT(DISTINCT s.id)                  AS sale_count,
             COALESCE(SUM(s.total_amount),    0)   AS gross_sales,
-            COALESCE(SUM(s.discount_amount), 0)   AS total_discounts,
+            COALESCE(SUM(s.discount), 0)           AS total_discounts,
             COALESCE(SUM(s.paid_amount),     0)   AS total_collected
           FROM sales s
-          WHERE s.created_by = $1
+          WHERE s.performed_by = $1
             ${effectiveBranchId ? `AND s.branch_id = $2` : ''}
-            ${startDate  ? `AND s.created_at >= $${startIdx}` : ''}
-            ${endDate    ? `AND s.created_at <= $${endIdx}`   : ''}
+            ${startDate ? `AND s.created_at >= $${startIdx}` : ''}
+            ${endDate ? `AND s.created_at <= $${endIdx}` : ''}
         ),
         -- Handset sales attributed via mobile_sale_items (sold_by)
         mobile_agg AS (
@@ -223,42 +224,42 @@ export function createReportsRouter(pool: Pool): Router {
           WHERE msi.sold_by = $1
             AND msi.is_return = FALSE
             ${effectiveBranchId ? `AND msi.branch_id = $2` : ''}
-            ${startDate  ? `AND msi.created_at >= $${startIdx}` : ''}
-            ${endDate    ? `AND msi.created_at <= $${endIdx}`   : ''}
+            ${startDate ? `AND msi.created_at >= $${startIdx}` : ''}
+            ${endDate ? `AND msi.created_at <= $${endIdx}` : ''}
         ),
         -- Sales returns attributed to this user (as return processor)
         returns_agg AS (
           SELECT
             COUNT(*)                              AS return_count,
-            COALESCE(SUM(sr.refund_amount), 0)    AS total_refunds
+            COALESCE(SUM(sr.total_amount), 0)     AS total_refunds
           FROM sales_returns sr
-          WHERE sr.processed_by = $1
+          WHERE sr.performed_by = $1
             ${effectiveBranchId ? `AND sr.branch_id = $2` : ''}
-            ${startDate  ? `AND sr.created_at >= $${startIdx}` : ''}
-            ${endDate    ? `AND sr.created_at <= $${endIdx}`   : ''}
+            ${startDate ? `AND sr.created_at >= $${startIdx}` : ''}
+            ${endDate ? `AND sr.created_at <= $${endIdx}` : ''}
         ),
         -- Cash movements attributed to this user
         cash_agg AS (
           SELECT
             COALESCE(SUM(CASE WHEN cm.movement_type = 'SALE_PAYMENT' THEN cm.amount ELSE 0 END), 0) AS cash_collected,
-            COALESCE(SUM(CASE WHEN cm.movement_type = 'REFUND'       THEN cm.amount ELSE 0 END), 0) AS cash_refunded
+            COALESCE(SUM(CASE WHEN cm.movement_type IN ('RETURN_REFUND', 'EXCHANGE_REFUND') THEN cm.amount ELSE 0 END), 0) AS cash_refunded
           FROM cash_movements cm
-          WHERE cm.created_by = $1
+          WHERE cm.performed_by = $1
             ${effectiveBranchId ? `AND cm.branch_id = $2` : ''}
-            ${startDate  ? `AND cm.created_at >= $${startIdx}` : ''}
-            ${endDate    ? `AND cm.created_at <= $${endIdx}`   : ''}
+            ${startDate ? `AND cm.created_at >= $${startIdx}` : ''}
+            ${endDate ? `AND cm.created_at <= $${endIdx}` : ''}
         ),
         -- Repair jobs attributed to this user (as technician / assigned_to)
         repair_agg AS (
           SELECT
             COUNT(*)                              AS repair_count,
             COUNT(*) FILTER (WHERE rj.status IN ('COMPLETED','DELIVERED')) AS repair_completed,
-            COALESCE(SUM(rj.quoted_price), 0)     AS repair_quoted_total
+            COALESCE(SUM(rj.estimated_cost), 0)   AS repair_quoted_total
           FROM repair_jobs rj
-          WHERE rj.assigned_to = $1
+          WHERE rj.technician_id = $1
             ${effectiveBranchId ? `AND rj.branch_id = $2` : ''}
-            ${startDate  ? `AND rj.created_at >= $${startIdx}` : ''}
-            ${endDate    ? `AND rj.created_at <= $${endIdx}`   : ''}
+            ${startDate ? `AND rj.created_at >= $${startIdx}` : ''}
+            ${endDate ? `AND rj.created_at <= $${endIdx}` : ''}
         )
         SELECT
           sa.sale_count,

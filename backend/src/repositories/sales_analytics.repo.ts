@@ -581,7 +581,7 @@ export async function getMobileAnalytics(pool: Pool, f: SaFilters): Promise<SaMo
 // ─── Reconciliation anomalies ─────────────────────────────────────────────────
 
 export async function getReconciliationAnomalies(pool: Pool, f: SaFilters): Promise<SaAnomaly[]> {
-  const { clause: salesClause, params: salesParams } = buildSalesWhere(f, 1);
+  const { clause: salesClause, params: salesParams } = buildSalesWhere(f, 1, 's');
 
   // Q1: Payment mismatches
   const mismatchQ = `
@@ -608,7 +608,7 @@ export async function getReconciliationAnomalies(pool: Pool, f: SaFilters): Prom
       s.created_at
     FROM sale_lines sl
     JOIN sales s ON sl.sale_id = s.id
-    ${salesClause.replace('WHERE sale_status', 'WHERE s.sale_status')}
+    ${salesClause}
       AND sl.cost_price_snapshot > 0
       AND sl.unit_price < sl.cost_price_snapshot
     ORDER BY s.created_at DESC
@@ -623,7 +623,7 @@ export async function getReconciliationAnomalies(pool: Pool, f: SaFilters): Prom
       s.created_at
     FROM sale_lines sl
     JOIN sales s ON sl.sale_id = s.id
-    ${salesClause.replace('WHERE sale_status', 'WHERE s.sale_status')}
+    ${salesClause}
       AND (sl.cost_price_snapshot IS NULL OR sl.cost_price_snapshot = 0)
     ORDER BY s.created_at DESC
     LIMIT 100
