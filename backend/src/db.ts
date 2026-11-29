@@ -24,3 +24,22 @@ export function getPool(): Pool {
   }
   return _pool;
 }
+
+/**
+ * Gracefully terminates the PostgreSQL connection pool.
+ * Idempotent: safe to call multiple times.
+ */
+export async function closePool(): Promise<void> {
+  if (_pool) {
+    const poolToClose = _pool;
+    _pool = null;
+    try {
+      await poolToClose.end();
+      console.log('[db] PostgreSQL connection pool closed cleanly.');
+    } catch (err: any) {
+      console.error('[db] Error closing PostgreSQL connection pool:', err?.message || err);
+      throw err;
+    }
+  }
+}
+

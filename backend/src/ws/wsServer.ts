@@ -42,6 +42,9 @@ function getAllowedOrigins(): Set<string> | null {
   );
 }
 
+let activeWss: WebSocketServer | null = null;
+let activeHeartbeat: NodeJS.Timeout | null = null;
+
 export function initWsServer(httpServer: http.Server): void {
   const allowedOrigins = getAllowedOrigins();
 
@@ -68,10 +71,12 @@ export function initWsServer(httpServer: http.Server): void {
     },
   });
 
+  activeWss = wss;
+
   console.log('[wsServer] WebSocket server initialized on path /ws');
 
   // Heartbeat interval — runs for all connections
-  const heartbeatInterval = setInterval(() => {
+  activeHeartbeat = setInterval(() => {
     const now = Date.now();
     wss.clients.forEach((ws) => {
       const client = (ws as any).__nmmClient as WsClient | undefined;
@@ -90,7 +95,10 @@ export function initWsServer(httpServer: http.Server): void {
   }, PING_INTERVAL_MS);
 
   wss.on('close', () => {
-    clearInterval(heartbeatInterval);
+    if (activeHeartbeat) {
+      clearInterval(activeHeartbeat);
+      activeHeartbeat = null;
+    }
   });
 
   wss.on('connection', (ws: WebSocket) => {
@@ -179,3 +187,71 @@ export function initWsServer(httpServer: http.Server): void {
     });
   });
 }
+
+/**
+ * Gracefully shuts down the WebSocket server:
+ * 1. Clears periodic heartbeat timer.
+ * 2. Closes connected clients with code 1001 (Going Away).
+ * 3. Forcefully terminates any sockets that do not close within timeout.
+ * 4. Closes the WebSocketServer instance.
+ */
+export async function closeWsServer(graceTimeoutMs: number = 2_000): Promise<void> {
+  if (activeHeartbeat) {
+    clearInterval(activeHeartbeat);
+    activeHeartbeat = null;
+  }
+
+  if (!activeWss) {
+    return;
+  }
+
+  const wss = activeWss;
+  activeWss = null;
+
+  return new Promise<void>((resolve) => {
+    let closed = false;
+
+    const timer = setTimeout(() => {
+      if (!closed) {
+        console.warn('[wsServer] Grace period expired, terminating remaining WebSocket clients.');
+        wss.clients.forEach((ws) => {
+          try {
+            ws.terminate();
+          } catch {}
+        });
+        wss.close(() => {
+          closed = true;
+          resolve();
+        });
+      }
+    }, graceTimeoutMs);
+
+    wss.clients.forEach((ws) => {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1001, 'Server shutting down');
+        } else {
+          ws.terminate();
+        }
+      } catch {
+        try {
+          ws.terminate();
+        } catch {}
+      }
+    });
+
+    wss.close((err) => {
+      clearTimeout(timer);
+      if (!closed) {
+        closed = true;
+        if (err) {
+          console.error('[wsServer] Error closing WebSocket server:', err.message);
+        } else {
+          console.log('[wsServer] WebSocket server closed cleanly.');
+        }
+        resolve();
+      }
+    });
+  });
+}
+

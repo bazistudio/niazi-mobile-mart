@@ -40,7 +40,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
-import { getPool } from './db';
+import { getPool, closePool } from './db';
 import { createProductRouter } from './routes/product.routes';
 import { createSaleRouter } from './routes/sale.routes';
 import { createCustomerRouter, createCustomerV1Router } from './routes/customer.routes';
@@ -97,8 +97,8 @@ import {
 import { transferStock, transferStockBatch, StockTransferRepoError } from './repositories/stock_transfer.repo';
 import { authMiddleware, buildAuthMiddleware, buildActiveUserMiddleware, isAdmin, isOrgAdmin, isBranchAdmin, canAccessBranch, RequestIdentity, CENTRAL_WAREHOUSE_ID } from './auth';
 import { writeChangeLogEntry } from './repositories/change_log.repo';
-import { initWsServer } from './ws/wsServer';
-import { startPgListener } from './ws/pgListener';
+import { initWsServer, closeWsServer } from './ws/wsServer';
+import { startPgListener, stopPgListener } from './ws/pgListener';
 
 // --- (Main server function continues) ---
 
@@ -363,12 +363,26 @@ async function main(): Promise<void> {
   // -------------------------------------------------------------------------
   // HR & Payroll routes — TypeScript Online Authority
   // -------------------------------------------------------------------------
-    // Periodic background absence backfill runner (every 60 minutes, background, non-blocking)
-  setInterval(() => {
-    backfillMissingAbsences(pool, 3).catch(err => {
+  // Periodic background absence backfill runner (every 60 minutes, background, non-blocking)
+  let isAbsenceBackfillRunning = false;
+  let isShuttingDown = false;
+
+  const runAbsenceBackfillSafe = async () => {
+    if (isShuttingDown || isAbsenceBackfillRunning) return;
+    isAbsenceBackfillRunning = true;
+    try {
+      await backfillMissingAbsences(pool, 3);
+    } catch (err) {
       console.error('[absence.runner] Periodic absence check error:', err);
-    });
+    } finally {
+      isAbsenceBackfillRunning = false;
+    }
+  };
+
+  const absenceTimer: NodeJS.Timeout = setInterval(() => {
+    runAbsenceBackfillSafe().catch(() => {});
   }, 60 * 60 * 1000);
+
   const hrRouter = buildHrRouter(pool);
   app.use('/api/hr', hrRouter);
   app.use('/api/v1/hr', hrRouter);
@@ -1420,6 +1434,98 @@ async function main(): Promise<void> {
   } else {
     console.warn('[server] DATABASE_URL not set — real-time WebSocket events disabled');
   }
+
+  // Graceful shutdown handler implementation
+  let shutdownPromise: Promise<void> | null = null;
+
+  const performGracefulShutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    console.log(`[server] Received ${signal}. Starting bounded graceful shutdown...`);
+    isShuttingDown = true;
+
+    shutdownPromise = (async () => {
+      const SHUTDOWN_TIMEOUT_MS = 10_000;
+      const shutdownTimer = setTimeout(() => {
+        console.error(`[server] Graceful shutdown timed out after ${SHUTDOWN_TIMEOUT_MS}ms. Forcing process exit.`);
+        process.exit(1);
+      }, SHUTDOWN_TIMEOUT_MS);
+      shutdownTimer.unref();
+
+      // 1. Clear recurring background timers
+      try {
+        clearInterval(absenceTimer);
+        console.log('[server] Background timers cleared.');
+      } catch (err: any) {
+        console.error('[server] Error clearing background timers:', err?.message || err);
+      }
+
+      // Wait up to 2 seconds for in-flight absence backfill to complete if active
+      const backfillWaitStart = Date.now();
+      while (isAbsenceBackfillRunning && Date.now() - backfillWaitStart < 2_000) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      // 2. Stop accepting new HTTP connections and close existing HTTP server
+      try {
+        await new Promise<void>((resolve) => {
+          httpServer.close((err) => {
+            if (err) {
+              console.error('[server] Error closing HTTP server:', err.message);
+            } else {
+              console.log('[server] HTTP server stopped accepting connections.');
+            }
+            resolve();
+          });
+        });
+      } catch (err: any) {
+        console.error('[server] Unexpected error closing HTTP server:', err?.message || err);
+      }
+
+      // 3. Gracefully close WebSocket server and connected clients
+      try {
+        await closeWsServer(2_000);
+      } catch (err: any) {
+        console.error('[server] Error during WebSocket server shutdown:', err?.message || err);
+      }
+
+      // 4. Stop dedicated PostgreSQL LISTEN/NOTIFY listener client
+      try {
+        await stopPgListener();
+        console.log('[server] PostgreSQL notification listener stopped.');
+      } catch (err: any) {
+        console.error('[server] Error stopping PostgreSQL notification listener:', err?.message || err);
+      }
+
+      // 5. Close shared PostgreSQL connection pool
+      try {
+        await closePool();
+      } catch (err: any) {
+        console.error('[server] Error closing database pool:', err?.message || err);
+      }
+
+      clearTimeout(shutdownTimer);
+      console.log('[server] Graceful shutdown completed cleanly.');
+    })();
+
+    return shutdownPromise;
+  };
+
+  const onSignal = (signal: string) => {
+    performGracefulShutdown(signal)
+      .then(() => {
+        process.exit(0);
+      })
+      .catch((err) => {
+        console.error('[server] Fatal error during graceful shutdown:', err);
+        process.exit(1);
+      });
+  };
+
+  process.once('SIGTERM', () => onSignal('SIGTERM'));
+  process.once('SIGINT', () => onSignal('SIGINT'));
 }
 
 main().catch((err) => {
