@@ -16,11 +16,19 @@ export function escapeHtml(str: unknown): string {
 }
 
 /**
+ * Canonical 4-line Urdu return & warranty policy for Product Sale Invoice (Type 1)
+ */
+export const DEFAULT_PRODUCT_SALE_URDU_POLICY = `پینل کی صرف کاونٹر چیک وارنٹی ہے۔
+کسی بھی واپسی یا تبدیلی کے لئے موبائل بورڈ لانا لازمی ہے۔
+بغیر ڈسپلے چیک کئے واپسی یا تبدیلی ممکن نہیں۔
+واپسی یا تبدیلی ۲۴ گھنٹے کے اندر ممکن ہے۔بصورت دیگر بحث سے گریز کریں۔`;
+
+/**
  * RTL / Urdu rendering helpers (Task 5.2)
  * Wraps text containing Arabic/Urdu characters in RTL-aware markup.
  * Uses system Nastaliq/Naskh fonts — no external CDN needed.
  */
-const RTL_FONT_STACK = '"Jameel Noori Nastaleeq", "Noto Nastaliq Urdu", "Noto Naskh Arabic", "Traditional Arabic", serif';
+const RTL_FONT_STACK = "'Jameel Noori Nastaleeq', 'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Traditional Arabic', serif";
 
 function hasUrdu(text: string): boolean {
   return /[؀-ۿ]/.test(text);
@@ -33,9 +41,10 @@ function rtlSpan(text: string, extraStyle: string = ''): string {
 }
 
 function rtlDiv(text: string, baseStyle: string = ''): string {
-  const safeText = escapeHtml(text);
-  if (!hasUrdu(text)) return `<div style="${baseStyle}">${safeText}</div>`;
-  return `<div dir="rtl" style="${baseStyle};text-align:right;font-family:${RTL_FONT_STACK};unicode-bidi:embed;">${safeText}</div>`;
+  const safeHtml = text.split(/\r?\n/).map((line) => escapeHtml(line)).join('<br/>');
+  const normalizedBase = baseStyle ? (baseStyle.trim().endsWith(';') ? baseStyle.trim() : `${baseStyle.trim()};`) : '';
+  if (!hasUrdu(text)) return `<div style="${normalizedBase}">${safeHtml}</div>`;
+  return `<div dir="rtl" style="${normalizedBase}text-align:right;font-family:${RTL_FONT_STACK};unicode-bidi:embed;">${safeHtml}</div>`;
 }
 
 
@@ -243,7 +252,7 @@ export const printFormatter = {
       previousBalance: typeof order.previousBalance === 'number' ? order.previousBalance : (order.summary && typeof order.summary.previousBalance === 'number' ? order.summary.previousBalance : undefined),
       currentBalance: typeof order.currentBalance === 'number' ? order.currentBalance : (order.summary && typeof order.summary.currentBalance === 'number' ? order.summary.currentBalance : undefined),
       shop,
-      returnPolicy: order.returnPolicy || shop.returnPolicy || 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
+      returnPolicy: order.returnPolicy || shop.returnPolicy || DEFAULT_PRODUCT_SALE_URDU_POLICY,
       warrantyInstructions: order.warrantyInstructions || shop.warrantyInstructions || undefined
     };
     return renderDocument(invoice, settings, 'PRODUCT SALE INVOICE');
@@ -730,17 +739,29 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
       </div>
       
       <!-- Return Policy & Warranty Instructions -->
-      ${invoice.returnPolicy || invoice.shop.returnPolicy ? `
-      <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: center; font-size: 9.5px; font-weight: bold;">
-        <div style="font-weight: bold; margin-bottom: 1px;">Return Policy:</div>
-        ${rtlDiv(invoice.returnPolicy || invoice.shop.returnPolicy || '', 'text-align:center;')}
-      </div>` : ''}
+      ${(() => {
+        const pol = invoice.returnPolicy || invoice.shop.returnPolicy;
+        const war = invoice.warrantyInstructions || invoice.shop.warrantyInstructions;
+        const hasUrduPol = pol && hasUrdu(pol);
+        const hasUrduWar = war && hasUrdu(war);
 
-      ${invoice.warrantyInstructions || invoice.shop.warrantyInstructions ? `
-      <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: center; font-size: 9px; font-weight: bold; color: #000;">
-        <div style="font-weight: bold; margin-bottom: 1px;">Warranty Terms:</div>
-        ${rtlDiv(invoice.warrantyInstructions || invoice.shop.warrantyInstructions || '', 'text-align:center;')}
-      </div>` : ''}
+        let out = '';
+        if (pol && pol.trim().length > 0) {
+          out += `
+          <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: ${hasUrduPol ? 'right' : 'center'}; font-size: ${hasUrduPol ? '10px' : '9.5px'}; font-weight: bold;">
+            ${!hasUrduPol ? '<div style="font-weight: bold; margin-bottom: 1px;">Return Policy:</div>' : ''}
+            ${rtlDiv(pol, `text-align:${hasUrduPol ? 'right' : 'center'}; line-height: 1.5; padding: 0 2px;`)}
+          </div>`;
+        }
+        if (war && war.trim().length > 0) {
+          out += `
+          <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: ${hasUrduWar ? 'right' : 'center'}; font-size: ${hasUrduWar ? '10px' : '9px'}; font-weight: bold; color: #000;">
+            ${!hasUrduWar ? '<div style="font-weight: bold; margin-bottom: 1px;">Warranty Terms:</div>' : ''}
+            ${rtlDiv(war, `text-align:${hasUrduWar ? 'right' : 'center'}; line-height: 1.5; padding: 0 2px;`)}
+          </div>`;
+        }
+        return out;
+      })()}
       
       <!-- Barcode Section -->
       ${settings.invoice?.showBarcode !== false ? `

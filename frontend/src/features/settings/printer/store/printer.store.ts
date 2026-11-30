@@ -4,6 +4,8 @@ import toast from 'react-hot-toast';
 
 export type InvoiceTemplateKey = 'SaleInvoice' | 'MobileSaleInvoice' | 'PurchaseInvoice' | 'PaymentReceipt';
 
+import { DEFAULT_PRODUCT_SALE_URDU_POLICY } from '../utils/printFormatter';
+
 interface PrinterState {
   settings: PrinterSettings | null;
   shopHeader: ShopHeader | null;
@@ -48,8 +50,8 @@ const DEFAULT_SHOP_HEADER: ShopHeader = {
   whatsapp: '',
   email: '',
   taxNumber: '',
-  returnPolicy: 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-  warrantyInstructions: 'Warranty claims require original invoice. Physical or liquid damage voids warranty.',
+  returnPolicy: DEFAULT_PRODUCT_SALE_URDU_POLICY,
+  warrantyInstructions: '',
   footerText: 'Thank you for shopping with us!',
   logoUrl: '',
 };
@@ -135,8 +137,8 @@ export const usePrinterStore = create<PrinterState>((set, get) => ({
           whatsapp: dbData.whatsapp || '',
           email: dbData.email || '',
           taxNumber: dbData.tax_number || '',
-          returnPolicy: dbData.return_policy || 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-          warrantyInstructions: dbData.warranty_instructions || 'Warranty claims require original invoice. Physical or liquid damage voids warranty.',
+          returnPolicy: dbData.return_policy || DEFAULT_PRODUCT_SALE_URDU_POLICY,
+          warrantyInstructions: dbData.warranty_instructions ?? '',
           footerText: dbData.footer_text || 'Thank you for shopping with us!',
           logoUrl: dbData.logo_url || '',
         };

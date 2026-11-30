@@ -1,7 +1,7 @@
 'use client';
 import React, { useMemo } from 'react';
 import { usePrinterStore } from '../store/printer.store';
-import { printFormatter } from '../utils/printFormatter';
+import { printFormatter, DEFAULT_PRODUCT_SALE_URDU_POLICY } from '../utils/printFormatter';
 import { UnifiedInvoice, ShopHeader } from '../types/printer.types';
 
 // 1. Realistic Sample Data for Standard Product/Accessories Sale Invoice (Type 1)
@@ -31,8 +31,8 @@ export const mockSaleInvoice: UnifiedInvoice = {
     whatsapp: '0300-1234567',
     email: 'info@niazimobile.com',
     taxNumber: 'NTN-9876543-2',
-    returnPolicy: 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-    warrantyInstructions: 'Accessories carry 7 days replacement warranty with intact packaging.',
+    returnPolicy: DEFAULT_PRODUCT_SALE_URDU_POLICY,
+    warrantyInstructions: '',
     footerText: 'Thank you for shopping with us!',
   },
 };

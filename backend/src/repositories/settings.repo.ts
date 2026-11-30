@@ -5,6 +5,11 @@
 
 import { Pool } from 'pg';
 
+const DEFAULT_URDU_RETURN_POLICY = `پینل کی صرف کاونٹر چیک وارنٹی ہے۔
+کسی بھی واپسی یا تبدیلی کے لئے موبائل بورڈ لانا لازمی ہے۔
+بغیر ڈسپلے چیک کئے واپسی یا تبدیلی ممکن نہیں۔
+واپسی یا تبدیلی ۲۴ گھنٹے کے اندر ممکن ہے۔بصورت دیگر بحث سے گریز کریں۔`;
+
 export interface DbInvoicePrinterSettings {
   branch_id: string;
   shop_name: string;
@@ -70,8 +75,8 @@ function mapRowToSettings(row: Record<string, unknown>): DbInvoicePrinterSetting
     show_discount: Number(row['show_discount'] ?? 1) === 1,
     auto_print: Number(row['auto_print'] ?? 0) === 1,
     print_copy_count: Number(row['print_copy_count'] ?? 1),
-    return_policy: (row['return_policy'] as string | null) ?? 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-    warranty_instructions: (row['warranty_instructions'] as string | null) ?? 'Warranty claims require original invoice. Physical or liquid damage voids warranty.',
+    return_policy: (row['return_policy'] as string | null) ?? DEFAULT_URDU_RETURN_POLICY,
+    warranty_instructions: (row['warranty_instructions'] as string | null) ?? '',
     footer_text: (row['footer_text'] as string | null) ?? 'Thank you for shopping with us!',
     updated_at: String(row['updated_at'] ?? new Date().toISOString()),
   };
@@ -115,8 +120,8 @@ export async function getInvoicePrinterSettings(
        'THERMAL_80MM', 'BROWSER_PRINT', '80mm', 'sans-serif', 12,
        0, 0, 0, 0,
        1, 1, 1, 0, 0, 1,
-       0, 1, 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-       'Warranty claims require original invoice. Physical or liquid damage voids warranty.',
+       0, 1, DEFAULT_URDU_RETURN_POLICY,
+       '',
        'Thank you for shopping with us!', $3
      ) ON CONFLICT (branch_id) DO NOTHING`,
     [bId, branchName, now]
@@ -155,8 +160,8 @@ export async function getInvoicePrinterSettings(
     show_discount: true,
     auto_print: false,
     print_copy_count: 1,
-    return_policy: 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
-    warranty_instructions: 'Warranty claims require original invoice. Physical or liquid damage voids warranty.',
+    return_policy: DEFAULT_URDU_RETURN_POLICY,
+    warranty_instructions: '',
     footer_text: 'Thank you for shopping with us!',
     updated_at: now,
   };

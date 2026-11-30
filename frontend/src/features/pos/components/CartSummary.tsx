@@ -14,7 +14,7 @@ import { CustomerSelector } from './CustomerSelector';
 import { customerApi } from '@/services/customer.api';
 import { CreditLimitWarningModal } from './modals/CreditLimitWarningModal';
 import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
-import { formatExchangeReceipt, ExchangeReceiptData } from '@/features/settings/printer/utils/printFormatter';
+import { formatExchangeReceipt, ExchangeReceiptData, DEFAULT_PRODUCT_SALE_URDU_POLICY } from '@/features/settings/printer/utils/printFormatter';
 import { usePrintStore } from '@/lib/printer';
 import { GlobalLoadingOverlay } from '@/components/ui/GlobalLoadingOverlay';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
@@ -360,7 +360,7 @@ export const CartSummary: React.FC = () => {
         branchName: activeShop?.name || 'Main Branch',
         taxNumber: '',
         footerText: 'Thank you for shopping with us!',
-        returnPolicy: 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
+        returnPolicy: shopHeader?.returnPolicy || DEFAULT_PRODUCT_SALE_URDU_POLICY,
       };
 
       const sr = exchangeRes.sales_return;

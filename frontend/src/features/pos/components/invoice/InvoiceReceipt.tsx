@@ -3,7 +3,7 @@ import React, { useEffect } from 'react';
 import { usePosStore } from '../../store/usePosStore';
 import { usePrintStore } from '@/lib/printer';
 import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
-import { printFormatter } from '@/features/settings/printer/utils/printFormatter';
+import { printFormatter, DEFAULT_PRODUCT_SALE_URDU_POLICY } from '@/features/settings/printer/utils/printFormatter';
 import { UnifiedInvoice, PrinterSettings, ShopHeader } from '@/features/settings/printer/types/printer.types';
 import { useInventoryStore } from '@/features/inventory/core/inventory.store';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
@@ -31,7 +31,7 @@ export const InvoiceReceipt: React.FC = () => {
         email: '',
         taxNumber: '',
         footerText: 'Thank you for shopping with us!',
-        returnPolicy: 'Goods once sold can only be returned/exchanged within 3 days with original receipt.',
+        returnPolicy: DEFAULT_PRODUCT_SALE_URDU_POLICY,
       };
 
       const is58mm = settings?.paperSize?.width === '58mm' || settings?.printerType === 'THERMAL_58MM';
@@ -139,7 +139,7 @@ export const InvoiceReceipt: React.FC = () => {
         previousBalance: invoice.summary.previousBalance,
         currentBalance: invoice.summary.currentBalance,
         shop: effectiveShop,
-        returnPolicy: effectiveShop.returnPolicy || 'Goods once sold can only be returned or exchanged within 3 days with original receipt.',
+        returnPolicy: effectiveShop.returnPolicy || DEFAULT_PRODUCT_SALE_URDU_POLICY,
         warrantyInstructions: effectiveShop.warrantyInstructions || undefined,
       };
 
