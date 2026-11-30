@@ -26,9 +26,9 @@ export const DEFAULT_PRODUCT_SALE_URDU_POLICY = `پینل کی صرف کاونٹ
 /**
  * RTL / Urdu rendering helpers (Task 5.2)
  * Wraps text containing Arabic/Urdu characters in RTL-aware markup.
- * Uses system Nastaliq/Naskh fonts — no external CDN needed.
+ * Uses Noto Nastaliq Urdu font for authentic calligraphy as per reference specs.
  */
-const RTL_FONT_STACK = "'Jameel Noori Nastaleeq', 'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Traditional Arabic', serif";
+const RTL_FONT_STACK = "'Noto Nastaliq Urdu', 'Jameel Noori Nastaleeq', 'Urdu Typesetting', 'Noto Naskh Arabic', serif";
 
 function hasUrdu(text: string): boolean {
   return /[؀-ۿ]/.test(text);
@@ -578,6 +578,7 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
   return `
     <div style="font-family: ${fontFamily}; font-size: ${baseFontSize}px; width: ${pxWidth}px; max-width: ${pxWidth}px; margin: 0 auto; line-height: 1.25; color: #000000; background-color: #ffffff; padding: 6px 4px 6px 4px; box-sizing: border-box; font-weight: bold; overflow: hidden;">
       <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Nastaliq+Urdu:wght@400;700&display=swap');
         @media print {
           @page {
             margin: 0;
@@ -748,16 +749,16 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
         let out = '';
         if (pol && pol.trim().length > 0) {
           out += `
-          <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: ${hasUrduPol ? 'right' : 'center'}; font-size: ${hasUrduPol ? '10px' : '9.5px'}; font-weight: bold;">
+          <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: ${hasUrduPol ? 'right' : 'center'}; font-size: ${hasUrduPol ? '11px' : '9.5px'}; font-weight: bold;">
             ${!hasUrduPol ? '<div style="font-weight: bold; margin-bottom: 1px;">Return Policy:</div>' : ''}
-            ${rtlDiv(pol, `text-align:${hasUrduPol ? 'right' : 'center'}; line-height: 1.5; padding: 0 2px;`)}
+            ${rtlDiv(pol, `text-align:${hasUrduPol ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
           </div>`;
         }
         if (war && war.trim().length > 0) {
           out += `
-          <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: ${hasUrduWar ? 'right' : 'center'}; font-size: ${hasUrduWar ? '10px' : '9px'}; font-weight: bold; color: #000;">
+          <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: ${hasUrduWar ? 'right' : 'center'}; font-size: ${hasUrduWar ? '11px' : '9px'}; font-weight: bold; color: #000;">
             ${!hasUrduWar ? '<div style="font-weight: bold; margin-bottom: 1px;">Warranty Terms:</div>' : ''}
-            ${rtlDiv(war, `text-align:${hasUrduWar ? 'right' : 'center'}; line-height: 1.5; padding: 0 2px;`)}
+            ${rtlDiv(war, `text-align:${hasUrduWar ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
           </div>`;
         }
         return out;

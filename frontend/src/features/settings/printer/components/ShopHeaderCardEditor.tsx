@@ -371,7 +371,7 @@ export const ShopHeaderCardEditor: React.FC = () => {
             value={shopHeader.returnPolicy || ''}
             onChange={(e) => updateShopHeader({ returnPolicy: e.target.value })}
             dir="auto"
-            style={{ fontFamily: '"Jameel Noori Nastaleeq", "Noto Nastaliq Urdu", serif, sans-serif' }}
+            style={{ fontFamily: '"Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", serif, sans-serif' }}
             className="w-full px-3 py-2 border rounded-md dark:bg-neutral-800 dark:border-neutral-700 text-sm min-h-[90px] focus:ring-2 focus:ring-[#006970]"
             placeholder="پینل کی صرف کاونٹر چیک وارنٹی ہے۔&#10;کسی بھی واپسی یا تبدیلی کے لئے موبائل بورڈ لانا لازمی ہے۔&#10;بغیر ڈسپلے چیک کئے واپسی یا تبدیلی ممکن نہیں۔&#10;واپسی یا تبدیلی ۲۴ گھنٹے کے اندر ممکن ہے۔بصورت دیگر بحث سے گریز کریں۔"
           />
