@@ -286,17 +286,31 @@ export async function createVoucher(
     let customerCreditLimit = 0;
 
     if (customerId) {
+      // WG4 (F-02): Lock customer row with FOR UPDATE to serialize concurrent voucher
+      // balance reads & credit-limit checks, and reject blocked/inactive customers.
       const custRes = await client.query<{
         name: string;
         phone: string | null;
         credit_limit: string;
-      }>('SELECT name, phone, credit_limit FROM customers WHERE id = $1', [customerId]);
+        is_active: number | boolean;
+      }>('SELECT name, phone, credit_limit, is_active FROM customers WHERE id = $1 FOR UPDATE', [customerId]);
       if (custRes.rows.length === 0) {
         throw new VoucherRepoError(`Customer '${customerId}' not found`, 404);
       }
-      customerNameSnapshot = custRes.rows[0]!.name;
-      customerPhoneSnapshot = custRes.rows[0]!.phone;
-      customerCreditLimit = Number(custRes.rows[0]!.credit_limit ?? 0);
+      const custRow = custRes.rows[0]!;
+      const isActive =
+        typeof custRow.is_active === 'boolean'
+          ? custRow.is_active
+          : Number(custRow.is_active ?? 1) === 1;
+      if (!isActive) {
+        throw new VoucherRepoError(
+          `Customer '${custRow.name}' is blocked. New vouchers cannot be issued.`,
+          400
+        );
+      }
+      customerNameSnapshot = custRow.name;
+      customerPhoneSnapshot = custRow.phone;
+      customerCreditLimit = Number(custRow.credit_limit ?? 0);
 
       const balRes = await client.query<{ balance: string }>(
         `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance

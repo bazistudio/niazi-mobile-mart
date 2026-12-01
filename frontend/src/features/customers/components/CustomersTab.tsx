@@ -1,16 +1,41 @@
 "use client";
 
-import React, { useState, useMemo } from 'react';
-import { Plus, Search, Edit, Trash2, BookOpen, Users, DollarSign, Activity } from 'lucide-react';
+import React, { useState, useMemo, useEffect } from 'react';
+import {
+  Plus,
+  Search,
+  Edit,
+  BookOpen,
+  Users,
+  DollarSign,
+  Activity,
+  Ban,
+  CheckCircle2,
+  Filter,
+  ArrowUpDown,
+  UserCheck,
+  UserX,
+  AlertTriangle,
+  RotateCcw,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+} from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { customerApi } from '@/services/customer.api';
 import { useNavigate } from 'react-router-dom';
 import { CustomerFormDrawer } from './modals/AddCustomerDrawer';
-import { DeleteCustomerModal } from './modals/DeleteCustomerModal';
+import { BlockCustomerModal } from './modals/DeleteCustomerModal';
 import toast from 'react-hot-toast';
 import { queryKeys } from '@/lib/react-query/queryKeys';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
+
+type StatusFilter = 'active' | 'blocked' | 'limit_full' | 'all';
+type BalanceSortOption = 'name_asc' | 'top_credit' | 'lower_credit' | 'zero_balance';
+
+const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
 
 export const CustomersTab = () => {
   const navigate = useNavigate();
@@ -19,13 +44,27 @@ export const CustomersTab = () => {
   const isOrgAdmin = user?.role === 'ADMIN';
 
   const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
+  const [balanceSortOption, setBalanceSortOption] = useState<BalanceSortOption>('name_asc');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(25);
+
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<any>(null);
-  const [deletingCustomer, setDeletingCustomer] = useState<any>(null);
+  const [actionCustomer, setActionCustomer] = useState<{ customer: any; mode: 'block' | 'unblock' } | null>(null);
+
+  const isFiltered = searchTerm.trim() !== '' || statusFilter !== 'active' || balanceSortOption !== 'name_asc';
+
+  const handleResetFilters = () => {
+    setSearchTerm('');
+    setStatusFilter('active');
+    setBalanceSortOption('name_asc');
+    setCurrentPage(1);
+  };
 
   const { data: customerResponse, isLoading } = useQuery({
     queryKey: queryKeys.customers.all,
-    queryFn: () => customerApi.getCustomers(),
+    queryFn: () => customerApi.getCustomers(1, 5000),
     staleTime: 30000,
     retry: 1,
     refetchOnWindowFocus: false,
@@ -33,19 +72,101 @@ export const CustomersTab = () => {
 
   const customers = customerResponse?.data || [];
 
+  const counts = useMemo(() => {
+    let active = 0;
+    let blocked = 0;
+    let limitFull = 0;
+
+    customers.forEach((c: any) => {
+      const isActive = c.is_active !== false;
+      if (isActive) {
+        active++;
+        if (c.creditLimit > 0 && (c.currentBalance || 0) >= c.creditLimit) {
+          limitFull++;
+        }
+      } else {
+        blocked++;
+      }
+    });
+
+    return { total: customers.length, active, blocked, limitFull };
+  }, [customers]);
+
   const filteredCustomers = useMemo(() => {
-    return customers.filter((c: any) => 
-      c.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-      (c.phone || c.mobile || '').includes(searchTerm)
-    );
-  }, [customers, searchTerm]);
+    return customers
+      .filter((c: any) => {
+        // 1. Text Search Filter (Name, Phone, Code)
+        const term = searchTerm.trim().toLowerCase();
+        if (term) {
+          const nameMatch = (c.name || '').toLowerCase().includes(term);
+          const phoneMatch = ((c.phone || c.mobile || '') as string).includes(term);
+          const codeMatch = (c.accountCode || c.id || '').toLowerCase().includes(term);
+          if (!nameMatch && !phoneMatch && !codeMatch) return false;
+        }
+
+        // 2. Status Filter
+        const isActive = c.is_active !== false;
+        const isLimitFull = c.creditLimit > 0 && (c.currentBalance || 0) >= c.creditLimit;
+
+        if (statusFilter === 'active' && !isActive) return false;
+        if (statusFilter === 'blocked' && isActive) return false;
+        if (statusFilter === 'limit_full' && (!isActive || !isLimitFull)) return false;
+
+        // 3. Zero Balance Filter Check
+        const bal = c.currentBalance || 0;
+        if (balanceSortOption === 'zero_balance' && bal !== 0) {
+          return false;
+        }
+
+        return true;
+      })
+      .sort((a: any, b: any) => {
+        const balA = a.currentBalance || 0;
+        const balB = b.currentBalance || 0;
+
+        switch (balanceSortOption) {
+          case 'top_credit':
+            return balB - balA; // Highest credit / balance on top
+          case 'lower_credit':
+            return balA - balB; // Lowest balance on top
+          case 'zero_balance':
+          case 'name_asc':
+          default:
+            return (a.name || '').localeCompare(b.name || '');
+        }
+      });
+  }, [customers, searchTerm, statusFilter, balanceSortOption]);
+
+  const totalItems = filteredCustomers.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+  const startIndex = (safePage - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalItems);
+
+  const paginatedCustomers = useMemo(
+    () => filteredCustomers.slice(startIndex, startIndex + pageSize),
+    [filteredCustomers, startIndex, pageSize]
+  );
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchTerm, statusFilter, balanceSortOption, pageSize]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
 
   const kpis = useMemo(() => {
-    return customers.reduce((acc: any, c: any) => {
-      acc.totalBalance += (c.currentBalance || 0);
-      acc.totalCreditLimit += (c.creditLimit || 0);
-      return acc;
-    }, { totalBalance: 0, totalCreditLimit: 0 });
+    return customers.reduce(
+      (acc: any, c: any) => {
+        acc.totalBalance += c.currentBalance || 0;
+        acc.totalCreditLimit += c.creditLimit || 0;
+        return acc;
+      },
+      { totalBalance: 0, totalCreditLimit: 0 }
+    );
   }, [customers]);
 
   const navigateToLedger = (customerId: string) => {
@@ -58,14 +179,18 @@ export const CustomersTab = () => {
     setIsAddModalOpen(true);
   };
 
-  const handleDeletePrompt = (customer: any) => {
+  const handleBlockPrompt = (customer: any) => {
     if (!isOrgAdmin) return;
-    setDeletingCustomer(customer);
+    setActionCustomer({ customer, mode: 'block' });
+  };
+
+  const handleUnblockPrompt = (customer: any) => {
+    if (!isOrgAdmin) return;
+    setActionCustomer({ customer, mode: 'unblock' });
   };
 
   return (
     <div className="h-full flex flex-col space-y-6">
-      
       {/* KPI Dashboard Section */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-gray-900 rounded-2xl p-5 border border-gray-100 dark:border-gray-800 shadow-sm hover:shadow-md transition-shadow relative overflow-hidden group">
@@ -75,8 +200,17 @@ export const CustomersTab = () => {
               <Users className="w-6 h-6" />
             </div>
             <div>
-              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Total Customers</p>
-              <h3 className="text-2xl font-black text-gray-900 dark:text-white mt-1">{customers.length}</h3>
+              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                Total Customers
+              </p>
+              <div className="flex items-baseline gap-2 mt-1">
+                <h3 className="text-2xl font-black text-gray-900 dark:text-white">
+                  {counts.active}
+                </h3>
+                <span className="text-xs text-gray-400 font-medium">
+                  active ({counts.total} total)
+                </span>
+              </div>
             </div>
           </div>
         </div>
@@ -88,8 +222,12 @@ export const CustomersTab = () => {
               <DollarSign className="w-6 h-6" />
             </div>
             <div>
-              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Total Balance</p>
-              <h3 className="text-2xl font-black text-orange-600 dark:text-orange-400 mt-1 tabular-nums">Rs {kpis.totalBalance.toLocaleString()}</h3>
+              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                Total Balance (Receivables)
+              </p>
+              <h3 className="text-2xl font-black text-orange-600 dark:text-orange-400 mt-1 tabular-nums">
+                Rs {kpis.totalBalance.toLocaleString()}
+              </h3>
             </div>
           </div>
         </div>
@@ -101,8 +239,12 @@ export const CustomersTab = () => {
               <Activity className="w-6 h-6" />
             </div>
             <div>
-              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Total Credit Limit</p>
-              <h3 className="text-2xl font-black text-gray-900 dark:text-white mt-1 tabular-nums">Rs {kpis.totalCreditLimit.toLocaleString()}</h3>
+              <p className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                Total Credit Limit
+              </p>
+              <h3 className="text-2xl font-black text-gray-900 dark:text-white mt-1 tabular-nums">
+                Rs {kpis.totalCreditLimit.toLocaleString()}
+              </h3>
             </div>
           </div>
         </div>
@@ -111,28 +253,89 @@ export const CustomersTab = () => {
       {/* Main Content Area */}
       <div className="bg-white dark:bg-gray-900 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm flex-1 flex flex-col overflow-hidden">
         
-        {/* Toolbar */}
-        <div className="p-5 border-b border-gray-100 dark:border-gray-800 flex flex-col sm:flex-row justify-between items-center gap-4 bg-gray-50/50 dark:bg-gray-800/20">
-          <div className="relative w-full sm:w-96">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <Search className="h-5 w-5 text-gray-400" />
+        {/* Unified Primary Toolbar */}
+        <div className="p-4 border-b border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20 flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1 flex-wrap">
+            {/* Search Field */}
+            <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                <Search className="h-4 w-4 text-gray-400" />
+              </div>
+              <input
+                type="text"
+                className="block w-full pl-9 pr-4 py-2 border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#006970] focus:border-transparent text-sm transition-all shadow-sm"
+                placeholder="Search name, phone, code..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+              />
             </div>
-            <input
-              type="text"
-              className="block w-full pl-10 pr-4 py-2.5 border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#006970] focus:border-transparent text-sm transition-all shadow-sm"
-              placeholder="Search customers..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-            />
+
+            {/* Status Filter Dropdown */}
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider shrink-0 hidden sm:inline">
+                Status:
+              </label>
+              <div className="relative">
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
+                  className="appearance-none pl-3 pr-8 py-2 border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#006970] focus:border-transparent cursor-pointer shadow-sm transition-all"
+                >
+                  <option value="active">Active Customers ({counts.active})</option>
+                  <option value="blocked">Blocked Customers ({counts.blocked})</option>
+                  <option value="limit_full">Limit Full Customers ({counts.limitFull})</option>
+                  <option value="all">All Customers ({counts.total})</option>
+                </select>
+                <Filter className="w-3.5 h-3.5 text-gray-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            {/* Customer Balance & Credit Sort Dropdown (Moved to Header) */}
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider shrink-0 hidden sm:inline">
+                Sort:
+              </label>
+              <div className="relative">
+                <select
+                  value={balanceSortOption}
+                  onChange={(e) => setBalanceSortOption(e.target.value as BalanceSortOption)}
+                  className="appearance-none pl-3 pr-8 py-2 border border-gray-200 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-[#006970] focus:border-transparent cursor-pointer shadow-sm transition-all"
+                >
+                  <option value="name_asc">Name (A → Z)</option>
+                  <option value="top_credit">Top Credit (Highest Balance First)</option>
+                  <option value="lower_credit">Lower Credit (Lowest Balance First)</option>
+                  <option value="zero_balance">Zero Balance (0 Balance Only)</option>
+                </select>
+                <ArrowUpDown className="w-3.5 h-3.5 text-gray-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            {/* Reset Filters & Sort Button */}
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!isFiltered}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all shadow-xs ${
+                isFiltered
+                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 dark:bg-rose-950/40 dark:hover:bg-rose-900/50 dark:text-rose-400 border border-rose-200 dark:border-rose-800/60 active:scale-95 cursor-pointer'
+                  : 'bg-gray-100 dark:bg-gray-800/60 text-gray-400 dark:text-gray-500 border border-transparent cursor-not-allowed opacity-60'
+              }`}
+              title="Reset all filters and sorting to default"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${isFiltered ? 'animate-none' : ''}`} />
+              <span>Reset</span>
+            </button>
           </div>
-          <button 
+
+          {/* New Customer Button */}
+          <button
             onClick={() => {
               setEditingCustomer(null);
               setIsAddModalOpen(true);
             }}
-            className="w-full sm:w-auto flex items-center justify-center gap-2 bg-linear-to-r from-[#006970] to-[#008990] hover:from-[#00585e] hover:to-[#00767c] text-white px-5 py-2.5 rounded-xl font-semibold transition-all shadow-md hover:shadow-lg active:scale-95"
+            className="flex items-center justify-center gap-2 bg-linear-to-r from-[#006970] to-[#008990] hover:from-[#00585e] hover:to-[#00767c] text-white px-4 py-2 rounded-xl text-sm font-semibold transition-all shadow-md hover:shadow-lg active:scale-95 shrink-0"
           >
-            <Plus className="w-5 h-5" />
+            <Plus className="w-4 h-4" />
             New Customer
           </button>
         </div>
@@ -142,91 +345,155 @@ export const CustomersTab = () => {
           <table className="min-w-full divide-y divide-gray-100 dark:divide-gray-800">
             <thead className="bg-gray-50/80 dark:bg-gray-800/80 sticky top-0 z-10 backdrop-blur-sm">
               <tr>
-                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Customer Details</th>
-                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Contact Info</th>
-                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Current Balance</th>
-                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Credit Limit</th>
-                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Status</th>
-                <th scope="col" className="px-6 py-3 text-right text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">Actions</th>
+                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Customer Details
+                </th>
+                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Contact Info
+                </th>
+                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Current Balance
+                </th>
+                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Credit Limit
+                </th>
+                <th scope="col" className="px-6 py-3 text-left text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Status
+                </th>
+                <th scope="col" className="px-6 py-3 text-right text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-widest">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody className="bg-white dark:bg-gray-900 divide-y divide-gray-50 dark:divide-gray-800/50">
-              {filteredCustomers.map((customer: any) => (
-                <tr key={customer.id} className="hover:bg-[#006970]/5 dark:hover:bg-[#006970]/10 transition-colors group">
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    <div className="flex items-center">
-                      <div className="shrink-0 h-10 w-10 bg-[#006970]/10 dark:bg-[#006970]/20 rounded-xl flex items-center justify-center text-[#006970] dark:text-[#00B4BB] font-black text-lg shadow-sm">
-                        {customer.name.charAt(0).toUpperCase()}
-                      </div>
-                      <div className="ml-4">
-                        <button 
-                          onClick={() => navigateToLedger(customer.id)}
-                          className="text-sm font-bold text-gray-900 dark:text-white hover:text-[#006970] dark:hover:text-[#00B4BB] transition-colors"
+              {paginatedCustomers.map((customer: any) => {
+                const isActive = customer.is_active !== false;
+                const isLimitFull = customer.creditLimit > 0 && (customer.currentBalance || 0) >= customer.creditLimit;
+
+                return (
+                  <tr
+                    key={customer.id}
+                    className={`hover:bg-[#006970]/5 dark:hover:bg-[#006970]/10 transition-colors group ${
+                      !isActive ? 'opacity-70 bg-gray-50/50 dark:bg-gray-800/10' : ''
+                    }`}
+                  >
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <div className="flex items-center">
+                        <div
+                          className={`shrink-0 h-10 w-10 rounded-xl flex items-center justify-center font-black text-lg shadow-sm ${
+                            !isActive
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400'
+                              : 'bg-[#006970]/10 text-[#006970] dark:bg-[#006970]/20 dark:text-[#00B4BB]'
+                          }`}
                         >
-                          {customer.name}
-                        </button>
+                          {customer.name.charAt(0).toUpperCase()}
+                        </div>
+                        <div className="ml-4">
+                          <button
+                            onClick={() => navigateToLedger(customer.id)}
+                            className="text-sm font-bold text-gray-900 dark:text-white hover:text-[#006970] dark:hover:text-[#00B4BB] transition-colors"
+                          >
+                            {customer.name}
+                          </button>
+                          {customer.accountCode && (
+                            <p className="text-xs text-gray-400">Code: {customer.accountCode}</p>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 dark:text-white font-medium">{customer.phone || customer.mobile || 'N/A'}</div>
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    <div className={`text-sm font-black tabular-nums ${customer.currentBalance > 0 ? 'text-orange-600 dark:text-orange-400' : 'text-gray-900 dark:text-gray-300'}`}>
-                      Rs {(customer.currentBalance || 0).toLocaleString()}
-                    </div>
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-gray-900 dark:text-gray-300 font-medium tabular-nums">
-                      Rs {(customer.creditLimit || 0).toLocaleString()}
-                    </div>
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    <span className={`px-3 py-1 inline-flex text-xs leading-5 font-black uppercase tracking-wider rounded-full shadow-sm ${
-                      customer.currentBalance > customer.creditLimit 
-                        ? 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400 border border-red-200 dark:border-red-800/50' 
-                        : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50'
-                    }`}>
-                      {customer.currentBalance > customer.creditLimit ? 'Over Limit' : 'Active'}
-                    </span>
-                  </td>
-                  <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                    <div className="flex justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                      {isOrgAdmin && (
-                        <button
-                          className="p-2 text-gray-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 rounded-lg transition-all"
-                          title="Edit Customer"
-                          onClick={() => handleEdit(customer)}
-                        >
-                          <Edit className="w-4 h-4" />
-                        </button>
-                      )}
-                      <button
-                        className="p-2 text-gray-400 hover:text-[#006970] hover:bg-[#006970]/10 dark:hover:bg-[#006970]/30 rounded-lg transition-all"
-                        title="View Ledger & Profile"
-                        onClick={() => navigateToLedger(customer.id)}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <div className="text-sm text-gray-900 dark:text-white font-medium">
+                        {customer.phone || customer.mobile || 'N/A'}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <div
+                        className={`text-sm font-black tabular-nums ${
+                          customer.currentBalance > 0
+                            ? 'text-orange-600 dark:text-orange-400'
+                            : customer.currentBalance < 0
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : 'text-gray-900 dark:text-gray-300'
+                        }`}
                       >
-                        <BookOpen className="w-4 h-4" />
-                      </button>
-                      {isOrgAdmin && (
-                        <button
-                          className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30 rounded-lg transition-all"
-                          title="Delete / Deactivate Customer"
-                          onClick={() => handleDeletePrompt(customer)}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        Rs {(customer.currentBalance || 0).toLocaleString()}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <div className="text-sm text-gray-900 dark:text-gray-300 font-medium tabular-nums">
+                        Rs {(customer.creditLimit || 0).toLocaleString()}
+                      </div>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      {!isActive ? (
+                        <span className="px-2.5 py-1 inline-flex items-center gap-1 text-xs leading-4 font-black uppercase tracking-wider rounded-full shadow-xs bg-rose-100 text-rose-800 dark:bg-rose-900/30 dark:text-rose-400 border border-rose-200 dark:border-rose-800/50">
+                          <Ban className="w-3 h-3" />
+                          Blocked
+                        </span>
+                      ) : isLimitFull ? (
+                        <span className="px-2.5 py-1 inline-flex items-center gap-1 text-xs leading-4 font-black uppercase tracking-wider rounded-full shadow-xs bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400 border border-amber-200 dark:border-amber-800/50">
+                          <AlertTriangle className="w-3 h-3" />
+                          Limit Full
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-1 inline-flex items-center gap-1 text-xs leading-4 font-black uppercase tracking-wider rounded-full shadow-xs bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/50">
+                          <CheckCircle2 className="w-3 h-3" />
+                          Active
+                        </span>
                       )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                      <div className="flex justify-end gap-1.5 opacity-90 group-hover:opacity-100 transition-opacity">
+                        {isOrgAdmin && (
+                          <button
+                            className="p-2 text-gray-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 rounded-lg transition-all"
+                            title="Edit Customer"
+                            onClick={() => handleEdit(customer)}
+                          >
+                            <Edit className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          className="p-2 text-gray-400 hover:text-[#006970] hover:bg-[#006970]/10 dark:hover:bg-[#006970]/30 rounded-lg transition-all"
+                          title="View Ledger & Profile"
+                          onClick={() => navigateToLedger(customer.id)}
+                        >
+                          <BookOpen className="w-4 h-4" />
+                        </button>
+                        {isOrgAdmin && (
+                          isActive ? (
+                            <button
+                              className="p-2 text-gray-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded-lg transition-all"
+                              title="Block Customer"
+                              onClick={() => handleBlockPrompt(customer)}
+                            >
+                              <Ban className="w-4 h-4" />
+                            </button>
+                          ) : (
+                            <button
+                              className="p-2 text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 rounded-lg transition-all"
+                              title="Unblock / Reactivate Customer"
+                              onClick={() => handleUnblockPrompt(customer)}
+                            >
+                              <UserCheck className="w-4 h-4" />
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {filteredCustomers.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-6 py-12 text-center">
                     <div className="flex flex-col items-center justify-center text-gray-500 dark:text-gray-400">
                       <Users className="w-12 h-12 mb-3 opacity-20" />
-                      <p className="text-sm font-medium">{isLoading ? 'Loading customers...' : 'No customers found matching your search.'}</p>
+                      <p className="text-sm font-medium">
+                        {isLoading
+                          ? 'Loading customers...'
+                          : 'No customers found matching the selected filters.'}
+                      </p>
                     </div>
                   </td>
                 </tr>
@@ -234,22 +501,102 @@ export const CustomersTab = () => {
             </tbody>
           </table>
         </div>
+
+        {/* Pagination Footer */}
+        {!isLoading && totalItems > 0 && (
+          <div className="px-4 py-3 border-t border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/20 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3 text-xs text-gray-600 dark:text-gray-400">
+              <span className="font-medium tabular-nums">
+                Showing <span className="font-bold text-gray-900 dark:text-white">{startIndex + 1}</span>–<span className="font-bold text-gray-900 dark:text-white">{endIndex}</span> of{' '}
+                <span className="font-bold text-gray-900 dark:text-white">{totalItems}</span> customers
+              </span>
+              <span className="text-gray-300 dark:text-gray-700">|</span>
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="customers-page-size" className="font-medium">
+                  Per page:
+                </label>
+                <select
+                  id="customers-page-size"
+                  value={pageSize}
+                  onChange={(e) => setPageSize(Number(e.target.value))}
+                  className="px-2 py-1 border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-[#006970] cursor-pointer"
+                >
+                  {PAGE_SIZE_OPTIONS.map((size) => (
+                    <option key={size} value={size}>
+                      {size}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-gray-600 dark:text-gray-400 tabular-nums mr-1">
+                Page <span className="font-bold text-gray-900 dark:text-white">{safePage}</span> of{' '}
+                <span className="font-bold text-gray-900 dark:text-white">{totalPages}</span>
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage(1)}
+                  disabled={safePage <= 1}
+                  aria-label="First page"
+                  title="First page"
+                  className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ChevronsLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={safePage <= 1}
+                  aria-label="Previous page"
+                  title="Previous page"
+                  className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safePage >= totalPages}
+                  aria-label="Next page"
+                  title="Next page"
+                  className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage(totalPages)}
+                  disabled={safePage >= totalPages}
+                  aria-label="Last page"
+                  title="Last page"
+                  className="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ChevronsRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      <CustomerFormDrawer 
-        isOpen={isAddModalOpen} 
+      <CustomerFormDrawer
+        isOpen={isAddModalOpen}
         onClose={() => {
           setIsAddModalOpen(false);
           setEditingCustomer(null);
-        }} 
+        }}
         customers={customers}
         editingCustomer={editingCustomer}
       />
 
-      <DeleteCustomerModal
-        isOpen={Boolean(deletingCustomer)}
-        onClose={() => setDeletingCustomer(null)}
-        customer={deletingCustomer}
+      <BlockCustomerModal
+        isOpen={Boolean(actionCustomer)}
+        onClose={() => setActionCustomer(null)}
+        customer={actionCustomer?.customer || null}
+        mode={actionCustomer?.mode || 'block'}
         onSuccess={() => {
           invalidateQueries.customers(queryClient, user);
         }}

@@ -55,6 +55,10 @@ export const LedgerSettlementModal: React.FC<Props> = ({
   const newOutstanding = Math.max(totalDue - receivedAmount, 0);
   const customerAdvance = Math.max(receivedAmount - totalDue, 0);
 
+  // WG4 (F-03): Standalone payment collection reduces existing debt and must remain
+  // permitted even when the customer's balance still exceeds their credit limit.
+  const isCreditLimitBlocked = !standaloneMode && invoiceTotal > 0 && newOutstanding > customer.creditLimit;
+
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
@@ -65,7 +69,7 @@ export const LedgerSettlementModal: React.FC<Props> = ({
   };
 
   const handleSave = async () => {
-    if (newOutstanding > customer.creditLimit) {
+    if (isCreditLimitBlocked) {
       toast.error(`Exceeds credit limit of Rs ${customer.creditLimit.toLocaleString()}`);
       return;
     }
@@ -291,7 +295,7 @@ export const LedgerSettlementModal: React.FC<Props> = ({
                 Rs {customerAdvance > 0 ? customerAdvance.toLocaleString() : newOutstanding.toLocaleString()}
               </span>
             </div>
-            {newOutstanding > customer.creditLimit && (
+            {isCreditLimitBlocked && (
               <div className="mt-2 text-sm text-red-600 dark:text-red-400 font-bold bg-red-50 dark:bg-red-900/20 p-2 rounded border border-red-200 dark:border-red-800/50">
                 Warning: Exceeds credit limit of Rs {customer.creditLimit.toLocaleString()}
               </div>
@@ -310,9 +314,9 @@ export const LedgerSettlementModal: React.FC<Props> = ({
           </button>
           <button 
             onClick={handleSave}
-            disabled={newOutstanding > customer.creditLimit || isSubmitting || (standaloneMode && receivedAmount <= 0)}
+            disabled={isCreditLimitBlocked || isSubmitting || (standaloneMode && receivedAmount <= 0)}
             className={`flex-1 py-3 text-white rounded-lg font-bold shadow-md transition-colors flex justify-center items-center gap-2 ${
-              newOutstanding > customer.creditLimit || (standaloneMode && receivedAmount <= 0)
+              isCreditLimitBlocked || (standaloneMode && receivedAmount <= 0)
                 ? 'bg-red-400 cursor-not-allowed opacity-70' 
                 : isSubmitting
                   ? 'bg-blue-400 cursor-not-allowed'

@@ -1206,6 +1206,40 @@ export const tauriClient = {
     throw new Error('API endpoint required');
   },
 
+  async customerBlock(
+    id: string,
+    credential: { admin_password?: string; admin_pin?: string },
+    reason?: string | null
+  ): Promise<{ success: boolean; changed: boolean; message: string; customer: Customer }> {
+    if (getApiBaseUrl()) {
+      return await httpFetch<{ success: boolean; changed: boolean; message: string; customer: Customer }>(
+        `/api/v1/customers/${encodeURIComponent(id)}/block`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ ...credential, reason: reason ?? undefined }),
+        }
+      );
+    }
+    throw new Error('API endpoint required for authenticated customer block');
+  },
+
+  async customerUnblock(
+    id: string,
+    credential: { admin_password?: string; admin_pin?: string },
+    reason?: string | null
+  ): Promise<{ success: boolean; changed: boolean; message: string; customer: Customer }> {
+    if (getApiBaseUrl()) {
+      return await httpFetch<{ success: boolean; changed: boolean; message: string; customer: Customer }>(
+        `/api/v1/customers/${encodeURIComponent(id)}/unblock`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ ...credential, reason: reason ?? undefined }),
+        }
+      );
+    }
+    throw new Error('API endpoint required for authenticated customer unblock');
+  },
+
   async customerGetById(id: string): Promise<Customer> {
     if (getApiBaseUrl()) {
       return await httpFetch<Customer>(`/api/v1/customers/${id}`);
@@ -1252,12 +1286,25 @@ export const tauriClient = {
     throw new Error('API endpoint required');
   },
 
-  async customerSearch(query: string): Promise<CustomerSummaryDto[]> {
+  async customerSearch(
+    query: string,
+    options?: { includeInactive?: boolean }
+  ): Promise<CustomerSummaryDto[]> {
+    const includeInactive = options?.includeInactive === true;
     if (getApiBaseUrl()) {
-      return await httpFetch<CustomerSummaryDto[]>(`/api/customers?search=${encodeURIComponent(query)}`);
+      const params = new URLSearchParams({ search: query });
+      if (includeInactive) {
+        params.append('include_inactive', 'true');
+      }
+      return await httpFetch<CustomerSummaryDto[]>(`/api/customers?${params.toString()}`);
     }
     if (isTauriEnvironment()) {
       const { invoke } = await import('@tauri-apps/api/core');
+      if (includeInactive) {
+        return await invoke<CustomerSummaryDto[]>('storage_customer_list', {
+          filter: { search: query, is_active: null, limit: 50, offset: 0 },
+        });
+      }
       return await invoke<CustomerSummaryDto[]>('storage_customer_search', { query });
     }
     throw new Error('API endpoint required');
@@ -2417,6 +2464,8 @@ export interface Customer {
   updated_at: string;
 }
 
+export type PosCustomerEligibility = 'ACTIVE' | 'CREDIT_LIMIT_REACHED' | 'BLOCKED';
+
 export interface CustomerSummaryDto {
   id: string;
   customer_code: string;
@@ -2426,6 +2475,9 @@ export interface CustomerSummaryDto {
   outstanding_balance: number; // In whole PKR
   is_active: boolean;
   created_at: string;
+  available_credit?: number;
+  credit_limit_reached?: boolean;
+  pos_eligibility?: PosCustomerEligibility;
 }
 
 export interface CustomerDetailDto {

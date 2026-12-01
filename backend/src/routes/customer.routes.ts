@@ -36,6 +36,10 @@ import {
   searchCustomers,
   updateCustomer,
   deactivateCustomer,
+  blockCustomer,
+  unblockCustomer,
+  blockCustomerTx,
+  unblockCustomerTx,
   getCustomerStatement,
   validateCreateCustomer,
   validateUpdateCustomer,
@@ -87,6 +91,116 @@ function sendError(_req: Request, res: Response, err: unknown): void {
   res.status(500).json({ error: 'SERVER_ERROR', message });
 }
 
+// ─── Admin Credential Verification Helper ────────────────────────────────────
+
+interface AdminVerifyResult {
+  valid: boolean;
+  statusCode?: number;
+  error?: string;
+  message?: string;
+}
+
+async function verifyAdminCredentialInternal(
+  pool: Pool,
+  userId: string,
+  rawPassword: string,
+  rawPin: string
+): Promise<AdminVerifyResult> {
+  const hasPin = rawPin.length > 0;
+  const hasPassword = rawPassword.length > 0;
+
+  if (!hasPin && !hasPassword) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'PASSWORD_REQUIRED',
+      message: 'Administrator password or PIN is required to authorize this action',
+    };
+  }
+
+  const authRepo = new AuthRepo(pool);
+  const adminUser = await authRepo.findById(userId);
+  if (!adminUser) {
+    return {
+      valid: false,
+      statusCode: 401,
+      error: 'INVALID_CREDENTIALS',
+      message: 'Administrator record or credentials not found',
+    };
+  }
+
+  if (hasPin) {
+    if (!/^\d{4}$/.test(rawPin)) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: 'INVALID_PIN_FORMAT',
+        message: 'PIN must be exactly 4 numeric digits',
+      };
+    }
+    if (!adminUser.pin_hash) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: 'NO_PIN_CONFIGURED',
+        message: 'No PIN is configured for this administrator account.',
+      };
+    }
+    const now = Date.now();
+    if (adminUser.pin_locked_until_ms !== null) {
+      const lockedUntil = parseInt(adminUser.pin_locked_until_ms, 10);
+      if (!isNaN(lockedUntil) && lockedUntil > now) {
+        return {
+          valid: false,
+          statusCode: 429,
+          error: 'LOCKED_OUT',
+          message: 'PIN entry is locked due to repeated failed attempts. Please try again later.',
+        };
+      }
+      await authRepo.resetPinLockout(adminUser.id);
+    }
+    const pinMatches = await verifyArgon2(rawPin, adminUser.pin_hash);
+    if (!pinMatches) {
+      const { lockedUntilMs } = await authRepo.recordFailedPinAtomic(adminUser.id, 5, 300_000);
+      if (lockedUntilMs !== null) {
+        return {
+          valid: false,
+          statusCode: 429,
+          error: 'LOCKED_OUT',
+          message: 'Terminal PIN locked for 5 minutes due to repeated failed attempts.',
+        };
+      }
+      return {
+        valid: false,
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect administrator PIN',
+      };
+    }
+    await authRepo.resetPinLockout(adminUser.id);
+  } else {
+    if (!adminUser.login_key_hash) {
+      return {
+        valid: false,
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Administrator credentials not configured',
+      };
+    }
+    const isPasswordValid = await verifyArgon2(rawPassword, adminUser.login_key_hash);
+    if (!isPasswordValid) {
+      return {
+        valid: false,
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect administrator password',
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 // ─── Router Factory ───────────────────────────────────────────────────────────
 
 export function createCustomerRouter(pool: Pool): Router {
@@ -113,14 +227,27 @@ export function createCustomerRouter(pool: Pool): Router {
 
     try {
       // Parse CustomerFilter from query params (mirrors Axum Query<CustomerFilter> extractor)
+      // WG3: support explicit include_inactive=true|1 for POS search so blocked customers
+      // remain discoverable alongside active customers without changing non-POS callers.
+      const includeInactiveRaw = req.query['include_inactive'];
+      const includeInactive = includeInactiveRaw === 'true' || includeInactiveRaw === '1';
+
+      const parsedLimit = req.query['limit'] !== undefined
+        ? parseInt(req.query['limit'] as string, 10)
+        : null;
+      const parsedOffset = req.query['offset'] !== undefined
+        ? parseInt(req.query['offset'] as string, 10)
+        : null;
+
       const filter: CustomerFilter = {
         search: (req.query['search'] as string) || null,
-        is_active:
-          req.query['is_active'] !== undefined
+        is_active: includeInactive
+          ? null
+          : req.query['is_active'] !== undefined
             ? req.query['is_active'] === 'true' || req.query['is_active'] === '1'
             : null,
-        limit: req.query['limit'] ? parseInt(req.query['limit'] as string, 10) : null,
-        offset: req.query['offset'] ? parseInt(req.query['offset'] as string, 10) : null,
+        limit: parsedLimit !== null && Number.isFinite(parsedLimit) && parsedLimit >= 0 ? parsedLimit : null,
+        offset: parsedOffset !== null && Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : null,
       };
 
       const customers = await listCustomers(pool, filter);
@@ -201,6 +328,17 @@ export function createCustomerRouter(pool: Pool): Router {
     try {
       const id = req.params['id'] as string;
       const dto = req.body as UpdateCustomerDto;
+
+      // WG4 (F-01): Reject lifecycle status mutations via ordinary PUT so callers cannot
+      // bypass the authenticated Block/Unblock password/PIN gate.
+      if (dto.is_active !== undefined && dto.is_active !== null) {
+        res.status(400).json({
+          error: 'LIFECYCLE_ENDPOINT_REQUIRED',
+          message:
+            'Customer active/blocked status cannot be modified via PUT. Use POST /api/v1/customers/:id/block or /unblock with administrator credentials.',
+        });
+        return;
+      }
 
       const validationErr = validateUpdateCustomer(dto);
       if (validationErr) {
@@ -337,6 +475,90 @@ export function createCustomerRouter(pool: Pool): Router {
     }
   });
 
+  // ── POST /api/customers/:id/block ──────────────────────────────────────────
+  router.post('/:id/block', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only Organization Administrators may block customers' });
+      return;
+    }
+
+    const { admin_password, admin_pin, password: legacyPassword, reason } = (req.body || {}) as {
+      admin_password?: string; admin_pin?: string; password?: string; reason?: string;
+    };
+    const rawPassword = (admin_password || legacyPassword || '').trim();
+    const rawPin = (admin_pin || '').trim();
+
+    const authCheck = await verifyAdminCredentialInternal(pool, identity.user_id, rawPassword, rawPin);
+    if (!authCheck.valid) {
+      res.status(authCheck.statusCode ?? 401).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
+
+    try {
+      const id = req.params['id'] as string;
+      const { customer: updated, changed } = await blockCustomerTx(pool, id, {
+        organizationId: identity.organization_id,
+        branchId: identity.branch_id,
+        userId: identity.user_id,
+        reason: reason ?? null,
+      });
+      res.status(200).json({
+        success: true,
+        changed,
+        message: changed
+          ? 'Customer blocked successfully. Ledger and balances preserved.'
+          : 'Customer is already blocked.',
+        customer: updated,
+      });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/customers/:id/unblock ────────────────────────────────────────
+  router.post('/:id/unblock', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only Organization Administrators may unblock customers' });
+      return;
+    }
+
+    const { admin_password, admin_pin, password: legacyPassword, reason } = (req.body || {}) as {
+      admin_password?: string; admin_pin?: string; password?: string; reason?: string;
+    };
+    const rawPassword = (admin_password || legacyPassword || '').trim();
+    const rawPin = (admin_pin || '').trim();
+
+    const authCheck = await verifyAdminCredentialInternal(pool, identity.user_id, rawPassword, rawPin);
+    if (!authCheck.valid) {
+      res.status(authCheck.statusCode ?? 401).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
+
+    try {
+      const id = req.params['id'] as string;
+      const { customer: updated, changed } = await unblockCustomerTx(pool, id, {
+        organizationId: identity.organization_id,
+        branchId: identity.branch_id,
+        userId: identity.user_id,
+        reason: reason ?? null,
+      });
+      res.status(200).json({
+        success: true,
+        changed,
+        message: changed
+          ? 'Customer unblocked and reactivated successfully.'
+          : 'Customer is already active.',
+        customer: updated,
+      });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
   return router;
 }
 
@@ -453,6 +675,17 @@ export function createCustomerV1Router(pool: Pool): Router {
       const id = req.params['id'] as string;
       const dto = req.body as UpdateCustomerDto;
 
+      // WG4 (F-01): Reject lifecycle status mutations via ordinary PUT so callers cannot
+      // bypass the authenticated Block/Unblock password/PIN gate.
+      if (dto.is_active !== undefined && dto.is_active !== null) {
+        res.status(400).json({
+          error: 'LIFECYCLE_ENDPOINT_REQUIRED',
+          message:
+            'Customer active/blocked status cannot be modified via PUT. Use POST /api/v1/customers/:id/block or /unblock with administrator credentials.',
+        });
+        return;
+      }
+
       const validationErr = validateUpdateCustomer(dto);
       if (validationErr) {
         res.status(400).json({ error: 'UPDATE_FAILED', message: validationErr });
@@ -541,6 +774,90 @@ export function createCustomerV1Router(pool: Pool): Router {
       const id = req.params['id'] as string;
       await deactivateCustomer(pool, id);
       res.status(200).json({ success: true, message: 'Customer deactivated successfully' });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/v1/customers/:id/block ───────────────────────────────────────
+  router.post('/:id/block', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only Organization Administrators may block customers' });
+      return;
+    }
+
+    const { admin_password, admin_pin, password: legacyPassword, reason } = (req.body || {}) as {
+      admin_password?: string; admin_pin?: string; password?: string; reason?: string;
+    };
+    const rawPassword = (admin_password || legacyPassword || '').trim();
+    const rawPin = (admin_pin || '').trim();
+
+    const authCheck = await verifyAdminCredentialInternal(pool, identity.user_id, rawPassword, rawPin);
+    if (!authCheck.valid) {
+      res.status(authCheck.statusCode ?? 401).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
+
+    try {
+      const id = req.params['id'] as string;
+      const { customer: updated, changed } = await blockCustomerTx(pool, id, {
+        organizationId: identity.organization_id,
+        branchId: identity.branch_id,
+        userId: identity.user_id,
+        reason: reason ?? null,
+      });
+      res.status(200).json({
+        success: true,
+        changed,
+        message: changed
+          ? 'Customer blocked successfully. Ledger and balances preserved.'
+          : 'Customer is already blocked.',
+        customer: updated,
+      });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/v1/customers/:id/unblock ─────────────────────────────────────
+  router.post('/:id/unblock', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only Organization Administrators may unblock customers' });
+      return;
+    }
+
+    const { admin_password, admin_pin, password: legacyPassword, reason } = (req.body || {}) as {
+      admin_password?: string; admin_pin?: string; password?: string; reason?: string;
+    };
+    const rawPassword = (admin_password || legacyPassword || '').trim();
+    const rawPin = (admin_pin || '').trim();
+
+    const authCheck = await verifyAdminCredentialInternal(pool, identity.user_id, rawPassword, rawPin);
+    if (!authCheck.valid) {
+      res.status(authCheck.statusCode ?? 401).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
+
+    try {
+      const id = req.params['id'] as string;
+      const { customer: updated, changed } = await unblockCustomerTx(pool, id, {
+        organizationId: identity.organization_id,
+        branchId: identity.branch_id,
+        userId: identity.user_id,
+        reason: reason ?? null,
+      });
+      res.status(200).json({
+        success: true,
+        changed,
+        message: changed
+          ? 'Customer unblocked and reactivated successfully.'
+          : 'Customer is already active.',
+        customer: updated,
+      });
     } catch (err) {
       sendError(req, res, err);
     }

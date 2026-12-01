@@ -18,6 +18,7 @@
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useLocation, useNavigate, useSearchParams, Link } from 'react-router-dom';
+import { resolvePosCustomerEligibility } from '@/features/pos/components/CustomerSelector';
 import {
   Smartphone,
   Search,
@@ -43,6 +44,9 @@ import {
   ArrowUpFromLine,
   Receipt,
   ExternalLink,
+  Ban,
+  BookOpen,
+  AlertCircle,
   ScanBarcode,
 } from 'lucide-react';
 import { Button, Card } from '@/components/ui';
@@ -304,8 +308,11 @@ export const MobileSaleDashboard: React.FC = () => {
     setIsCustomersLoading(true);
     customerSearchTimerRef.current = setTimeout(async () => {
       try {
-        const res = await customerApi.searchCustomers(q);
-        setCustomerResults(res.data || []);
+        const res = await customerApi.searchCustomers(q, { includeInactive: true });
+        const list = res.data || [];
+        setCustomerResults(list);
+        const firstSelectable = list.findIndex((c) => !resolvePosCustomerEligibility(c).isBlocked);
+        setCustomerSelectedIndex(firstSelectable >= 0 ? firstSelectable : -1);
       } catch {
         setCustomerResults([]);
       } finally {
@@ -766,6 +773,13 @@ export const MobileSaleDashboard: React.FC = () => {
 
   // ── Customer Selector Handlers ──
   const handleSelectCustomer = (c: DBCustomer) => {
+    if (resolvePosCustomerEligibility(c).isBlocked) {
+      toast.error(
+        'Customer is blocked and cannot be selected for a new sale. Use View Ledger to inspect history or collect payments.',
+        { id: 'mobile-pos-blocked-customer' }
+      );
+      return;
+    }
     setCustomer({
       id: c.id || (c as any)._id,
       name: c.name,
@@ -780,21 +794,46 @@ export const MobileSaleDashboard: React.FC = () => {
     setCustomerSelectedIndex(0);
   };
 
+  const handleViewCustomerLedger = (c: DBCustomer) => {
+    const customerId = c.id || (c as any)._id;
+    if (!customerId) return;
+    setCustomerDropdownOpen(false);
+    setCustomerSearchTerm('');
+    navigate(`/dashboard/shop-admin/customers/${customerId}`);
+  };
+
+  const findNextSelectableMobileCustomer = (fromIndex: number, direction: 1 | -1): number => {
+    let idx = fromIndex + direction;
+    while (idx >= 0 && idx < customerResults.length) {
+      if (!resolvePosCustomerEligibility(customerResults[idx]).isBlocked) {
+        return idx;
+      }
+      idx += direction;
+    }
+    return fromIndex;
+  };
+
   const handleCustomerKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!isCustomerDropdownOpen || customerResults.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setCustomerSelectedIndex((prev) =>
-        prev < customerResults.length - 1 ? prev + 1 : prev
-      );
+      setCustomerSelectedIndex((prev) => findNextSelectableMobileCustomer(prev, 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setCustomerSelectedIndex((prev) => (prev > 0 ? prev - 1 : 0));
+      setCustomerSelectedIndex((prev) => findNextSelectableMobileCustomer(prev, -1));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (customerResults[customerSelectedIndex]) {
-        handleSelectCustomer(customerResults[customerSelectedIndex]);
+      const target = customerSelectedIndex >= 0 ? customerResults[customerSelectedIndex] : undefined;
+      if (!target) {
+        if (customerResults.every((c) => resolvePosCustomerEligibility(c).isBlocked)) {
+          toast.error(
+            'Customer is blocked and cannot be selected for a new sale. Use View Ledger to inspect history or collect payments.',
+            { id: 'mobile-pos-blocked-customer' }
+          );
+        }
+        return;
       }
+      handleSelectCustomer(target);
     } else if (e.key === 'Escape') {
       setCustomerDropdownOpen(false);
     }
@@ -1753,31 +1792,135 @@ export const MobileSaleDashboard: React.FC = () => {
                     <Loader2 className="w-3.5 h-3.5 animate-spin" /> Searching customers...
                   </div>
                 ) : customerResults.length > 0 ? (
-                  <ul className="space-y-0.5">
-                    {customerResults.map((cust, index) => (
-                      <li
-                        key={cust.id || (cust as any)._id}
-                        className={`px-3 py-2 rounded-lg cursor-pointer flex justify-between items-center transition-colors ${
-                          index === customerSelectedIndex
-                            ? 'bg-primary/10 text-primary font-bold'
-                            : 'hover:bg-surface-hover text-text-primary'
-                        }`}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          handleSelectCustomer(cust);
-                        }}
-                      >
-                        <div className="flex flex-col min-w-0">
-                          <span className="text-xs font-bold truncate">{cust.name}</span>
-                          <span className="text-[10px] text-text-muted">
-                            {cust.phone || cust.mobile || 'No phone'}
-                          </span>
-                        </div>
-                        <div className="text-xs font-black tabular-nums text-text-secondary shrink-0">
-                          Rs {(cust.currentBalance || 0).toLocaleString()}
-                        </div>
-                      </li>
-                    ))}
+                  <ul className="space-y-1">
+                    {customerResults.map((cust, index) => {
+                      const eligibility = resolvePosCustomerEligibility(cust);
+                      const isBlocked = eligibility.isBlocked;
+                      const isCreditLimitReached = eligibility.isCreditLimitReached;
+                      const isHighlighted = !isBlocked && index === customerSelectedIndex;
+
+                      if (isBlocked) {
+                        return (
+                          <li
+                            key={cust.id || (cust as any)._id}
+                            aria-disabled="true"
+                            data-customer-eligibility="BLOCKED"
+                            className="px-3 py-2 rounded-lg border border-red-200/80 dark:border-red-900/50 bg-red-50/70 dark:bg-red-950/25 opacity-80 cursor-not-allowed flex justify-between items-center gap-2 transition-colors"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleSelectCustomer(cust);
+                            }}
+                          >
+                            <div className="flex flex-col min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-bold truncate text-red-700 dark:text-red-400">
+                                  {cust.name}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300 border border-red-200 dark:border-red-800 inline-flex items-center gap-0.5 shrink-0">
+                                  <Ban className="w-2.5 h-2.5" />
+                                  Blocked
+                                </span>
+                              </div>
+                              <span className="text-[10px] text-red-600/80 dark:text-red-400/80 truncate">
+                                {cust.phone || cust.mobile || 'No phone'} · New sales disabled
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-black tabular-nums text-red-700/80 dark:text-red-400/80">
+                                Rs {(cust.currentBalance || 0).toLocaleString()}
+                              </span>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleViewCustomerLedger(cust);
+                                }}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                }}
+                                className="px-2 py-1 rounded-md bg-white dark:bg-gray-900 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                title="Open Customer Ledger & Receive Payment"
+                              >
+                                <BookOpen className="w-3 h-3" />
+                                View Ledger
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      }
+
+                      if (isCreditLimitReached) {
+                        return (
+                          <li
+                            key={cust.id || (cust as any)._id}
+                            data-customer-eligibility="CREDIT_LIMIT_REACHED"
+                            className={`px-3 py-2 rounded-lg cursor-pointer flex justify-between items-center gap-2 transition-colors border ${
+                              isHighlighted
+                                ? 'bg-blue-100/80 dark:bg-blue-950/50 border-blue-300 dark:border-blue-700 text-blue-800 dark:text-blue-200 font-bold'
+                                : 'bg-blue-50/60 dark:bg-blue-950/20 border-blue-200/70 dark:border-blue-900/50 hover:bg-blue-100/60 dark:hover:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                            }`}
+                            onMouseEnter={() => setCustomerSelectedIndex(index)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSelectCustomer(cust);
+                            }}
+                          >
+                            <div className="flex flex-col min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-xs font-bold truncate text-blue-700 dark:text-blue-300">
+                                  {cust.name}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-200 border border-blue-200 dark:border-blue-700 inline-flex items-center gap-0.5 shrink-0">
+                                  <AlertCircle className="w-2.5 h-2.5" />
+                                  Credit Limit Reached
+                                </span>
+                              </div>
+                              <span className="text-[10px] text-blue-600/80 dark:text-blue-400/80 truncate">
+                                {cust.phone || cust.mobile || 'No phone'} · Cash sales allowed
+                              </span>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="text-xs font-black tabular-nums text-blue-700 dark:text-blue-300">
+                                Rs {(cust.currentBalance || 0).toLocaleString()}
+                              </div>
+                              <div className="text-[9px] font-semibold tabular-nums text-blue-600/80 dark:text-blue-400/80">
+                                Limit: Rs {(cust.creditLimit || 0).toLocaleString()}
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      }
+
+                      return (
+                        <li
+                          key={cust.id || (cust as any)._id}
+                          data-customer-eligibility="ACTIVE"
+                          className={`px-3 py-2 rounded-lg cursor-pointer flex justify-between items-center transition-colors ${
+                            isHighlighted
+                              ? 'bg-primary/10 text-primary font-bold'
+                              : 'hover:bg-surface-hover text-text-primary'
+                          }`}
+                          onMouseEnter={() => setCustomerSelectedIndex(index)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSelectCustomer(cust);
+                          }}
+                        >
+                          <div className="flex flex-col min-w-0">
+                            <span className="text-xs font-bold truncate">{cust.name}</span>
+                            <span className="text-[10px] text-text-muted">
+                              {cust.phone || cust.mobile || 'No phone'}
+                            </span>
+                          </div>
+                          <div className="text-xs font-black tabular-nums text-text-secondary shrink-0">
+                            Rs {(cust.currentBalance || 0).toLocaleString()}
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : (
                   <div className="p-3 text-xs text-text-muted text-center">

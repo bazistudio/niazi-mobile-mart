@@ -93,6 +93,10 @@ export interface DBCustomer {
   createdAt?: number;
   email?: string;
   address?: string;
+  is_active?: boolean;
+  availableCredit?: number;
+  creditLimitReached?: boolean;
+  posEligibility?: 'ACTIVE' | 'CREDIT_LIMIT_REACHED' | 'BLOCKED';
 }
 
 export interface DBSupplier {

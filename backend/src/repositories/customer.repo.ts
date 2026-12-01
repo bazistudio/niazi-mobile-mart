@@ -57,6 +57,8 @@ export interface Customer {
   updated_at: string;
 }
 
+export type PosCustomerEligibility = 'ACTIVE' | 'CREDIT_LIMIT_REACHED' | 'BLOCKED';
+
 export interface CustomerSummaryDto {
   id: string;
   customer_code: string;
@@ -66,6 +68,47 @@ export interface CustomerSummaryDto {
   outstanding_balance: number;
   is_active: boolean;
   created_at: string;
+  available_credit: number;
+  credit_limit_reached: boolean;
+  pos_eligibility: PosCustomerEligibility;
+}
+
+/**
+ * Derives POS credit & lifecycle eligibility directly from the canonical
+ * payment.engine.ts projected-outstanding model:
+ *   B1 = B0 + I - T, projectedOutstanding = max(0, B1)
+ *   - credit_limit === 0: projectedOutstanding <= 0
+ *   - credit_limit > 0:   projectedOutstanding <= credit_limit
+ * Maximum zero-tender invoice headroom is therefore max(0, credit_limit - B0).
+ * Credit limit is exhausted when an active customer owes >= credit_limit (for credit_limit > 0)
+ * or carries positive debt on a 0-credit account (credit_limit === 0 && B0 > 0).
+ */
+export function deriveCustomerPosEligibility(
+  isActive: boolean,
+  creditLimit: number,
+  outstandingBalance: number
+): {
+  available_credit: number;
+  credit_limit_reached: boolean;
+  pos_eligibility: PosCustomerEligibility;
+} {
+  const safeLimit = Number.isFinite(creditLimit) ? Math.max(0, creditLimit) : 0;
+  const safeBalance = Number.isFinite(outstandingBalance) ? outstandingBalance : 0;
+  const availableCredit = Math.max(0, safeLimit - safeBalance);
+  const creditLimitReached =
+    (safeLimit > 0 && safeBalance >= safeLimit) ||
+    (safeLimit === 0 && safeBalance > 0);
+  const posEligibility: PosCustomerEligibility = !isActive
+    ? 'BLOCKED'
+    : creditLimitReached
+      ? 'CREDIT_LIMIT_REACHED'
+      : 'ACTIVE';
+
+  return {
+    available_credit: availableCredit,
+    credit_limit_reached: creditLimitReached,
+    pos_eligibility: posEligibility,
+  };
 }
 
 export interface CustomerDetailDto {
@@ -426,31 +469,40 @@ export async function listCustomers(
       isActive = Number(isActiveRaw) === 1;
     }
 
+    const creditLimit = Number(row['credit_limit']);
+    const outstandingBalance = Number(row['outstanding_balance']);
+    const eligibility = deriveCustomerPosEligibility(isActive, creditLimit, outstandingBalance);
+
     return {
       id: row['id'] as string,
       customer_code: row['customer_code'] as string,
       name: row['name'] as string,
       phone: row['phone'] as string,
-      credit_limit: Number(row['credit_limit']),
-      outstanding_balance: Number(row['outstanding_balance']),
+      credit_limit: creditLimit,
+      outstanding_balance: outstandingBalance,
       is_active: isActive,
       created_at: row['created_at'] as string,
+      available_credit: eligibility.available_credit,
+      credit_limit_reached: eligibility.credit_limit_reached,
+      pos_eligibility: eligibility.pos_eligibility,
     };
   });
 }
 
 /**
- * Searches active customers by name, phone, or customer code.
- * Mirrors PostgresCustomerRepository::search_customers() which delegates to list_customers
- * with: search=Some(query), is_active=Some(true), limit=Some(50), offset=None
+ * Searches customers by name, phone, or customer code.
+ * Mirrors PostgresCustomerRepository::search_customers() which delegates to list_customers.
+ * When includeInactive is true (POS search), returns both active and blocked customers
+ * so cashiers can identify blocked customers and open their ledger without creating a sale.
  */
 export async function searchCustomers(
   pool: Pool,
-  query: string
+  query: string,
+  includeInactive = false
 ): Promise<CustomerSummaryDto[]> {
   return listCustomers(pool, {
     search: query,
-    is_active: true,
+    is_active: includeInactive ? null : true,
     limit: 50,
     offset: null,
   });
@@ -524,6 +576,180 @@ export async function deactivateCustomer(pool: Pool, id: string): Promise<void> 
   if (result.rowCount === 0) {
     throw new CustomerRepoError(`Customer '${id}' not found`, 404);
   }
+}
+
+/**
+ * Blocks a customer administratively.
+ * Reversible soft block — preserves all ledger records, sales, balances, and history.
+ *
+ * Returns updated Customer object.
+ * If customer is not found: 404.
+ */
+export async function blockCustomer(pool: Pool, id: string): Promise<Customer> {
+  const now = new Date().toISOString();
+  const result = await pool.query(
+    `UPDATE customers 
+     SET is_active = 0, updated_at = $2 
+     WHERE id = $1 
+     RETURNING id, customer_code, name, phone, alternate_phone, email, address, notes,
+               credit_limit, is_active, created_at, updated_at`,
+    [id, now]
+  );
+
+  if (result.rowCount === 0) {
+    throw new CustomerRepoError(`Customer '${id}' not found`, 404);
+  }
+
+  return mapCustomerRow(result.rows[0] as Record<string, unknown>);
+}
+
+/**
+ * Unblocks / reactivates a customer administratively.
+ * Restores active status (is_active = 1) without altering any financial balances or credit limits.
+ *
+ * Returns updated Customer object.
+ * If customer is not found: 404.
+ */
+export async function unblockCustomer(pool: Pool, id: string): Promise<Customer> {
+  const now = new Date().toISOString();
+  const result = await pool.query(
+    `UPDATE customers 
+     SET is_active = 1, updated_at = $2 
+     WHERE id = $1 
+     RETURNING id, customer_code, name, phone, alternate_phone, email, address, notes,
+               credit_limit, is_active, created_at, updated_at`,
+    [id, now]
+  );
+
+  if (result.rowCount === 0) {
+    throw new CustomerRepoError(`Customer '${id}' not found`, 404);
+  }
+
+  return mapCustomerRow(result.rows[0] as Record<string, unknown>);
+}
+
+export interface CustomerLifecycleActor {
+  organizationId?: string | null;
+  branchId?: string | null;
+  userId?: string | null;
+  reason?: string | null;
+}
+
+export interface CustomerLifecycleResult {
+  customer: Customer;
+  changed: boolean;
+}
+
+/**
+ * WG4 (F-06): Atomic customer lifecycle transition (BLOCK or UNBLOCK).
+ * Executes row lock (FOR UPDATE), conditional status update, and org-wide
+ * change_log insertion inside a SINGLE PostgreSQL transaction:
+ *   - If audit/change_log insertion fails, the status update is rolled back.
+ *   - Works safely when Org Admin identity.branch_id is NULL (via writeChangeLogOrgWide).
+ *   - Idempotent: if customer is already in target state, commits with changed=false
+ *     and does NOT emit a duplicate audit/change_log event.
+ */
+async function setCustomerLifecycleStatusTx(
+  pool: Pool,
+  id: string,
+  targetActive: boolean,
+  actor: CustomerLifecycleActor
+): Promise<CustomerLifecycleResult> {
+  const client: PoolClient = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query(
+      `SELECT id, customer_code, name, phone, alternate_phone, email, address, notes,
+              credit_limit, is_active, created_at, updated_at
+       FROM customers
+       WHERE id = $1
+       FOR UPDATE`,
+      [id]
+    );
+
+    if (lockRes.rowCount === 0 || !lockRes.rows[0]) {
+      throw new CustomerRepoError(`Customer '${id}' not found`, 404);
+    }
+
+    const existing = mapCustomerRow(lockRes.rows[0] as Record<string, unknown>);
+
+    // Idempotent no-op: do not rewrite row or emit duplicate audit event
+    if (existing.is_active === targetActive) {
+      await client.query('COMMIT');
+      return { customer: existing, changed: false };
+    }
+
+    const now = new Date().toISOString();
+    const targetInt = targetActive ? 1 : 0;
+    const updRes = await client.query(
+      `UPDATE customers
+       SET is_active = $1, updated_at = $2
+       WHERE id = $3
+       RETURNING id, customer_code, name, phone, alternate_phone, email, address, notes,
+                 credit_limit, is_active, created_at, updated_at`,
+      [targetInt, now, id]
+    );
+
+    const updated = mapCustomerRow(updRes.rows[0] as Record<string, unknown>);
+    const orgId = actor.organizationId?.trim() || NIAZI_ORGANIZATION_ID;
+    let auditBranchId = actor.branchId?.trim() || null;
+    if (!auditBranchId) {
+      // Org Admin identities often have branch_id = NULL, while change_log.branch_id
+      // is NOT NULL with FK to branches(id). Resolve an active branch (preferring MAIN)
+      // or fall back to canonical Main Branch ('00000000-0000-0000-0000-000000000002').
+      const branchRes = await client.query<{ id: string }>(
+        `SELECT id FROM branches WHERE is_active = 1 AND organization_id = $1 ORDER BY (code = 'MAIN') DESC, created_at ASC LIMIT 1`,
+        [orgId]
+      );
+      auditBranchId = branchRes.rows[0]?.id || '00000000-0000-0000-0000-000000000002';
+    }
+
+    await writeChangeLogOrgWide(client, {
+      organizationId: orgId,
+      branchId: auditBranchId,
+      eventType: targetActive ? 'CUSTOMER_UNBLOCKED' : 'CUSTOMER_BLOCKED',
+      entityType: 'customer',
+      entityId: id,
+      payloadStr: JSON.stringify({
+        customer_id: id,
+        name: updated.name,
+        is_active: targetActive,
+        reason: actor.reason ?? null,
+        performed_by: actor.userId ?? null,
+      }),
+      notifyBranchId: null,
+    });
+
+    await client.query('COMMIT');
+    return { customer: updated, changed: true };
+  } catch (err: unknown) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err instanceof CustomerRepoError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CustomerRepoError(
+      `Failed to ${targetActive ? 'unblock' : 'block'} customer: ${msg}`,
+      500
+    );
+  } finally {
+    client.release();
+  }
+}
+
+export async function blockCustomerTx(
+  pool: Pool,
+  id: string,
+  actor: CustomerLifecycleActor
+): Promise<CustomerLifecycleResult> {
+  return setCustomerLifecycleStatusTx(pool, id, false, actor);
+}
+
+export async function unblockCustomerTx(
+  pool: Pool,
+  id: string,
+  actor: CustomerLifecycleActor
+): Promise<CustomerLifecycleResult> {
+  return setCustomerLifecycleStatusTx(pool, id, true, actor);
 }
 
 /**

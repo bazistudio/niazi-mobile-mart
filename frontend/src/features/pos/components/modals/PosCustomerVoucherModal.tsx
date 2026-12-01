@@ -1181,7 +1181,12 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
                         setSelectedCustIdx((i) => Math.max(i - 1, 0));
                       } else if (e.key === 'Enter' && customerResults[selectedCustIdx]) {
                         e.preventDefault();
-                        setSelectedCustomer(customerResults[selectedCustIdx]);
+                        const target = customerResults[selectedCustIdx];
+                        if (target.is_active === false || target.posEligibility === 'BLOCKED') {
+                          toast.error('Customer is blocked and cannot receive new vouchers.');
+                          return;
+                        }
+                        setSelectedCustomer(target);
                         setCustomerQuery('');
                         setCustDropOpen(false);
                       } else if (e.key === 'Escape') {
@@ -1198,31 +1203,49 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
                         <div className="p-3 text-xs text-text-muted text-center">Searching customers...</div>
                       ) : customerResults.length > 0 ? (
                         <ul className="space-y-0.5">
-                          {customerResults.map((c, idx) => (
-                            <li
-                              key={(c as any).id || (c as any)._id}
-                              onMouseDown={() => {
-                                setSelectedCustomer(c);
-                                setCustomerQuery('');
-                                setCustDropOpen(false);
-                              }}
-                              className={`px-3 py-2 rounded-lg cursor-pointer flex justify-between items-center transition-colors ${
-                                idx === selectedCustIdx
-                                  ? 'bg-teal-500/10 text-teal-600'
-                                  : 'hover:bg-surface-hover text-text-primary'
-                              }`}
-                            >
-                              <div>
-                                <p className="text-xs font-bold">{c.name}</p>
-                                <p className="text-[10px] text-text-muted">
-                                  {c.phone || (c as any).mobile || 'No phone'}
-                                </p>
-                              </div>
-                              <span className="text-xs font-black tabular-nums text-text-secondary shrink-0">
-                                Rs {((c as any).currentBalance || 0).toLocaleString()}
-                              </span>
-                            </li>
-                          ))}
+                          {customerResults.map((c, idx) => {
+                            const isBlocked = c.is_active === false || c.posEligibility === 'BLOCKED';
+                            return (
+                              <li
+                                key={(c as any).id || (c as any)._id}
+                                aria-disabled={isBlocked ? 'true' : undefined}
+                                onMouseDown={(e) => {
+                                  if (isBlocked) {
+                                    e.preventDefault();
+                                    toast.error('Customer is blocked and cannot receive new vouchers.');
+                                    return;
+                                  }
+                                  setSelectedCustomer(c);
+                                  setCustomerQuery('');
+                                  setCustDropOpen(false);
+                                }}
+                                className={`px-3 py-2 rounded-lg flex justify-between items-center transition-colors ${
+                                  isBlocked
+                                    ? 'opacity-70 bg-red-50/70 dark:bg-red-950/25 text-red-700 dark:text-red-400 cursor-not-allowed'
+                                    : idx === selectedCustIdx
+                                      ? 'bg-teal-500/10 text-teal-600 cursor-pointer'
+                                      : 'hover:bg-surface-hover text-text-primary cursor-pointer'
+                                }`}
+                              >
+                                <div>
+                                  <p className="text-xs font-bold flex items-center gap-1.5">
+                                    <span>{c.name}</span>
+                                    {isBlocked && (
+                                      <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300">
+                                        Blocked
+                                      </span>
+                                    )}
+                                  </p>
+                                  <p className="text-[10px] text-text-muted">
+                                    {c.phone || (c as any).mobile || 'No phone'}
+                                  </p>
+                                </div>
+                                <span className="text-xs font-black tabular-nums text-text-secondary shrink-0">
+                                  Rs {((c as any).currentBalance || 0).toLocaleString()}
+                                </span>
+                              </li>
+                            );
+                          })}
                         </ul>
                       ) : (
                         <div className="p-3 text-xs text-text-muted text-center">

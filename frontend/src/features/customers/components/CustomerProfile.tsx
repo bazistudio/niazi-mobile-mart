@@ -5,7 +5,8 @@ import { customerApi } from '@/services/customer.api';
 import { LedgerBook } from '@/features/ledger/components/LedgerBook';
 import { InvoicePreviewModal } from '@/features/history/components/InvoicePreviewModal';
 import { HistoryItem } from '@/features/history/types/history.types';
-import { Phone, MapPin, FileText, ShoppingCart, DollarSign, Calendar, Printer, Edit, Plus, CreditCard, ArrowLeft, ChevronDown, ChevronUp, Download, Loader2, Scale } from 'lucide-react';
+import { Phone, MapPin, FileText, ShoppingCart, DollarSign, Calendar, Printer, Edit, Plus, CreditCard, ArrowLeft, ChevronDown, ChevronUp, Download, Loader2, Scale, Ban, CheckCircle2, UserCheck } from 'lucide-react';
+import { BlockCustomerModal } from './modals/DeleteCustomerModal';
 import { usePrintStore } from '@/lib/printer';
 import { downloadHtmlAsPdf } from '@/lib/printer/pdfExport';
 import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
@@ -32,6 +33,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
   const [expandedInvoices, setExpandedInvoices] = useState<Record<string, boolean>>({});
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [isOpeningBalanceModalOpen, setIsOpeningBalanceModalOpen] = useState(false);
+  const [lifecycleActionMode, setLifecycleActionMode] = useState<'block' | 'unblock' | null>(null);
   const [previewHistoryItem, setPreviewHistoryItem] = useState<HistoryItem | null>(null);
   const [isPdfLoading, setIsPdfLoading] = useState(false);
 
@@ -188,10 +190,27 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
 
           {/* Profile Card */}
           <div className={`${cardClass} p-5 flex flex-col items-center text-center`}>
-            <div className="w-16 h-16 bg-primary/10 rounded-full flex items-center justify-center text-primary text-2xl font-black mb-3">
+            <div className={`w-16 h-16 rounded-full flex items-center justify-center text-2xl font-black mb-3 ${
+              customer.is_active === false
+                ? 'bg-red-100 text-red-700 dark:bg-red-950/40 dark:text-red-400'
+                : 'bg-primary/10 text-primary'
+            }`}>
               {customer.name.charAt(0).toUpperCase()}
             </div>
             <h2 className="text-lg font-bold text-text-primary mb-1">{customer.name}</h2>
+            <div className="mb-1">
+              {customer.is_active === false ? (
+                <span className="px-2.5 py-0.5 inline-flex items-center gap-1 text-[11px] font-black uppercase tracking-wider rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300 border border-red-200 dark:border-red-800">
+                  <Ban className="w-3 h-3" />
+                  Blocked
+                </span>
+              ) : (
+                <span className="px-2.5 py-0.5 inline-flex items-center gap-1 text-[11px] font-black uppercase tracking-wider rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  <CheckCircle2 className="w-3 h-3" />
+                  Active
+                </span>
+              )}
+            </div>
 
             <div className="space-y-2 mt-3 text-left w-full text-sm">
               {[
@@ -215,10 +234,31 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
             <h3 className="text-xs font-bold text-text-muted uppercase tracking-wider mb-2">Quick Actions</h3>
             <button
               type="button"
-              onClick={() => navigate(`/dashboard/shop-admin/pos?customerId=${customer.id}`)}
-              className={`${actionBtnClass} bg-primary/10 text-primary hover:bg-primary/20 cursor-pointer`}
+              disabled={customer.is_active === false}
+              onClick={() => {
+                if (customer.is_active === false) return;
+                navigate(`/dashboard/shop-admin/pos?customerId=${customer.id}`);
+              }}
+              className={`${actionBtnClass} ${
+                customer.is_active === false
+                  ? 'opacity-50 cursor-not-allowed bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-400 border border-red-200 dark:border-red-900/50'
+                  : 'bg-primary/10 text-primary hover:bg-primary/20 cursor-pointer'
+              }`}
+              title={
+                customer.is_active === false
+                  ? 'Customer is blocked. New sales are prohibited; ledger and payment collection remain available.'
+                  : 'Open POS for this customer'
+              }
             >
-              <ShoppingCart className="w-4 h-4" /> New Sale
+              {customer.is_active === false ? (
+                <>
+                  <Ban className="w-4 h-4" /> Blocked — New Sales Disabled
+                </>
+              ) : (
+                <>
+                  <ShoppingCart className="w-4 h-4" /> New Sale
+                </>
+              )}
             </button>
             <button
               type="button"
@@ -227,6 +267,25 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
             >
               <CreditCard className="w-4 h-4" /> Receive Payment
             </button>
+            {isOrgAdmin && (
+              customer.is_active === false ? (
+                <button
+                  type="button"
+                  onClick={() => setLifecycleActionMode('unblock')}
+                  className={`${actionBtnClass} bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20 cursor-pointer`}
+                >
+                  <UserCheck className="w-4 h-4" /> Unblock Customer
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setLifecycleActionMode('block')}
+                  className={`${actionBtnClass} bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 cursor-pointer`}
+                >
+                  <Ban className="w-4 h-4" /> Block Customer
+                </button>
+              )
+            )}
             {isOrgAdmin && (
               <button
                 type="button"
@@ -450,6 +509,21 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
           customerId={customer.id}
           customerName={customer.name}
           onSuccess={() => {
+            fetchDetail();
+            refetchLedger();
+          }}
+        />
+      )}
+
+      {/* Authenticated Block / Unblock Modal — org-admin only */}
+      {isOrgAdmin && (
+        <BlockCustomerModal
+          isOpen={Boolean(lifecycleActionMode)}
+          onClose={() => setLifecycleActionMode(null)}
+          customer={customer}
+          mode={lifecycleActionMode || 'block'}
+          onSuccess={() => {
+            setLifecycleActionMode(null);
             fetchDetail();
             refetchLedger();
           }}

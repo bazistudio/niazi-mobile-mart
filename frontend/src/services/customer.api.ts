@@ -11,6 +11,10 @@ function mapSummaryToDBCustomer(c: CustomerSummaryDto): DBCustomer {
     phone: c.phone,
     currentBalance: c.outstanding_balance,
     creditLimit: c.credit_limit,
+    is_active: c.is_active ?? true,
+    availableCredit: c.available_credit,
+    creditLimitReached: c.credit_limit_reached,
+    posEligibility: c.pos_eligibility,
     createdAt: new Date(c.created_at).getTime(),
   };
 }
@@ -25,6 +29,7 @@ function mapCustomerToDBCustomer(c: Customer, balance = 0): DBCustomer {
     phone: c.phone,
     currentBalance: balance,
     creditLimit: c.credit_limit,
+    is_active: c.is_active ?? true,
     createdAt: new Date(c.created_at).getTime(),
   };
 }
@@ -61,19 +66,25 @@ export const customerApi = {
     }
   },
 
-  searchCustomers: async (keyword: string): Promise<{
+  searchCustomers: async (
+    keyword: string,
+    options?: { includeInactive?: boolean }
+  ): Promise<{
     success: boolean;
     data: DBCustomer[];
   }> => {
     try {
       if (!keyword || !keyword.trim()) {
-        const all = await tauriClient.customerList({ limit: 50 });
+        const all = await tauriClient.customerList({
+          limit: 50,
+          is_active: options?.includeInactive ? null : undefined,
+        });
         return {
           success: true,
           data: all.map(mapSummaryToDBCustomer),
         };
       }
-      const results = await tauriClient.customerSearch(keyword.trim());
+      const results = await tauriClient.customerSearch(keyword.trim(), options);
       return {
         success: true,
         data: results.map(mapSummaryToDBCustomer),
@@ -155,6 +166,56 @@ export const customerApi = {
     } catch (err: any) {
       console.error('Failed to deactivate customer:', err);
       throw new Error(err?.response?.data?.message || err?.message || err?.toString() || 'Failed to deactivate customer');
+    }
+  },
+
+  blockCustomer: async (
+    id: string,
+    credential: { admin_password?: string; admin_pin?: string },
+    reason?: string | null
+  ): Promise<{
+    success: boolean;
+    changed: boolean;
+    message: string;
+  }> => {
+    if (!credential || (!credential.admin_password?.trim() && !credential.admin_pin?.trim())) {
+      throw new Error('Administrator password or PIN is required to block a customer');
+    }
+    try {
+      const res = await tauriClient.customerBlock(id, credential, reason);
+      return {
+        success: res.success,
+        changed: res.changed,
+        message: res.message || 'Customer blocked successfully',
+      };
+    } catch (err: any) {
+      console.error('Failed to block customer:', err);
+      throw new Error(err?.response?.data?.message || err?.message || err?.toString() || 'Failed to block customer');
+    }
+  },
+
+  unblockCustomer: async (
+    id: string,
+    credential: { admin_password?: string; admin_pin?: string },
+    reason?: string | null
+  ): Promise<{
+    success: boolean;
+    changed: boolean;
+    message: string;
+  }> => {
+    if (!credential || (!credential.admin_password?.trim() && !credential.admin_pin?.trim())) {
+      throw new Error('Administrator password or PIN is required to unblock a customer');
+    }
+    try {
+      const res = await tauriClient.customerUnblock(id, credential, reason);
+      return {
+        success: res.success,
+        changed: res.changed,
+        message: res.message || 'Customer unblocked and reactivated successfully',
+      };
+    } catch (err: any) {
+      console.error('Failed to unblock customer:', err);
+      throw new Error(err?.response?.data?.message || err?.message || err?.toString() || 'Failed to unblock customer');
     }
   },
 
