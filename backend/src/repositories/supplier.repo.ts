@@ -420,7 +420,7 @@ export class SupplierRepo {
           `SELECT purchase_id, id, product_name_snapshot, sku_snapshot,
                   quantity, unit_cost, line_total
            FROM purchase_lines
-           WHERE purchase_id = ANY($1::uuid[])
+           WHERE purchase_id = ANY($1::text[])
            ORDER BY created_at`,
           [purchaseIds]
         );

@@ -378,7 +378,7 @@ export async function completePurchase(
     const productIds = dto.lines.map(l => l.product_id.trim());
     const productRes = await client.query(
       `SELECT id, name, sku, average_cost, sale_price
-       FROM products WHERE id = ANY($1::uuid[])`,
+       FROM products WHERE id = ANY($1::text[])`,
       [productIds]
     );
     const productMap = new Map<string, {

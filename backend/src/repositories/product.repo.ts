@@ -1873,6 +1873,8 @@ export async function getLowStockItems(
   pool: Pool,
   branchId: string
 ): Promise<LowStockRow[]> {
+  const caps = await getSchemaCaps(pool);
+  const activePredicate = caps.isActiveBool ? 'TRUE' : '1';
   const sql = `
     SELECT
       p.id          AS product_id,
@@ -1885,7 +1887,7 @@ export async function getLowStockItems(
     FROM products p
     JOIN branches b ON b.id = $1
     LEFT JOIN stock s ON s.product_id = p.id AND s.branch_id = $1
-    WHERE p.is_active = TRUE
+    WHERE p.is_active = ${activePredicate}
       AND COALESCE(s.quantity, 0) <= COALESCE(p.low_stock_threshold, 5)
     ORDER BY COALESCE(s.quantity, 0) ASC, p.name ASC
     LIMIT 500
