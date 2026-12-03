@@ -2,7 +2,12 @@ import React, { useState } from 'react';
 import { Link, useLocation, Outlet } from 'react-router-dom';
 import { InventoryFilterProvider, useInventoryFilters } from './InventoryFilterContext';
 import { InventoryFilterBar } from './InventoryFilterBar';
-import { useInventoryUIStore } from '@/features/inventory/store/inventory-ui.store';
+import {
+  useInventoryUIStore,
+  STOCK_THRESHOLD_OPTIONS,
+  StockThresholdFilter,
+  matchesStockThreshold,
+} from '@/features/inventory/store/inventory-ui.store';
 import { useDemandStore } from '@/features/inventory/store/demand.store';
 import { usePermissions } from '@/lib/auth/usePermissions';
 import { PERMISSIONS } from '@/constants/permissions';
@@ -28,7 +33,7 @@ function WorkspaceHeaderActions({
   isPurchases: boolean;
 }) {
   const [formatInMillions, setFormatInMillions] = useState(false);
-  const { setAddProductOpen } = useInventoryUIStore();
+  const { setAddProductOpen, stockThresholdFilter, setStockThresholdFilter } = useInventoryUIStore();
   const { filters } = useInventoryFilters();
   const demandCount = useDemandStore((s) => s.demandItems.length);
 
@@ -44,8 +49,12 @@ function WorkspaceHeaderActions({
     qualityId: filters.qualityId,
   });
 
+  const thresholdFilteredProducts = (isProducts || isStock || isLowStock)
+    ? filteredProducts.filter((p) => matchesStockThreshold(p.stock, stockThresholdFilter))
+    : filteredProducts;
+
   // Calculate live volume of the currently filtered products
-  const filteredVolume = filteredProducts.reduce(
+  const filteredVolume = thresholdFilteredProducts.reduce(
     (sum, p) => sum + ((p.stock || 0) * (p.purchasePrice || 0)),
     0
   );
@@ -56,7 +65,8 @@ function WorkspaceHeaderActions({
     filters.brandId ||
     filters.companyId ||
     filters.colorId ||
-    filters.qualityId
+    filters.qualityId ||
+    ((isProducts || isStock || isLowStock) && stockThresholdFilter !== 'in_stock')
   );
 
   const formatCurrency = (value: number) => {
@@ -137,6 +147,24 @@ function WorkspaceHeaderActions({
           </Link>
         )}
       </nav>
+
+      {/* Center Stock Threshold Filter Bar (Products, Stock & Low Stock tabs) */}
+      {(isProducts || isStock || isLowStock) && (
+        <div className="flex items-center pb-1.5">
+          <select
+            aria-label="Stock quantity threshold filter"
+            value={stockThresholdFilter}
+            onChange={(e) => setStockThresholdFilter(e.target.value as StockThresholdFilter)}
+            className="px-3 py-1.5 text-sm font-semibold rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100 hover:border-[#006970] focus:outline-none focus:ring-2 focus:ring-[#006970]/30 focus:border-[#006970] shadow-xs transition-colors cursor-pointer min-w-[140px]"
+          >
+            {STOCK_THRESHOLD_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Right Side Actions: Filtered Volume and Add Product */}
       <div className="flex items-center gap-3 pb-1.5">

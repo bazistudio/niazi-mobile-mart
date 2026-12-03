@@ -13,6 +13,7 @@ export interface InventoryTableProps<T> {
   data: T[];
   onRowClick?: (row: T) => void;
   onRowDoubleClick?: (row: T) => void;
+  getRowClassName?: (row: T) => string;
   isLoading?: boolean;
 }
 
@@ -32,6 +33,7 @@ export function InventoryTable<T extends { id?: string }>({
   data,
   onRowClick,
   onRowDoubleClick,
+  getRowClassName,
   isLoading = false,
 }: InventoryTableProps<T>) {
   return (
@@ -73,7 +75,9 @@ export function InventoryTable<T extends { id?: string }>({
               </td>
             </tr>
           ) : (
-            data.map((row, rowIndex) => (
+            data.map((row, rowIndex) => {
+              const customRowClass = getRowClassName?.(row) || '';
+              return (
               <tr
                 key={row.id || rowIndex}
                 onClick={() => onRowClick?.(row)}
@@ -90,12 +94,14 @@ export function InventoryTable<T extends { id?: string }>({
                   onRowClick || onRowDoubleClick
                     ? 'cursor-pointer hover:bg-primary/5 focus-visible:outline-none focus-visible:bg-primary/5'
                     : 'hover:bg-surface-hover'
-                }`}
+                } ${customRowClass}`}
               >
                 {columns.map((col, colIndex) => (
                   <td
                     key={`${row.id || rowIndex}-${col.key}`}
-                    className={`px-3 py-1.5 font-extrabold text-text-primary border-r border-border last:border-r-0 ${
+                    className={`px-3 py-1.5 font-extrabold border-r border-border last:border-r-0 ${
+                      customRowClass ? '' : 'text-text-primary'
+                    } ${
                       colIndex === 0 ? 'border-l-0' : ''
                     }`}
                   >
@@ -103,7 +109,8 @@ export function InventoryTable<T extends { id?: string }>({
                   </td>
                 ))}
               </tr>
-            ))
+              );
+            })
           )}
         </tbody>
 

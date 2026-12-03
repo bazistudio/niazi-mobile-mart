@@ -345,7 +345,9 @@ export function createProductRouter(pool: Pool): Router {
     try {
       const id = req.params['id'] as string;
       const dto = req.body as UpdateProductDto;
-      const product = await updateProduct(pool, id, dto);
+      const product = await updateProduct(pool, id, dto, {
+        clearPendingReview: isOrgAdmin(identity),
+      });
       res.status(200).json(product);
       // Write change_log + pg_notify (best-effort, after commit)
       setImmediate(() => {

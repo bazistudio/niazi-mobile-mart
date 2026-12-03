@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { InventoryTable, TableColumn } from '@/features/inventory/components/InventoryTable';
 import { useInventoryFilters } from '@/features/inventory/components/InventoryFilterContext';
@@ -13,6 +13,10 @@ import { usePermissions } from '@/lib/auth/usePermissions';
 import { PERMISSIONS } from '@/constants/permissions';
 import { useQueryClient } from '@tanstack/react-query';
 import { useInventoryStore } from '@/features/inventory/core/inventory.store';
+import {
+  useInventoryUIStore,
+  matchesStockThreshold,
+} from '@/features/inventory/store/inventory-ui.store';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { usePrintStore } from '@/lib/printer/print.store';
@@ -65,9 +69,21 @@ export function InventoryProductsPage({ mode = 'products' }: InventoryProductsPa
   const canAdjustStock = hasPermission(PERMISSIONS.INVENTORY_EDIT);
 
   const { filters } = useInventoryFilters();
+  const stockThresholdFilter = useInventoryUIStore((s) => s.stockThresholdFilter);
+  const pendingVoucherProductIds = useInventoryUIStore((s) => s.pendingVoucherProductIds);
   const [editingProduct, setEditingProduct] = useState<InventoryProduct | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<InventoryProduct | null>(null);
   const [restockProduct, setRestockProduct] = useState<InventoryProduct | null>(null);
+
+  const isVoucherPending = useCallback(
+    (p: InventoryProduct) =>
+      Boolean(
+        (p as any).pendingAdminReview ||
+        (p as any).pending_admin_review ||
+        (p.id && pendingVoucherProductIds.includes(p.id))
+      ),
+    [pendingVoucherProductIds]
+  );
 
   const { products, isLoading, error } = useProducts({
     page: 1,
@@ -79,6 +95,12 @@ export function InventoryProductsPage({ mode = 'products' }: InventoryProductsPa
     colorId: filters.colorId,
     qualityId: filters.qualityId,
   });
+
+  const visibleProducts = useMemo(() => {
+    const matched = products.filter((p) => matchesStockThreshold(p.stock, stockThresholdFilter));
+    // Pin cashier/manager voucher-added products (pending admin review) to the top
+    return [...matched].sort((a, b) => Number(isVoucherPending(b)) - Number(isVoucherPending(a)));
+  }, [products, stockThresholdFilter, isVoucherPending]);
 
   // Export state & context for A4 reporting
   const [isExporting, setIsExporting] = useState<boolean>(false);
@@ -431,7 +453,7 @@ export function InventoryProductsPage({ mode = 'products' }: InventoryProductsPa
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/30">
         <div>
           <span className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-            {isRestockMode ? `Restock Directory (${products.length})` : `Products Directory (${products.length})`}
+            {isRestockMode ? `Restock Directory (${visibleProducts.length})` : `Products Directory (${visibleProducts.length})`}
           </span>
         </div>
 
@@ -479,8 +501,13 @@ export function InventoryProductsPage({ mode = 'products' }: InventoryProductsPa
         ) : null}
         <InventoryTable
           columns={columns}
-          data={products}
+          data={visibleProducts}
           onRowDoubleClick={handleRowDoubleClick}
+          getRowClassName={(row) =>
+            isVoucherPending(row)
+              ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20'
+              : ''
+          }
         />
       </div>
 

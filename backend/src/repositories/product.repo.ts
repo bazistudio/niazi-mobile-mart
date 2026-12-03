@@ -60,6 +60,7 @@ export interface Product {
   color_name?: string | null;
   unit_name?: string | null;
   category_name?: string | null;
+  pending_admin_review?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -162,7 +163,7 @@ export async function getSchemaCaps(pool: Pool): Promise<SchemaCaps> {
 }
 
 function getSelectCols(caps: SchemaCaps): string {
-  return `id, name, normalized_name, sku, barcode, ${caps.catCol} AS category_id, brand_id, company_id, quality_id, color_id, unit_id, purchase_price, average_cost, sale_price, low_stock_threshold, is_active, description, created_at, updated_at`;
+  return `id, name, normalized_name, sku, barcode, ${caps.catCol} AS category_id, brand_id, company_id, quality_id, color_id, unit_id, purchase_price, average_cost, sale_price, low_stock_threshold, is_active, pending_admin_review, description, created_at, updated_at`;
 }
 
 /**
@@ -221,6 +222,7 @@ function mapProductRow(row: Record<string, unknown>): Product {
     color_name: (row['color_name'] as string | null) ?? null,
     unit_name: (row['unit_name'] as string | null) ?? null,
     category_name: (row['category_name'] as string | null) ?? null,
+    pending_admin_review: Boolean(row['pending_admin_review'] ?? false),
     created_at: row['created_at'] as string,
     updated_at: row['updated_at'] as string,
   };
@@ -1018,7 +1020,8 @@ export async function getProductById(
 export async function updateProduct(
   pool: Pool,
   id: string,
-  dto: UpdateProductDto
+  dto: UpdateProductDto,
+  opts?: { clearPendingReview?: boolean }
 ): Promise<Product> {
   const caps = await getSchemaCaps(pool);
   const selectCols = getSelectCols(caps);
@@ -1151,8 +1154,9 @@ export async function updateProduct(
          low_stock_threshold = $14,
          description = $15,
          is_active = $16,
+         pending_admin_review = CASE WHEN $18::boolean THEN FALSE ELSE pending_admin_review END,
          updated_at = $17
-       WHERE id = $18
+       WHERE id = $19
        RETURNING ${selectCols}`,
       [
         newName,
@@ -1172,6 +1176,7 @@ export async function updateProduct(
         newDescription,
         activeVal,
         now,
+        Boolean(opts?.clearPendingReview),
         id,
       ]
     );

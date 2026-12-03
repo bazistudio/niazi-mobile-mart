@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { X, Loader2, Save } from 'lucide-react';
+import { useInventoryUIStore } from '@/features/inventory/store/inventory-ui.store';
 import toast from 'react-hot-toast';
 import { InventoryProduct } from '@/features/inventory/types';
 import { DynamicMasterSelect } from '@/features/inventory/components/master-data/DynamicMasterSelect';
@@ -94,6 +95,7 @@ export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
         },
       });
 
+      useInventoryUIStore.getState().clearVoucherProductPending(product.id);
       toast.success(`${formData.name} updated successfully!`);
       onClose();
     } catch (err) {

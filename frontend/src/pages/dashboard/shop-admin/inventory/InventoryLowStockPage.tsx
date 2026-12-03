@@ -6,6 +6,10 @@ import { useProducts } from '@/features/inventory/hooks/useProducts';
 import { productService } from '@/features/inventory/services/product.service';
 import { InventoryProduct } from '@/features/inventory/types';
 import { useDemandStore } from '@/features/inventory/store/demand.store';
+import {
+  useInventoryUIStore,
+  matchesStockThreshold,
+} from '@/features/inventory/store/inventory-ui.store';
 import { Loader2, Printer, Download, ArrowRight, CheckSquare, Square, ShieldAlert, Settings2 } from 'lucide-react';
 import { usePermissions } from '@/lib/auth/usePermissions';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
@@ -58,17 +62,23 @@ export function InventoryLowStockPage() {
   // ── GAP 04: Configurable min-stock threshold (session-local) ────────────────
   const [lowStockThreshold, setLowStockThreshold] = useState<number>(5);
   const [showThresholdConfig, setShowThresholdConfig] = useState<boolean>(false);
+  const stockThresholdFilter = useInventoryUIStore((s) => s.stockThresholdFilter);
 
-  // Products split into critical (stock ≤ 0) and low (0 < stock ≤ threshold)
+  const thresholdMatchedProducts = useMemo(
+    () => products.filter((p) => matchesStockThreshold(p.stock, stockThresholdFilter)),
+    [products, stockThresholdFilter]
+  );
+
+  // Products split into critical (stock ≤ 0) and low (0 < stock ≤ threshold or active dropdown)
   const criticalStockProducts = useMemo(
-    () => products.filter((p) => (p.stock ?? 0) <= 0),
-    [products]
+    () => thresholdMatchedProducts.filter((p) => (p.stock ?? 0) <= 0),
+    [thresholdMatchedProducts]
   );
   const lowStockProducts = useMemo(
-    () => products.filter((p) => (p.stock ?? 0) > 0 && (p.stock ?? 0) <= lowStockThreshold),
-    [products, lowStockThreshold]
+    () => thresholdMatchedProducts.filter((p) => (p.stock ?? 0) > 0),
+    [thresholdMatchedProducts]
   );
-  // Combined list shown on this page (critical first, then low-stock)
+  // Combined list shown on this page (critical first, then remaining matched products)
   const zeroStockProducts = useMemo(
     () => [...criticalStockProducts, ...lowStockProducts],
     [criticalStockProducts, lowStockProducts]
@@ -107,7 +117,7 @@ export function InventoryLowStockPage() {
       qualityId: filterSnapshot.qualityId,
     });
 
-    const items = (res.products || []).filter((p) => (p.stock ?? 0) <= lowStockThreshold);
+    const items = (res.products || []).filter((p) => matchesStockThreshold(p.stock, stockThresholdFilter));
 
     const categoryLabel = filterSnapshot.categoryId
       ? categories.find((c: any) => c.id === filterSnapshot.categoryId)?.name || filterSnapshot.categoryId
