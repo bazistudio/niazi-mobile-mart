@@ -21,6 +21,7 @@ import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { DynamicMasterSelect } from '@/features/inventory/components/master-data/DynamicMasterSelect';
 import { useMasterData } from '@/features/inventory/hooks/useMasterData';
+import { useInventoryStore } from '@/features/inventory/core/inventory.store';
 
 export interface PurchaseInvoiceItem {
   id: string;
@@ -130,8 +131,50 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Current product draft form (with 5 inventory specs)
+  const catalogProducts = useInventoryStore((s) => s.products);
+  const catalogInventory = useInventoryStore((s) => s.inventory);
+  const fetchProducts = useInventoryStore((s) => s.fetchProducts);
+  const fetchInventory = useInventoryStore((s) => s.fetchInventory);
+  const [showProductSuggestions, setShowProductSuggestions] = useState(false);
+
+  useEffect(() => {
+    if (catalogProducts.length === 0) {
+      fetchProducts?.();
+    }
+    const invCount = Array.isArray(catalogInventory)
+      ? catalogInventory.length
+      : catalogInventory && typeof catalogInventory === 'object'
+        ? Object.keys(catalogInventory).length
+        : 0;
+    if (invCount === 0) {
+      fetchInventory?.();
+    }
+  }, [catalogProducts.length, catalogInventory, fetchProducts, fetchInventory]);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [productName, setProductName] = useState('');
+
+  const stockByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    const rows = Array.isArray(catalogInventory)
+      ? catalogInventory
+      : catalogInventory && typeof catalogInventory === 'object'
+        ? Object.values(catalogInventory as Record<string, any>)
+        : [];
+    for (const inv of rows) {
+      if (inv && inv.product_id) {
+        map.set(inv.product_id, (map.get(inv.product_id) ?? 0) + Number(inv.quantity ?? 0));
+      }
+    }
+    return map;
+  }, [catalogInventory]);
+
+  const productSuggestions = useMemo(() => {
+    const q = productName.trim().toLowerCase();
+    if (!q) return catalogProducts.slice(0, 8);
+    return catalogProducts
+      .filter((p) => p.name.toLowerCase().includes(q) || (p.sku && p.sku.toLowerCase().includes(q)))
+      .slice(0, 8);
+  }, [catalogProducts, productName]);
   const [quantity, setQuantity] = useState('1');
   const [purchasePrice, setPurchasePrice] = useState('');
   const [salePrice, setSalePrice] = useState('');
@@ -646,17 +689,101 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
               {/* Product Name, Qty, Purchase Price, Sale Price */}
               <div className="grid grid-cols-12 gap-2.5">
-                <div className="col-span-12 sm:col-span-5">
+                <div className="col-span-12 sm:col-span-5 relative">
                   <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 mb-1">
                     Product Name *
                   </label>
                   <input
                     type="text"
                     value={productName}
-                    onChange={(e) => setProductName(e.target.value)}
-                    placeholder="e.g. X682 Charging Flex"
+                    onFocus={() => setShowProductSuggestions(true)}
+                    onBlur={() => setTimeout(() => setShowProductSuggestions(false), 150)}
+                    onChange={(e) => {
+                      setProductName(e.target.value);
+                      setShowProductSuggestions(true);
+                    }}
+                    placeholder="Search or enter product name (e.g. X682)"
                     className="w-full px-3 py-2 border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-[#006970]"
                   />
+                  {showProductSuggestions && productSuggestions.length > 0 && (
+                    <div className="absolute z-30 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg">
+                      {productSuggestions.map((p) => {
+                        const catId = p.category_id || (p as any).type_id || '';
+                        const specParts = [
+                          resolveName(categoryOptions, catId),
+                          resolveName(brandOptions, p.brand_id || ''),
+                          resolveName(companyOptions, p.company_id || ''),
+                          resolveName(colorOptions, p.color_id || ''),
+                          resolveName(qualityOptions, p.quality_id || ''),
+                        ].filter(Boolean);
+                        const stockQty = stockByProductId.has(p.id)
+                          ? stockByProductId.get(p.id)!
+                          : Number((p as any).stock_quantity ?? (p as any).current_stock ?? (p as any).quantity ?? 0);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              const pur = Number(p.purchase_price ?? 0);
+                              const sal = Number(p.sale_price ?? 0);
+                              const bId = p.brand_id || '';
+                              const coId = p.company_id || '';
+                              const clId = p.color_id || '';
+                              const qId = p.quality_id || '';
+                              // Auto-apply specs to form
+                              setPurchasePrice(String(pur));
+                              setSalePrice(String(sal));
+                              setCategoryId(catId);
+                              setBrandId(bId);
+                              setCompanyId(coId);
+                              setColorId(clId);
+                              setQualityId(qId);
+                              // Immediately add to right-side demand/invoice list
+                              setItems((prev) => [
+                                ...prev,
+                                {
+                                  id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                  productName: p.name,
+                                  quantity: 1,
+                                  purchasePrice: pur,
+                                  salePrice: sal,
+                                  categoryId: catId,
+                                  brandId: bId,
+                                  companyId: coId,
+                                  colorId: clId,
+                                  qualityId: qId,
+                                },
+                              ]);
+                              setProductName('');
+                              setShowProductSuggestions(false);
+                            }}
+                            className="w-full text-left px-3 py-2 hover:bg-teal-50 dark:hover:bg-teal-900/30 border-b border-gray-100 dark:border-gray-800 last:border-b-0 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                                {p.name}
+                              </div>
+                              {specParts.length > 0 && (
+                                <div className="text-[10px] text-gray-500 dark:text-gray-400 truncate">
+                                  {specParts.join(' • ')}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 tabular-nums ${
+                                stockQty > 0
+                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
+                                  : 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+                              }`}
+                            >
+                              Stock: {stockQty}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
                 <div className="col-span-4 sm:col-span-2">
                   <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 mb-1">
@@ -925,10 +1052,23 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                       </div>
 
                       <div className="mt-2 pt-2 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between text-[11px] tabular-nums">
-                        <span className="text-gray-500 dark:text-gray-400">
-                          Qty: <strong className="text-gray-900 dark:text-white">{item.quantity ?? 0}</strong>
-                          {' • '}Pur: <strong className="text-blue-600 dark:text-blue-400">Rs {Number(item.purchasePrice ?? 0).toLocaleString()}</strong>
-                          {' • '}Sale: <strong className="text-emerald-600 dark:text-emerald-400">Rs {Number(item.salePrice ?? 0).toLocaleString()}</strong>
+                        <span className="text-gray-500 dark:text-gray-400 flex items-center gap-1.5 flex-wrap">
+                          <span>Qty:</span>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={item.quantity ?? 1}
+                            onChange={(e) => {
+                              const nextQty = Math.max(1, Math.round(Number(e.target.value) || 1));
+                              setItems((prev) =>
+                                prev.map((it) => (it.id === item.id ? { ...it, quantity: nextQty } : it))
+                              );
+                            }}
+                            className="w-14 px-1.5 py-0.5 text-center font-bold text-gray-900 dark:text-white border border-gray-200 dark:border-gray-700 rounded bg-white dark:bg-gray-800"
+                          />
+                          <span>• Pur: <strong className="text-blue-600 dark:text-blue-400">Rs {Number(item.purchasePrice ?? 0).toLocaleString()}</strong></span>
+                          <span>• Sale: <strong className="text-emerald-600 dark:text-emerald-400">Rs {Number(item.salePrice ?? 0).toLocaleString()}</strong></span>
                         </span>
                         <span className="font-black text-gray-900 dark:text-white">
                           Rs {Number(lineTotal ?? 0).toLocaleString()}
