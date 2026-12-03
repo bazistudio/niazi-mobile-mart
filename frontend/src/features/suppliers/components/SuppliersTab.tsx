@@ -1,11 +1,16 @@
 "use client";
 
 import React, { useState, useMemo } from 'react';
-import { Plus, Search, Edit, Trash2, BookOpen, Truck, DollarSign, Activity } from 'lucide-react';
+import { Plus, Search, Edit, Trash2, BookOpen, Truck, DollarSign, Activity, Receipt } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { supplierApi } from '@/services/supplier.api';
 import { useNavigate } from 'react-router-dom';
 import { SupplierFormDrawer } from './modals/AddSupplierDrawer';
+import {
+  CreatePurchaseInvoiceModal,
+  SupplierPurchaseInvoiceRecord,
+} from './modals/CreatePurchaseInvoiceModal';
+import { SupplierInvoicesTab } from './SupplierInvoicesTab';
 import toast from 'react-hot-toast';
 import { queryKeys } from '@/lib/react-query/queryKeys';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
@@ -15,6 +20,8 @@ export const SuppliersTab = () => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
+  const [activeTab, setActiveTab] = useState<'suppliers' | 'invoices' | 'new-invoice'>('suppliers');
+  const [editingInvoice, setEditingInvoice] = useState<SupplierPurchaseInvoiceRecord | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState<any>(null);
@@ -67,9 +74,63 @@ export const SuppliersTab = () => {
   };
 
   return (
-    <div className="h-full flex flex-col space-y-6">
-      
-      {/* KPI Dashboard Section */}
+    <div className="h-full flex flex-col space-y-4">
+      {/* 3-Tab Navigation Bar: Suppliers | Invoices | New Invoice */}
+      <div className="flex items-center gap-1 border-b border-gray-200 dark:border-gray-800 shrink-0">
+        {(
+          [
+            { id: 'suppliers', label: 'Suppliers' },
+            { id: 'invoices', label: 'Invoices' },
+            { id: 'new-invoice', label: 'New Invoice' },
+          ] as const
+        ).map((tab) => {
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-4 py-2.5 text-sm font-bold border-b-2 transition-colors ${
+                isActive
+                  ? 'border-[#006970] text-[#006970] dark:border-[#00B4BB] dark:text-[#00B4BB]'
+                  : 'border-transparent text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeTab === 'invoices' ? (
+        <SupplierInvoicesTab
+          suppliers={suppliers}
+          onCreateNewInvoice={() => {
+            setEditingInvoice(null);
+            setActiveTab('new-invoice');
+          }}
+          onEditInvoice={(inv) => {
+            setEditingInvoice(inv);
+            setActiveTab('new-invoice');
+          }}
+        />
+      ) : activeTab === 'new-invoice' ? (
+        <CreatePurchaseInvoiceModal
+          mode="inline"
+          suppliers={suppliers}
+          editingInvoice={editingInvoice}
+          onSaved={() => {
+            setEditingInvoice(null);
+            setActiveTab('invoices');
+          }}
+          onCancelEdit={() => {
+            setEditingInvoice(null);
+            setActiveTab('invoices');
+          }}
+        />
+      ) : (
+        <>
+          {/* KPI Dashboard Section */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-gray-900 rounded-2xl p-5 border border-gray-100 dark:border-gray-800 shadow-sm hover:shadow-md transition-shadow relative overflow-hidden group">
           <div className="absolute -right-4 -top-4 w-24 h-24 bg-[#006970]/5 dark:bg-[#006970]/10 rounded-full group-hover:scale-110 transition-transform duration-500" />
@@ -128,16 +189,25 @@ export const SuppliersTab = () => {
               onChange={(e) => setSearchTerm(e.target.value)}
             />
           </div>
-          <button 
-            onClick={() => {
-              setEditingSupplier(null);
-              setIsAddModalOpen(true);
-            }}
-            className="w-full sm:w-auto flex items-center justify-center gap-2 bg-linear-to-r from-[#006970] to-[#008990] hover:from-[#00585e] hover:to-[#00767c] text-white px-5 py-2.5 rounded-xl font-semibold transition-all shadow-md hover:shadow-lg active:scale-95"
-          >
-            <Plus className="w-5 h-5" />
-            New Supplier
-          </button>
+          <div className="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
+            <button
+              onClick={() => setActiveTab('new-invoice')}
+              className="w-full sm:w-auto flex items-center justify-center gap-2 bg-white dark:bg-gray-800 border border-[#006970] text-[#006970] dark:text-[#00B4BB] dark:border-[#00B4BB] hover:bg-[#006970]/10 px-4 py-2.5 rounded-xl font-semibold transition-all shadow-xs active:scale-95"
+            >
+              <Receipt className="w-4 h-4" />
+              Create Purchase Invoice
+            </button>
+            <button 
+              onClick={() => {
+                setEditingSupplier(null);
+                setIsAddModalOpen(true);
+              }}
+              className="w-full sm:w-auto flex items-center justify-center gap-2 bg-linear-to-r from-[#006970] to-[#008990] hover:from-[#00585e] hover:to-[#00767c] text-white px-5 py-2.5 rounded-xl font-semibold transition-all shadow-md hover:shadow-lg active:scale-95"
+            >
+              <Plus className="w-5 h-5" />
+              New Supplier
+            </button>
+          </div>
         </div>
 
         {/* Data Table */}
@@ -240,6 +310,8 @@ export const SuppliersTab = () => {
         suppliers={suppliers}
         editingSupplier={editingSupplier}
       />
+        </>
+      )}
     </div>
   );
 };

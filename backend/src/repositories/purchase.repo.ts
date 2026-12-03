@@ -34,6 +34,7 @@
 import { Pool, PoolClient } from 'pg';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'crypto';
+import { normalizeProductName } from './product.repo';
 
 // ─── Error ────────────────────────────────────────────────────────────────────
 
@@ -63,16 +64,16 @@ export class PurchaseRepoError extends Error {
 function computeRequestFingerprint(dto: {
   supplier_id: string;
   branch_id: string;
-  lines: Array<{ product_id: string; quantity: number; unit_cost: number; discount?: number | null }>;
+  lines: Array<{ product_id?: string; product_name?: string; quantity: number; unit_cost?: number; purchase_price?: number; discount?: number | null }>;
   paid_amount?: number | null;
   payment_method?: string | null;
   demand_id?: string | null;
 }): string {
   const sortedLines = [...dto.lines]
     .map(l => ({
-      p: l.product_id.trim(),
+      p: (l.product_id || l.product_name || '').trim(),
       q: Math.round(Number(l.quantity)),
-      c: Math.round(Number(l.unit_cost)),
+      c: Math.round(Number(l.unit_cost ?? l.purchase_price ?? 0)),
       d: Math.round(Number(l.discount ?? 0)),
     }))
     .sort((a, b) => a.p < b.p ? -1 : a.p > b.p ? 1 : 0);
@@ -90,11 +91,19 @@ function computeRequestFingerprint(dto: {
 // ─── DTOs — Purchase Invoice ──────────────────────────────────────────────────
 
 export interface PurchaseLineInputDto {
-  product_id: string;
+  product_id?: string;          // existing product UUID (optional if product_name provided)
+  product_name?: string;        // for atomic new-product creation with 5 specs
   quantity: number;             // must be > 0
-  unit_cost: number;            // whole PKR rupees, >= 0
+  unit_cost?: number;           // whole PKR rupees, >= 0 (alias: purchase_price)
+  purchase_price?: number;      // frontend alias for unit_cost
   discount?: number | null;     // whole PKR rupees discount off this line
-  new_sale_price?: number | null; // optional: update product sale_price
+  new_sale_price?: number | null; // optional: update product sale_price (alias: sale_price)
+  sale_price?: number | null;   // frontend alias for new_sale_price
+  category_id?: string | null;
+  brand_id?: string | null;
+  company_id?: string | null;
+  color_id?: string | null;
+  quality_id?: string | null;
   demand_item_id?: string | null; // optional: link to supplier_demand_items.id
 }
 
@@ -109,6 +118,7 @@ export interface CompletePurchaseDto {
   notes?: string | null;
   demand_id?: string | null;            // optional: fulfill a saved demand order
   supplier_invoice_ref?: string | null; // supplier's own invoice number
+  invoice_stage?: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY' | null;
   idempotency_key?: string | null;      // optional: client UUID to prevent duplicate-submit on retry
   account_id?: string | null;           // Phase 1: FK to business_accounts for BANK/EASYPAISA/JAZZCASH payments
 }
@@ -138,7 +148,8 @@ export interface Purchase {
   paid_amount: number;
   credit_amount: number;
   payment_status: 'PAID' | 'PARTIALLY_PAID' | 'UNPAID';
-  status: 'COMPLETED' | 'CANCELLED';
+  status: 'COMPLETED' | 'CANCELLED' | 'DRAFT';
+  invoice_stage?: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY';
   notes: string | null;
   performed_by: string | null;
   created_at: string;
@@ -146,6 +157,7 @@ export interface Purchase {
   payment_method: string | null; // Phase 1: persisted from migration 057
   account_id: string | null;    // Phase 1: FK to business_accounts for digital payments
   lines?: PurchaseLine[];
+  items?: PurchaseLine[];
 }
 
 export interface PurchaseResult {
@@ -266,16 +278,16 @@ export async function completePurchase(
     throw new PurchaseRepoError('At least one purchase line is required', 400);
   }
   for (const line of dto.lines) {
-    if (!line.product_id?.trim()) {
-      throw new PurchaseRepoError('Each line must have a product_id', 400);
+    if (!line.product_id?.trim() && !line.product_name?.trim()) {
+      throw new PurchaseRepoError('Each line must have a product_id or product_name', 400);
     }
     const qty = Math.round(Number(line.quantity ?? 0));
     if (qty <= 0) {
-      throw new PurchaseRepoError(`quantity must be > 0 for product ${line.product_id}`, 400);
+      throw new PurchaseRepoError(`quantity must be > 0 for product ${line.product_id || line.product_name}`, 400);
     }
-    const cost = Math.round(Number(line.unit_cost ?? 0));
+    const cost = Math.round(Number(line.unit_cost ?? line.purchase_price ?? 0));
     if (cost < 0) {
-      throw new PurchaseRepoError(`unit_cost cannot be negative for product ${line.product_id}`, 400);
+      throw new PurchaseRepoError(`unit_cost cannot be negative for product ${line.product_id || line.product_name}`, 400);
     }
   }
 
@@ -285,8 +297,8 @@ export async function completePurchase(
   }
 
   const supplierId = dto.supplier_id.trim();
-  const branchId   = dto.branch_id.trim();
-  const now        = new Date().toISOString();
+  const branchId = dto.branch_id.trim();
+  const now = new Date().toISOString();
 
   // ── Global idempotency pre-flight (before any row lock) ───────────────────
   // Check outside any transaction to avoid holding supplier row locks while
@@ -339,14 +351,14 @@ export async function completePurchase(
       );
       const supplierBalance = Math.round(Number(balRes.rows[0]?.balance_after ?? 0));
       return {
-        purchase_id:          ex.id,
-        purchase_number:      ex.purchase_number,
-        total_amount:         Math.round(Number(ex.total_amount)),
-        paid_amount:          Math.round(Number(ex.paid_amount)),
-        credit_amount:        Math.round(Number(ex.credit_amount)),
-        payment_status:       ex.payment_status as 'PAID' | 'PARTIALLY_PAID' | 'UNPAID',
+        purchase_id: ex.id,
+        purchase_number: ex.purchase_number,
+        total_amount: Math.round(Number(ex.total_amount)),
+        paid_amount: Math.round(Number(ex.paid_amount)),
+        credit_amount: Math.round(Number(ex.credit_amount)),
+        payment_status: ex.payment_status as 'PAID' | 'PARTIALLY_PAID' | 'UNPAID',
         supplier_new_balance: supplierBalance,
-        lines_processed:      Number(ex.lines_count),
+        lines_processed: Number(ex.lines_count),
       };
     }
   }
@@ -374,29 +386,122 @@ export async function completePurchase(
       throw new PurchaseRepoError(`Branch '${branchId}' not found`, 404);
     }
 
-    // ── Step 3 & 4: Validate products and collect snapshots ──────────────────
-    const productIds = dto.lines.map(l => l.product_id.trim());
-    const productRes = await client.query(
-      `SELECT id, name, sku, average_cost, sale_price
-       FROM products WHERE id = ANY($1::text[])`,
-      [productIds]
-    );
+    // ── Step 3 & 4: Validate or atomically create products and collect snapshots ──
+    const existingProductIds = dto.lines
+      .map(l => l.product_id?.trim())
+      .filter((id): id is string => Boolean(id));
+
     const productMap = new Map<string, {
       id: string; name: string; sku: string | null;
       average_cost: number; sale_price: number;
     }>();
-    for (const row of productRes.rows) {
-      productMap.set(String(row.id), {
-        id: String(row.id),
-        name: String(row.name),
-        sku: safeStr(row.sku),
-        average_cost: bigint(row.average_cost),
-        sale_price: bigint(row.sale_price),
-      });
+
+    if (existingProductIds.length > 0) {
+      const productRes = await client.query(
+        `SELECT id, name, sku, average_cost, sale_price
+         FROM products WHERE id = ANY($1::text[])`,
+        [existingProductIds]
+      );
+      for (const row of productRes.rows) {
+        productMap.set(String(row.id), {
+          id: String(row.id),
+          name: String(row.name),
+          sku: safeStr(row.sku),
+          average_cost: bigint(row.average_cost),
+          sale_price: bigint(row.sale_price),
+        });
+      }
     }
+
+    const invoiceStage: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY' =
+      dto.invoice_stage === 'DEMAND_DRAFT' ? 'DEMAND_DRAFT' : 'RECEIVED_INVENTORY';
+
+    // Normalize line costs and validate/resolve products.
+    // Finding 3A: DEMAND_DRAFT MUST NEVER insert new products into catalog.
+    // Finding 3D: RECEIVED_INVENTORY matches existing active product by 5 specs before inserting.
     for (const line of dto.lines) {
-      if (!productMap.has(line.product_id.trim())) {
-        throw new PurchaseRepoError(`Product '${line.product_id}' not found`, 404);
+      const unitCost = Math.round(Number(line.unit_cost ?? line.purchase_price ?? 0));
+      line.unit_cost = unitCost;
+      if (line.new_sale_price === undefined && line.sale_price !== undefined && line.sale_price !== null && Number(line.sale_price) > 0) {
+        line.new_sale_price = Math.round(Number(line.sale_price));
+      }
+
+      if (line.product_id?.trim()) {
+        if (!productMap.has(line.product_id.trim())) {
+          throw new PurchaseRepoError(`Product '${line.product_id}' not found`, 404);
+        }
+      } else if (line.product_name?.trim() && invoiceStage === 'RECEIVED_INVENTORY') {
+        const matchedRes = await client.query(
+          `SELECT id, name, sku, average_cost, sale_price
+           FROM products
+           WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
+             AND COALESCE(type_id::text, '') = COALESCE($2, '')
+             AND COALESCE(brand_id::text, '') = COALESCE($3, '')
+             AND COALESCE(company_id::text, '') = COALESCE($4, '')
+             AND COALESCE(color_id::text, '') = COALESCE($5, '')
+             AND COALESCE(quality_id::text, '') = COALESCE($6, '')
+             AND is_active = 1
+           LIMIT 1
+           FOR UPDATE`,
+          [
+            line.product_name.trim(),
+            line.category_id || null,
+            line.brand_id || null,
+            line.company_id || null,
+            line.color_id || null,
+            line.quality_id || null,
+          ]
+        );
+        if (matchedRes.rows.length > 0) {
+          const existing = matchedRes.rows[0]!;
+          const existingId = String(existing.id);
+          line.product_id = existingId;
+          productMap.set(existingId, {
+            id: existingId,
+            name: String(existing.name),
+            sku: safeStr(existing.sku),
+            average_cost: bigint(existing.average_cost),
+            sale_price: bigint(existing.sale_price),
+          });
+        } else {
+          const resolvedTypeId = line.category_id?.trim() || '';
+          if (!resolvedTypeId) {
+            throw new PurchaseRepoError('Product category (type_id) is required when creating a new product', 400);
+          }
+          const newProdId = uuidv4();
+          const autoSku = `SUP-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+          const salePriceVal = Math.max(unitCost, Math.round(Number(line.new_sale_price ?? line.sale_price ?? unitCost)));
+          const normName = normalizeProductName(line.product_name);
+          await client.query(
+            `INSERT INTO products (
+               id, name, normalized_name, sku, type_id, brand_id, company_id, color_id, quality_id,
+               purchase_price, average_cost, sale_price, is_active, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,$13)`,
+            [
+              newProdId,
+              line.product_name.trim(),
+              normName,
+              autoSku,
+              resolvedTypeId,
+              line.brand_id || null,
+              line.company_id || null,
+              line.color_id || null,
+              line.quality_id || null,
+              unitCost,
+              unitCost,
+              salePriceVal,
+              now,
+            ]
+          );
+          line.product_id = newProdId;
+          productMap.set(newProdId, {
+            id: newProdId,
+            name: line.product_name.trim(),
+            sku: autoSku,
+            average_cost: unitCost,
+            sale_price: salePriceVal,
+          });
+        }
       }
     }
 
@@ -442,10 +547,10 @@ export async function completePurchase(
     let subtotal = 0;
     let totalDiscount = 0;
     for (const line of dto.lines) {
-      const qty  = Math.round(Number(line.quantity));
+      const qty = Math.round(Number(line.quantity));
       const cost = Math.round(Number(line.unit_cost));
       const disc = Math.round(Number(line.discount ?? 0));
-      subtotal      += qty * cost;
+      subtotal += qty * cost;
       totalDiscount += disc;
     }
     let headerDiscount = 0;
@@ -458,26 +563,33 @@ export async function completePurchase(
     }
     totalDiscount += headerDiscount;
     const totalAmount = Math.max(0, subtotal - totalDiscount);
-    const cappedPaid  = Math.min(paidAmount, totalAmount);
+    const cappedPaid = Math.min(paidAmount, totalAmount);
     const creditAmount = totalAmount - cappedPaid;
     const paymentStatus: 'PAID' | 'PARTIALLY_PAID' | 'UNPAID' =
       cappedPaid >= totalAmount ? 'PAID'
-        : cappedPaid > 0        ? 'PARTIALLY_PAID'
-        : 'UNPAID';
+        : cappedPaid > 0 ? 'PARTIALLY_PAID'
+          : 'UNPAID';
 
     // ── Step 7: Create purchases header ─────────────────────────────────────
     const purchaseId = uuidv4();
+    const effectivePaid = invoiceStage === 'DEMAND_DRAFT' ? 0 : cappedPaid;
+    const effectiveCredit = invoiceStage === 'DEMAND_DRAFT' ? totalAmount : creditAmount;
+    const effectivePayStatus = invoiceStage === 'DEMAND_DRAFT' ? 'UNPAID' : paymentStatus;
+    const effectiveStatus = invoiceStage === 'DEMAND_DRAFT' ? 'DRAFT' : 'COMPLETED';
+
     await client.query(
       `INSERT INTO purchases (
          id, purchase_number, supplier_id, branch_id,
          subtotal, discount, total_amount, paid_amount, credit_amount,
-         payment_status, status, notes, performed_by, created_at, updated_at,
+         payment_status, status, invoice_stage, notes, performed_by, created_at, updated_at,
          idempotency_key, request_fingerprint, payment_method, account_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'COMPLETED',$11,$12,$13,$13,$14,$15,$16,$17)`,
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19)`,
       [
         purchaseId, purchaseNumber, supplierId, branchId,
-        subtotal, totalDiscount, totalAmount, cappedPaid, creditAmount,
-        paymentStatus,
+        subtotal, totalDiscount, totalAmount, effectivePaid, effectiveCredit,
+        effectivePayStatus,
+        effectiveStatus,
+        invoiceStage,
         dto.notes ?? null,
         performedBy ?? null,
         now,
@@ -490,26 +602,34 @@ export async function completePurchase(
 
     // ── Steps 8–11: Per-line processing ─────────────────────────────────────
     for (const line of dto.lines) {
-      const pid  = line.product_id.trim();
+      const pid = line.product_id?.trim() || '';
       const qRec = Math.round(Number(line.quantity));
-      const cNew = Math.round(Number(line.unit_cost));
+      const cNew = Math.round(Number(line.unit_cost ?? 0));
       const disc = Math.round(Number(line.discount ?? 0));
       const lineTotal = Math.max(0, qRec * cNew - disc);
-      const prod = productMap.get(pid)!;
 
-      // Step 8: Create purchase_lines row (historical snapshot)
+      const prod = pid ? productMap.get(pid) : undefined;
+      const lineNameSnapshot = prod ? prod.name : (line.product_name?.trim() || 'Draft Item');
+      const lineSkuSnapshot = prod ? (prod.sku ?? '') : '';
+
+      // Step 8: Create purchase_lines row (historical snapshot; DEMAND_DRAFT without product_id uses SQL NULL)
       await client.query(
         `INSERT INTO purchase_lines (
            id, purchase_id, product_id, product_name_snapshot,
            sku_snapshot, quantity, unit_cost, discount, line_total, created_at
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
-          uuidv4(), purchaseId, pid,
-          prod.name,            // snapshot — immutable for history
-          prod.sku ?? null,
+          uuidv4(), purchaseId, pid || null,
+          lineNameSnapshot,     // snapshot — immutable for history
+          lineSkuSnapshot,
           qRec, cNew, disc, lineTotal, now,
         ]
       );
+
+      // For DEMAND_DRAFT: skip inventory stock, WAC, and stock_movements until parcel is received
+      if (invoiceStage === 'DEMAND_DRAFT') {
+        continue;
+      }
 
       // Step 9: Compute WAC and update products
       // Lock products row for WAC computation
@@ -605,6 +725,20 @@ export async function completePurchase(
       }
     }
 
+    if (invoiceStage === 'DEMAND_DRAFT') {
+      await client.query('COMMIT');
+      return {
+        purchase_id: purchaseId,
+        purchase_number: purchaseNumber,
+        total_amount: totalAmount,
+        paid_amount: 0,
+        credit_amount: totalAmount,
+        payment_status: 'UNPAID',
+        lines_processed: dto.lines.length,
+        supplier_new_balance: 0,
+      };
+    }
+
     // ── Steps 12–13: Supplier DEBIT ledger entry ─────────────────────────────
     const balResult = await client.query(
       `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance
@@ -622,7 +756,7 @@ export async function completePurchase(
        ) VALUES ($1,$2,$3,$4,'PURCHASE',$5,0,$6,$7,$8,$9)`,
       [
         debitEntryId, supplierId,
-        purchaseId,   purchaseNumber,
+        purchaseId, purchaseNumber,
         totalAmount,  // debit increases payable
         balanceAfterDebit,
         dto.notes
@@ -666,7 +800,7 @@ export async function completePurchase(
          ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
         [
           creditEntryId, supplierId,
-          purchaseId,    receiptNumber,
+          purchaseId, receiptNumber,
           cappedPaid,    // credit decreases payable
           balanceAfterCredit,
           `Payment for ${purchaseNumber} (${dto.payment_method ?? 'CASH'})`,
@@ -724,7 +858,7 @@ export async function completePurchase(
       );
       const newDemandStatus = allReceived ? 'RECEIVED'
         : anyReceived ? 'PARTIALLY_RECEIVED'
-        : 'ORDERED';
+          : 'ORDERED';
 
       await client.query(
         `UPDATE supplier_demands SET status = $1, updated_at = $2 WHERE id = $3`,
@@ -736,17 +870,17 @@ export async function completePurchase(
     await client.query('COMMIT');
 
     return {
-      purchase_id:           purchaseId,
-      purchase_number:       purchaseNumber,
-      total_amount:          totalAmount,
-      paid_amount:           cappedPaid,
-      credit_amount:         creditAmount,
-      payment_status:        paymentStatus,
-      supplier_new_balance:  finalBalance,
-      lines_processed:       dto.lines.length,
+      purchase_id: purchaseId,
+      purchase_number: purchaseNumber,
+      total_amount: totalAmount,
+      paid_amount: cappedPaid,
+      credit_amount: creditAmount,
+      payment_status: paymentStatus,
+      supplier_new_balance: finalBalance,
+      lines_processed: dto.lines.length,
     };
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    await client.query('ROLLBACK').catch(() => { });
     if (err instanceof PurchaseRepoError) throw err;
     // ── Unique-index race: concurrent request won the idempotency_key INSERT ──────
     // PostgreSQL error code 23505 = unique_violation.
@@ -778,14 +912,14 @@ export async function completePurchase(
             [ex.supplier_id]
           );
           return {
-            purchase_id:          ex.id,
-            purchase_number:      ex.purchase_number,
-            total_amount:         Math.round(Number(ex.total_amount)),
-            paid_amount:          Math.round(Number(ex.paid_amount)),
-            credit_amount:        Math.round(Number(ex.credit_amount)),
-            payment_status:       ex.payment_status as 'PAID' | 'PARTIALLY_PAID' | 'UNPAID',
+            purchase_id: ex.id,
+            purchase_number: ex.purchase_number,
+            total_amount: Math.round(Number(ex.total_amount)),
+            paid_amount: Math.round(Number(ex.paid_amount)),
+            credit_amount: Math.round(Number(ex.credit_amount)),
+            payment_status: ex.payment_status as 'PAID' | 'PARTIALLY_PAID' | 'UNPAID',
             supplier_new_balance: Math.round(Number(balRes.rows[0]?.balance_after ?? 0)),
-            lines_processed:      Number(ex.lines_count),
+            lines_processed: Number(ex.lines_count),
           };
         }
       } catch {
@@ -831,7 +965,7 @@ export async function listPurchases(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit  = Math.min(filters.limit  ?? 50, 200);
+  const limit = Math.min(filters.limit ?? 50, 200);
   const offset = filters.offset ?? 0;
 
   const result = await pool.query(
@@ -844,7 +978,48 @@ export async function listPurchases(
     params
   );
 
-  return result.rows.map(rowToPurchase);
+  const purchases = result.rows.map(rowToPurchase);
+  if (purchases.length === 0) {
+    return purchases;
+  }
+
+  // Batch-load purchase_lines for all returned purchases (TEXT[] cast — avoids text = uuid 500)
+  const purchaseIds = purchases.map((p) => p.id);
+  const linesRes = await pool.query(
+    `SELECT id, purchase_id, product_id, product_name_snapshot, sku_snapshot,
+            quantity, unit_cost, discount, line_total, created_at
+     FROM purchase_lines
+     WHERE purchase_id = ANY($1::text[])
+     ORDER BY created_at ASC`,
+    [purchaseIds]
+  );
+
+  const linesByPurchase = new Map<string, PurchaseLine[]>();
+  for (const r of linesRes.rows) {
+    const pid = String(r['purchase_id']);
+    if (!linesByPurchase.has(pid)) linesByPurchase.set(pid, []);
+    linesByPurchase.get(pid)!.push({
+      id: String(r['id']),
+      purchase_id: pid,
+      product_id: safeStr(r['product_id']) ?? '',
+      product_name_snapshot: String(r['product_name_snapshot']),
+      sku_snapshot: safeStr(r['sku_snapshot']),
+      quantity: bigint(r['quantity']),
+      unit_cost: bigint(r['unit_cost']),
+      discount: bigint(r['discount']),
+      line_total: bigint(r['line_total']),
+      created_at: String(r['created_at']),
+    });
+  }
+
+  return purchases.map((p) => {
+    const pLines = linesByPurchase.get(p.id) ?? [];
+    return {
+      ...p,
+      lines: pLines,
+      items: pLines,
+    };
+  });
 }
 
 // ─── getPurchase ──────────────────────────────────────────────────────────────
@@ -873,16 +1048,16 @@ export async function getPurchaseLines(pool: Pool, purchaseId: string): Promise<
     [purchaseId]
   );
   return result.rows.map((r): PurchaseLine => ({
-    id:                     String(r.id),
-    purchase_id:            String(r.purchase_id),
-    product_id:             String(r.product_id),
-    product_name_snapshot:  String(r.product_name_snapshot),
-    sku_snapshot:           safeStr(r.sku_snapshot),
-    quantity:               bigint(r.quantity),
-    unit_cost:              bigint(r.unit_cost),
-    discount:               bigint(r.discount ?? 0),
-    line_total:             bigint(r.line_total),
-    created_at:             String(r.created_at),
+    id: String(r.id),
+    purchase_id: String(r.purchase_id),
+    product_id: String(r.product_id),
+    product_name_snapshot: String(r.product_name_snapshot),
+    sku_snapshot: safeStr(r.sku_snapshot),
+    quantity: bigint(r.quantity),
+    unit_cost: bigint(r.unit_cost),
+    discount: bigint(r.discount ?? 0),
+    line_total: bigint(r.line_total),
+    created_at: String(r.created_at),
   }));
 }
 
@@ -927,7 +1102,7 @@ export async function saveDemand(
     }, 0);
 
     const demandId = uuidv4();
-    const status   = dto.status ?? 'DRAFT';
+    const status = dto.status ?? 'DRAFT';
 
     await client.query(
       `INSERT INTO supplier_demands (
@@ -971,7 +1146,7 @@ export async function saveDemand(
     await client.query('COMMIT');
     return getDemand(pool, demandId);
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    await client.query('ROLLBACK').catch(() => { });
     if (err instanceof PurchaseRepoError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     throw new PurchaseRepoError(`Failed to save demand: ${msg}`, 500);
@@ -1002,8 +1177,8 @@ export async function listDemands(
     clauses.push(`sd.status = $${params.length}`);
   }
 
-  const where  = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit  = Math.min(filters.limit ?? 50, 200);
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.min(filters.limit ?? 50, 200);
   const offset = filters.offset ?? 0;
 
   const result = await pool.query(
@@ -1050,20 +1225,20 @@ export async function getDemand(pool: Pool, demandId: string): Promise<Demand> {
     [demandId]
   );
   demand.items = itemsRes.rows.map((r): DemandItem => ({
-    id:                   String(r.id),
-    demand_id:            String(r.demand_id),
-    product_id:           String(r.product_id),
-    product_name:         safeStr(r.product_name) ?? undefined,
-    product_sku:          safeStr(r.product_sku) ?? undefined,
-    requested_quantity:   bigint(r.requested_quantity),
-    received_quantity:    bigint(r.received_quantity),
-    estimated_unit_cost:  bigint(r.estimated_unit_cost),
-    actual_unit_cost:     r.actual_unit_cost !== null ? bigint(r.actual_unit_cost) : null,
+    id: String(r.id),
+    demand_id: String(r.demand_id),
+    product_id: String(r.product_id),
+    product_name: safeStr(r.product_name) ?? undefined,
+    product_sku: safeStr(r.product_sku) ?? undefined,
+    requested_quantity: bigint(r.requested_quantity),
+    received_quantity: bigint(r.received_quantity),
+    estimated_unit_cost: bigint(r.estimated_unit_cost),
+    actual_unit_cost: r.actual_unit_cost !== null ? bigint(r.actual_unit_cost) : null,
     estimated_line_total: bigint(r.estimated_line_total),
-    actual_line_total:    r.actual_line_total !== null ? bigint(r.actual_line_total) : null,
+    actual_line_total: r.actual_line_total !== null ? bigint(r.actual_line_total) : null,
     fulfilled_purchase_id: safeStr(r.fulfilled_purchase_id),
-    created_at:           String(r.created_at),
-    updated_at:           String(r.updated_at),
+    created_at: String(r.created_at),
+    updated_at: String(r.updated_at),
   }));
 
   return demand;
@@ -1097,41 +1272,394 @@ export async function updateDemandStatus(
 
 function rowToPurchase(r: Record<string, unknown>): Purchase {
   return {
-    id:             String(r['id']),
+    id: String(r['id']),
     purchase_number: String(r['purchase_number']),
-    supplier_id:    String(r['supplier_id']),
-    supplier_name:  safeStr(r['supplier_name']) ?? undefined,
-    branch_id:      String(r['branch_id']),
-    subtotal:       bigint(r['subtotal']),
-    discount:       bigint(r['discount'] ?? 0),
-    total_amount:   bigint(r['total_amount']),
-    paid_amount:    bigint(r['paid_amount']),
-    credit_amount:  bigint(r['credit_amount']),
+    supplier_id: String(r['supplier_id']),
+    supplier_name: safeStr(r['supplier_name']) ?? undefined,
+    branch_id: String(r['branch_id']),
+    subtotal: bigint(r['subtotal']),
+    discount: bigint(r['discount'] ?? 0),
+    total_amount: bigint(r['total_amount']),
+    paid_amount: bigint(r['paid_amount']),
+    credit_amount: bigint(r['credit_amount']),
     payment_status: (String(r['payment_status']) as 'PAID' | 'PARTIALLY_PAID' | 'UNPAID'),
-    status:         (String(r['status']) as 'COMPLETED' | 'CANCELLED'),
-    notes:          safeStr(r['notes']),
-    performed_by:   safeStr(r['performed_by']),
-    created_at:     String(r['created_at']),
-    updated_at:     String(r['updated_at']),
+    status: (String(r['status']) as 'COMPLETED' | 'CANCELLED' | 'DRAFT'),
+    invoice_stage: (r['invoice_stage']
+      ? String(r['invoice_stage'])
+      : String(r['status']) === 'DRAFT'
+        ? 'DEMAND_DRAFT'
+        : 'RECEIVED_INVENTORY') as 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY',
+    notes: safeStr(r['notes']),
+    performed_by: safeStr(r['performed_by']),
+    created_at: String(r['created_at']),
+    updated_at: String(r['updated_at']),
     payment_method: safeStr(r['payment_method']),  // Phase 1: null for pre-057 rows
-    account_id:     safeStr(r['account_id']),      // Phase 1: null for cash/card/other
+    account_id: safeStr(r['account_id']),      // Phase 1: null for cash/card/other
   };
 }
 
 function rowToDemand(r: Record<string, unknown>): Demand {
   return {
-    id:                     String(r['id']),
-    demand_number:          String(r['demand_number']),
-    supplier_id:            safeStr(r['supplier_id']),
-    supplier_name:          safeStr(r['supplier_name']),
-    customer_id:            safeStr(r['customer_id']),
-    customer_name:          safeStr(r['customer_name']),
-    branch_id:              String(r['branch_id']),
-    status:                 (String(r['status']) as Demand['status']),
+    id: String(r['id']),
+    demand_number: String(r['demand_number']),
+    supplier_id: safeStr(r['supplier_id']),
+    supplier_name: safeStr(r['supplier_name']),
+    customer_id: safeStr(r['customer_id']),
+    customer_name: safeStr(r['customer_name']),
+    branch_id: String(r['branch_id']),
+    status: (String(r['status']) as Demand['status']),
     total_estimated_amount: bigint(r['total_estimated_amount']),
-    notes:                  safeStr(r['notes']),
-    created_by:             safeStr(r['created_by']),
-    created_at:             String(r['created_at']),
-    updated_at:             String(r['updated_at']),
+    notes: safeStr(r['notes']),
+    created_by: safeStr(r['created_by']),
+    created_at: String(r['created_at']),
+    updated_at: String(r['updated_at']),
   };
+}
+
+// ─── updateOrReceivePurchaseDraft (Finding 3C) ────────────────────────────────
+// Atomically updates an existing DEMAND_DRAFT purchase or converts it in-place
+// to RECEIVED_INVENTORY without creating a duplicate purchase header.
+// Uses SELECT ... FOR UPDATE to block concurrent or repeated receiving (409).
+
+export async function updateOrReceivePurchaseDraft(
+  pool: Pool,
+  purchaseId: string,
+  dto: CompletePurchaseDto,
+  performedBy?: string | null
+): Promise<PurchaseResult> {
+  if (!purchaseId?.trim()) {
+    throw new PurchaseRepoError('purchaseId is required', 400);
+  }
+  if (!dto.lines || dto.lines.length === 0) {
+    throw new PurchaseRepoError('At least one purchase line is required', 400);
+  }
+
+  const targetStage: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY' =
+    dto.invoice_stage === 'DEMAND_DRAFT' ? 'DEMAND_DRAFT' : 'RECEIVED_INVENTORY';
+  const paidAmount = Math.round(Number(dto.paid_amount ?? 0));
+  if (paidAmount < 0) {
+    throw new PurchaseRepoError('paid_amount cannot be negative', 400);
+  }
+
+  const now = new Date().toISOString();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Lock existing purchase row FOR UPDATE to prevent concurrent/duplicate receiving
+    const lockRes = await client.query<{
+      id: string;
+      purchase_number: string;
+      supplier_id: string;
+      branch_id: string;
+      status: string;
+      invoice_stage: string | null;
+    }>(
+      `SELECT id, purchase_number, supplier_id, branch_id, status, invoice_stage
+       FROM purchases WHERE id = $1 FOR UPDATE`,
+      [purchaseId.trim()]
+    );
+    if (lockRes.rowCount === 0) {
+      throw new PurchaseRepoError(`Purchase '${purchaseId}' not found`, 404);
+    }
+
+    const existing = lockRes.rows[0]!;
+    const isEligibleDraft =
+      existing.invoice_stage === 'DEMAND_DRAFT' || existing.status === 'DRAFT';
+    if (!isEligibleDraft) {
+      throw new PurchaseRepoError(
+        `Purchase '${existing.purchase_number}' is already finalized (${existing.status}) and cannot be received again.`,
+        409
+      );
+    }
+
+    if (dto.supplier_id?.trim() && dto.supplier_id.trim() !== existing.supplier_id) {
+      throw new PurchaseRepoError(
+        'Supplier identity cannot be changed on an existing draft purchase invoice.',
+        400
+      );
+    }
+
+    const supplierId = existing.supplier_id;
+    const branchId = dto.branch_id?.trim() || existing.branch_id;
+    const purchaseNumber = existing.purchase_number;
+
+    // Lock supplier row FOR UPDATE
+    const supplierRes = await client.query(
+      `SELECT id, name FROM suppliers WHERE id = $1 FOR UPDATE`,
+      [supplierId]
+    );
+    if (supplierRes.rowCount === 0) {
+      throw new PurchaseRepoError(`Supplier '${supplierId}' not found`, 404);
+    }
+
+    // Resolve existing or new products (5-spec match only when RECEIVED_INVENTORY)
+    const existingProductIds = dto.lines
+      .map((l) => l.product_id?.trim())
+      .filter((id): id is string => Boolean(id));
+    const productMap = new Map<string, { id: string; name: string; sku: string | null }>();
+
+    if (existingProductIds.length > 0) {
+      const prodRes = await client.query(
+        `SELECT id, name, sku FROM products WHERE id = ANY($1::text[])`,
+        [existingProductIds]
+      );
+      for (const row of prodRes.rows) {
+        productMap.set(String(row.id), {
+          id: String(row.id),
+          name: String(row.name),
+          sku: safeStr(row.sku),
+        });
+      }
+    }
+
+    for (const line of dto.lines) {
+      const qty = Math.round(Number(line.quantity ?? 0));
+      if (qty <= 0) {
+        throw new PurchaseRepoError(`quantity must be > 0 for product ${line.product_id || line.product_name}`, 400);
+      }
+      const unitCost = Math.round(Number(line.unit_cost ?? line.purchase_price ?? 0));
+      if (unitCost < 0) {
+        throw new PurchaseRepoError(`unit_cost cannot be negative`, 400);
+      }
+      line.unit_cost = unitCost;
+      if (line.new_sale_price === undefined && line.sale_price !== undefined && line.sale_price !== null && Number(line.sale_price) > 0) {
+        line.new_sale_price = Math.round(Number(line.sale_price));
+      }
+
+      if (line.product_id?.trim()) {
+        if (!productMap.has(line.product_id.trim())) {
+          throw new PurchaseRepoError(`Product '${line.product_id}' not found`, 404);
+        }
+      } else if (line.product_name?.trim() && targetStage === 'RECEIVED_INVENTORY') {
+        const matchedRes = await client.query(
+          `SELECT id, name, sku FROM products
+           WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
+             AND COALESCE(type_id::text, '') = COALESCE($2, '')
+             AND COALESCE(brand_id::text, '') = COALESCE($3, '')
+             AND COALESCE(company_id::text, '') = COALESCE($4, '')
+             AND COALESCE(color_id::text, '') = COALESCE($5, '')
+             AND COALESCE(quality_id::text, '') = COALESCE($6, '')
+             AND is_active = 1
+           LIMIT 1 FOR UPDATE`,
+          [
+            line.product_name.trim(),
+            line.category_id || null,
+            line.brand_id || null,
+            line.company_id || null,
+            line.color_id || null,
+            line.quality_id || null,
+          ]
+        );
+        if (matchedRes.rows.length > 0) {
+          const m = matchedRes.rows[0]!;
+          const mId = String(m.id);
+          line.product_id = mId;
+          productMap.set(mId, { id: mId, name: String(m.name), sku: safeStr(m.sku) });
+        } else {
+          const resolvedTypeId = line.category_id?.trim() || '';
+          if (!resolvedTypeId) {
+            throw new PurchaseRepoError('Product category (type_id) is required when creating a new product', 400);
+          }
+          const newProdId = uuidv4();
+          const autoSku = `SUP-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+          const salePriceVal = Math.max(unitCost, Math.round(Number(line.new_sale_price ?? line.sale_price ?? unitCost)));
+          const normName = normalizeProductName(line.product_name);
+          await client.query(
+            `INSERT INTO products (
+               id, name, normalized_name, sku, type_id, brand_id, company_id, color_id, quality_id,
+               purchase_price, average_cost, sale_price, is_active, created_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,$13)`,
+            [
+              newProdId, line.product_name.trim(), normName, autoSku,
+              resolvedTypeId, line.brand_id || null, line.company_id || null,
+              line.color_id || null, line.quality_id || null,
+              unitCost, unitCost, salePriceVal, now,
+            ]
+          );
+          line.product_id = newProdId;
+          productMap.set(newProdId, { id: newProdId, name: line.product_name.trim(), sku: autoSku });
+        }
+      }
+    }
+
+    // Compute revised totals (for partial receiving, e.g., 88 received of 100 demanded)
+    let subtotal = 0;
+    let totalDiscount = Math.max(0, Math.round(Number(dto.discount ?? 0)));
+    for (const line of dto.lines) {
+      subtotal += Math.round(Number(line.quantity)) * Math.round(Number(line.unit_cost ?? 0));
+      totalDiscount += Math.round(Number(line.discount ?? 0));
+    }
+    const totalAmount = Math.max(0, subtotal - totalDiscount);
+    const effectivePaid = targetStage === 'DEMAND_DRAFT' ? 0 : Math.min(paidAmount, totalAmount);
+    const effectiveCredit = totalAmount - effectivePaid;
+    const paymentStatus: 'PAID' | 'PARTIALLY_PAID' | 'UNPAID' =
+      targetStage === 'DEMAND_DRAFT'
+        ? 'UNPAID'
+        : effectivePaid >= totalAmount
+          ? 'PAID'
+          : effectivePaid > 0
+            ? 'PARTIALLY_PAID'
+            : 'UNPAID';
+
+    // Update the SAME purchase header (no duplicate header!)
+    await client.query(
+      `UPDATE purchases
+       SET subtotal = $1, discount = $2, total_amount = $3,
+           paid_amount = $4, credit_amount = $5, payment_status = $6,
+           status = $7, invoice_stage = $8, notes = COALESCE($9, notes),
+           payment_method = $10, updated_at = $11
+       WHERE id = $12`,
+      [
+        subtotal, totalDiscount, totalAmount,
+        effectivePaid, effectiveCredit, paymentStatus,
+        targetStage === 'DEMAND_DRAFT' ? 'DRAFT' : 'COMPLETED',
+        targetStage,
+        dto.notes ?? null,
+        (dto.payment_method ?? 'CASH').toUpperCase(),
+        now,
+        purchaseId.trim(),
+      ]
+    );
+
+    // Replace draft lines cleanly
+    await client.query(`DELETE FROM purchase_lines WHERE purchase_id = $1`, [purchaseId.trim()]);
+
+    for (const line of dto.lines) {
+      const pid = line.product_id?.trim() || '';
+      const qRec = Math.round(Number(line.quantity));
+      const cNew = Math.round(Number(line.unit_cost ?? 0));
+      const disc = Math.round(Number(line.discount ?? 0));
+      const lineTotal = Math.max(0, qRec * cNew - disc);
+
+      if (targetStage === 'DEMAND_DRAFT' && !pid) {
+        continue;
+      }
+      const prod = productMap.get(pid)!;
+
+      await client.query(
+        `INSERT INTO purchase_lines (
+           id, purchase_id, product_id, product_name_snapshot,
+           sku_snapshot, quantity, unit_cost, discount, line_total, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [uuidv4(), purchaseId.trim(), pid, prod.name, prod.sku ?? null, qRec, cNew, disc, lineTotal, now]
+      );
+
+      if (targetStage === 'DEMAND_DRAFT') {
+        continue;
+      }
+
+      // WAC + stock + stock_movements (only for RECEIVED_INVENTORY)
+      const pLockRes = await client.query(`SELECT average_cost FROM products WHERE id = $1 FOR UPDATE`, [pid]);
+      const cOld = bigint(pLockRes.rows[0]?.average_cost ?? 0);
+      const gRes = await client.query(`SELECT COALESCE(SUM(quantity), 0) AS total_qty FROM stock WHERE product_id = $1`, [pid]);
+      const qOld = bigint(gRes.rows[0]?.total_qty ?? 0);
+      const denom = qOld + qRec;
+      const cWac = denom > 0 ? Math.round(((qOld * cOld) + (qRec * cNew)) / denom) : cNew;
+      const updatedSalePrice = line.new_sale_price !== undefined && line.new_sale_price !== null
+        ? Math.round(Number(line.new_sale_price))
+        : null;
+
+      await client.query(
+        `UPDATE products SET average_cost = $1, purchase_price = $2, sale_price = COALESCE($3, sale_price), updated_at = $4 WHERE id = $5`,
+        [cWac, cNew, updatedSalePrice, now, pid]
+      );
+
+      await client.query(
+        `INSERT INTO stock (product_id, branch_id, quantity, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (product_id, branch_id)
+         DO UPDATE SET quantity = stock.quantity + $5::BIGINT, updated_at = $4`,
+        [pid, branchId, qRec, now, qRec]
+      );
+
+      const stockRes = await client.query(`SELECT quantity FROM stock WHERE product_id = $1 AND branch_id = $2`, [pid, branchId]);
+      const newQty = bigint(stockRes.rows[0]?.quantity ?? qRec);
+      const prevQty = Math.max(0, newQty - qRec);
+
+      await client.query(
+        `INSERT INTO stock_movements (
+           id, product_id, branch_id, movement_type, quantity,
+           previous_stock, resulting_stock, reason, reference_id, performed_by, created_at
+         ) VALUES ($1,$2,$3,'IN',$4,$5,$6,$7,$8,$9,$10)`,
+        [uuidv4(), pid, branchId, qRec, prevQty, newQty, `Purchase Invoice ${purchaseNumber}`, purchaseId.trim(), performedBy ?? null, now]
+      );
+    }
+
+    if (targetStage === 'DEMAND_DRAFT') {
+      await client.query('COMMIT');
+      return {
+        purchase_id: purchaseId.trim(),
+        purchase_number: purchaseNumber,
+        total_amount: totalAmount,
+        paid_amount: 0,
+        credit_amount: totalAmount,
+        payment_status: 'UNPAID',
+        lines_processed: dto.lines.length,
+        supplier_new_balance: 0,
+      };
+    }
+
+    // Supplier ledger DEBIT for received totalAmount
+    const balResult = await client.query(
+      `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance FROM supplier_ledger_entries WHERE supplier_id = $1`,
+      [supplierId]
+    );
+    const currentBalance = bigint(balResult.rows[0]?.balance ?? 0);
+    const balanceAfterDebit = currentBalance + totalAmount;
+    await client.query(
+      `INSERT INTO supplier_ledger_entries (
+         id, supplier_id, reference_id, reference_number, entry_type,
+         debit, credit, balance_after, description, performed_by, created_at
+       ) VALUES ($1,$2,$3,$4,'PURCHASE',$5,0,$6,$7,$8,$9)`,
+      [uuidv4(), supplierId, purchaseId.trim(), purchaseNumber, totalAmount, balanceAfterDebit, `Purchase Invoice ${purchaseNumber}`, performedBy ?? null, now]
+    );
+
+    let finalBalance = balanceAfterDebit;
+    if (effectivePaid > 0) {
+      finalBalance = balanceAfterDebit - effectivePaid;
+      await client.query(
+        `INSERT INTO supplier_ledger_entries (
+           id, supplier_id, reference_id, reference_number, entry_type,
+           debit, credit, balance_after, description, performed_by, created_at
+         ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
+        [uuidv4(), supplierId, purchaseId.trim(), purchaseNumber, effectivePaid, finalBalance, `Purchase payment ${purchaseNumber}`, performedBy ?? null, now]
+      );
+
+      if ((dto.payment_method ?? 'CASH').toUpperCase() === 'CASH') {
+        const sessionRes = await client.query(
+          `SELECT id FROM cash_sessions WHERE status = 'OPEN' AND branch_id = $1 LIMIT 1`,
+          [branchId]
+        );
+        if (!sessionRes.rowCount || sessionRes.rowCount === 0) {
+          throw new PurchaseRepoError('No open cash session found for this branch.', 400);
+        }
+        await client.query(
+          `INSERT INTO cash_movements (
+             id, session_id, branch_id, reference_id, movement_type,
+             direction, amount, description, performed_by, created_at
+           ) VALUES ($1,$2,$3,$4,'SUPPLIER_PAYMENT','OUT',$5,$6,$7,$8)`,
+          [uuidv4(), String(sessionRes.rows[0].id), branchId, purchaseId.trim(), effectivePaid, `Purchase payment ${purchaseNumber}`, performedBy ?? null, now]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+    return {
+      purchase_id: purchaseId.trim(),
+      purchase_number: purchaseNumber,
+      total_amount: totalAmount,
+      paid_amount: effectivePaid,
+      credit_amount: effectiveCredit,
+      payment_status: paymentStatus,
+      lines_processed: dto.lines.length,
+      supplier_new_balance: finalBalance,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => { });
+    throw err;
+  } finally {
+    client.release();
+  }
 }

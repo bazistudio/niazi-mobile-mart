@@ -27,6 +27,7 @@ import { Pool } from 'pg';
 import { buildAuthMiddleware, authorizePermission, isOrgAdmin, canAccessBranch } from '../auth';
 import {
   completePurchase,
+  updateOrReceivePurchaseDraft,
   listPurchases,
   getPurchase,
   getPurchaseLines,
@@ -228,7 +229,8 @@ export function buildPurchaseRouter(pool: Pool): Router {
         payment_reference:    req.body.payment_reference ?? null,
         notes:                req.body.notes ?? null,
         demand_id:            req.body.demand_id ?? null,
-        supplier_invoice_ref: req.body.supplier_invoice_ref ?? null,
+        supplier_invoice_ref: req.body.supplier_invoice_ref ?? req.body.supplier_invoice_number ?? null,
+        invoice_stage:        req.body.invoice_stage === 'DEMAND_DRAFT' ? 'DEMAND_DRAFT' : 'RECEIVED_INVENTORY',
         idempotency_key:      req.body.idempotency_key ?? null,
       };
       const result = await completePurchase(pool, dto, identity.user_id ?? null);
@@ -262,6 +264,47 @@ export function buildPurchaseRouter(pool: Pool): Router {
       };
       const purchases = await listPurchases(pool, filters);
       res.json(purchases);
+    } catch (err) {
+      handleError(err, res);
+    }
+  });
+
+  // ── PUT /:id — Update DEMAND_DRAFT or convert draft to RECEIVED_INVENTORY ───
+  router.put('/:id', async (req: Request, res: Response): Promise<void> => {
+    if (!requireInventoryPermission(req, res)) return;
+    const identity = req.identity!;
+    const purchaseId = typeof req.params.id === 'string' ? req.params.id : String(req.params.id ?? '');
+    if (!purchaseId) {
+      res.status(400).json({ error: 'purchase id is required' });
+      return;
+    }
+
+    const branchId = resolveEffectiveBranch(req, res);
+    if (!branchId) return;
+
+    const rawLines = req.body.lines ?? req.body.items ?? [];
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      res.status(400).json({ error: 'At least one purchase line is required' });
+      return;
+    }
+
+    try {
+      const dto: CompletePurchaseDto = {
+        supplier_id:          req.body.supplier_id,
+        branch_id:            branchId,
+        lines:                rawLines,
+        discount:             req.body.discount ?? null,
+        paid_amount:          req.body.paid_amount ?? 0,
+        payment_method:       req.body.payment_method ?? null,
+        payment_reference:    req.body.payment_reference ?? null,
+        notes:                req.body.notes ?? null,
+        demand_id:            req.body.demand_id ?? null,
+        supplier_invoice_ref: req.body.supplier_invoice_ref ?? req.body.supplier_invoice_number ?? null,
+        invoice_stage:        req.body.invoice_stage === 'DEMAND_DRAFT' ? 'DEMAND_DRAFT' : 'RECEIVED_INVENTORY',
+        idempotency_key:      req.body.idempotency_key ?? null,
+      };
+      const result = await updateOrReceivePurchaseDraft(pool, purchaseId, dto, identity.user_id ?? null);
+      res.json(result);
     } catch (err) {
       handleError(err, res);
     }
