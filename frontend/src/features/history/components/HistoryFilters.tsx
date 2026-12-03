@@ -105,6 +105,7 @@ export const HistoryFilters: React.FC = () => {
         >
           <option value="">All Types</option>
           <option value="sale">Sale Invoice</option>
+          <option value="voucher">Voucher</option>
           <option value="purchase">Purchase Invoice</option>
           <option value="return">Return</option>
           <option value="payment">Payment</option>

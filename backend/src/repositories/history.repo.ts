@@ -11,7 +11,7 @@ import { Pool } from 'pg';
 
 export interface HistoryItem {
   id: string;
-  type: 'sale' | 'purchase' | 'payment' | 'expense' | 'import' | 'stock_adjustment' | 'return';
+  type: 'sale' | 'voucher' | 'purchase' | 'payment' | 'expense' | 'import' | 'stock_adjustment' | 'return';
   referenceId: string;
   party: {
     id: string;
@@ -134,6 +134,7 @@ export async function listHistoryItems(
   const fixedPaidExcluded = !!statusFilter && statusFilter !== 'paid';
   const include = {
     sale: !typeFilter || typeFilter === 'sale',
+    voucher: !typeFilter || typeFilter === 'voucher',
     purchase: !typeFilter || typeFilter === 'purchase',
     payment: (!typeFilter || typeFilter === 'payment') && !fixedPaidExcluded,
     expense: (!typeFilter || typeFilter === 'expense') && !fixedPaidExcluded,
@@ -177,6 +178,42 @@ export async function listHistoryItems(
         created_at                                     AS "createdAt"
       FROM sales
       WHERE 1=1 ${clause}
+    `);
+  }
+
+  // ── 1b. CUSTOMER VOUCHERS (DIRECT_ADVANCE & delivered PRE_BOOKING) ───────
+  // Strictly excludes INSTANT_INVENTORY (represented by POS sales) and CANCELLED.
+  if (include.voucher) {
+    const vWhere = buildWhereFragments(filter, paramIdx, {
+      branchCol: 'branch_id',
+      dateCol: 'created_at',
+      searchCols: ['voucher_number', 'customer_name_snapshot', 'product_name'],
+      statusExpr: `CASE WHEN payment_status = 'PAID' THEN 'paid' WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
+    });
+    paramIdx = vWhere.nextIdx;
+    allParams.push(...vWhere.params);
+
+    unionArms.push(`
+      SELECT
+        id,
+        'voucher'                                      AS type,
+        voucher_number                                 AS "referenceId",
+        COALESCE(customer_id, '')                      AS party_id,
+        COALESCE(customer_name_snapshot, 'Walk-In Customer') AS party_name,
+        'customer'                                     AS party_type,
+        (voucher_sale_price * delivered_qty)           AS amount,
+        CASE
+          WHEN payment_status = 'PAID'           THEN 'paid'
+          WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial'
+          ELSE 'pending'
+        END                                            AS status,
+        'pos'                                          AS source,
+        created_at                                     AS "createdAt"
+      FROM pos_direct_vouchers
+      WHERE voucher_type != 'INSTANT_INVENTORY'
+        AND status != 'CANCELLED'
+        AND (voucher_type = 'DIRECT_ADVANCE' OR (voucher_type = 'PRE_BOOKING' AND delivered_qty > 0))
+        ${vWhere.clause}
     `);
   }
 

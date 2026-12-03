@@ -251,7 +251,43 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     ${retCogsWhere}
   `;
 
-  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes] = await Promise.all([
+  // 8. Eligible Customer Vouchers (DIRECT_ADVANCE & delivered PRE_BOOKING)
+  // Excludes INSTANT_INVENTORY (captured by POS sales) and CANCELLED vouchers.
+  let vWhere =
+    "WHERE v.voucher_type != 'INSTANT_INVENTORY' AND v.status != 'CANCELLED' AND (v.voucher_type = 'DIRECT_ADVANCE' OR (v.voucher_type = 'PRE_BOOKING' AND v.delivered_qty > 0))";
+  const vParams: unknown[] = [];
+  let vIdx = 1;
+  if (f.branch_id) {
+    vWhere += ` AND v.branch_id = $${vIdx++}`;
+    vParams.push(f.branch_id);
+  }
+  if (f.start_date) {
+    vWhere += ` AND v.created_at >= $${vIdx++}`;
+    vParams.push(f.start_date.length === 10 ? parseDateStart(f.start_date) : f.start_date);
+  }
+  if (f.end_date) {
+    vWhere += ` AND v.created_at <= $${vIdx++}`;
+    vParams.push(f.end_date.length === 10 ? parseDateEnd(f.end_date) : f.end_date);
+  }
+  const voucherOverviewQ = `
+    WITH eligible_vouchers AS (
+      SELECT id, voucher_sale_price, locked_purchase_price, delivered_qty
+      FROM pos_direct_vouchers v
+      ${vWhere}
+    )
+    SELECT
+      COALESCE((SELECT SUM(voucher_sale_price * delivered_qty) FROM eligible_vouchers), 0)::BIGINT   AS voucher_gross_sales,
+      COALESCE((SELECT SUM(locked_purchase_price * delivered_qty) FROM eligible_vouchers), 0)::BIGINT AS voucher_cogs,
+      COALESCE((SELECT COUNT(*) FROM eligible_vouchers), 0)::BIGINT                                  AS voucher_invoices,
+      COALESCE((
+        SELECT SUM(vp.amount)
+        FROM pos_voucher_payments vp
+        JOIN eligible_vouchers ev ON vp.voucher_id = ev.id
+        WHERE vp.payment_method = 'CASH'
+      ), 0)::BIGINT                                                                                  AS voucher_cash_received
+  `;
+
+  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes] = await Promise.all([
     pool.query(salesQ, salesParams),
     pool.query(linesCogsQ, linesParams),
     pool.query(mobileCogsQ, mobileParams),
@@ -259,19 +295,26 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     pool.query(creditQ, creditParams),
     pool.query(returnsQ, retParams),
     pool.query(returnsCogsQ, retCogsParams),
+    pool.query(voucherOverviewQ, vParams).catch(() => ({ rows: [{}] })),
   ]);
 
-  const grossSales      = Number(sRes.rows[0]?.['gross_sales']      ?? 0);
-  const totalInvoices   = Number(sRes.rows[0]?.['total_invoices']   ?? 0);
+  const vRow                = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
+  const voucherGrossSales   = Number(vRow['voucher_gross_sales']   ?? 0);
+  const voucherCogs         = Number(vRow['voucher_cogs']          ?? 0);
+  const voucherInvoices     = Number(vRow['voucher_invoices']      ?? 0);
+  const voucherCashReceived = Number(vRow['voucher_cash_received'] ?? 0);
+
+  const grossSales      = Number(sRes.rows[0]?.['gross_sales']      ?? 0) + voucherGrossSales;
+  const totalInvoices   = Number(sRes.rows[0]?.['total_invoices']   ?? 0) + voucherInvoices;
   const linesCogs       = Number(lcRes.rows[0]?.['lines_cogs']      ?? 0);
   const mobileCogs      = Number(mcRes.rows[0]?.['mobile_cogs']     ?? 0);
-  const cashReceived    = Number(cashRes.rows[0]?.['cash_received']  ?? 0);
+  const cashReceived    = Number(cashRes.rows[0]?.['cash_received']  ?? 0) + voucherCashReceived;
   const creditSales     = Number(creditRes.rows[0]?.['credit_sales'] ?? 0);
   const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0);
   const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0);
   const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0);
 
-  const grossCogs   = linesCogs + mobileCogs;
+  const grossCogs   = linesCogs + mobileCogs + voucherCogs;
   const totalCogs   = grossCogs - returnedCogs;
   const netSales    = grossSales - returnedRevenue;
   const grossProfit = netSales - totalCogs;

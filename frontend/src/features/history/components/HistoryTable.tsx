@@ -9,6 +9,7 @@ export const HistoryTable: React.FC = () => {
   const getTypeBadge = (type: string) => {
     switch (type) {
       case 'sale': return <span className="px-2 py-1 bg-green-100 text-green-700 rounded-md text-xs font-bold">SALE</span>;
+      case 'voucher': return <span className="px-2 py-1 bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300 rounded-md text-xs font-bold">VOUCHER</span>;
       case 'purchase': return <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded-md text-xs font-bold">PURCHASE</span>;
       case 'return': return <span className="px-2 py-1 bg-rose-100 text-rose-700 rounded-md text-xs font-bold">RETURN</span>;
       case 'payment': return <span className="px-2 py-1 bg-purple-100 text-purple-700 rounded-md text-xs font-bold">PAYMENT</span>;

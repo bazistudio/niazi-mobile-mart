@@ -240,14 +240,45 @@ export async function getProfitSummary(
     ${returnsCogsWhere}
   `;
 
+  // ── Customer Vouchers summary (DIRECT_ADVANCE & delivered PRE_BOOKING) ────
+  // Excludes INSTANT_INVENTORY (captured by sales) and CANCELLED vouchers.
+  let voucherWhere =
+    "WHERE voucher_type != 'INSTANT_INVENTORY' AND status != 'CANCELLED' AND (voucher_type = 'DIRECT_ADVANCE' OR (voucher_type = 'PRE_BOOKING' AND delivered_qty > 0))";
+  const vParams: unknown[] = [];
+  let vIdx = 1;
+  if (filter?.branch_id) {
+    voucherWhere += ` AND branch_id = $${vIdx++}`;
+    vParams.push(filter.branch_id);
+  }
+  if (filter?.start_date) {
+    const sDate = filter.start_date.length === 10 ? parseLocalDateStart(filter.start_date) : filter.start_date;
+    voucherWhere += ` AND created_at >= $${vIdx++}`;
+    vParams.push(sDate);
+  }
+  if (filter?.end_date) {
+    const eDate = filter.end_date.length === 10 ? parseLocalDateEnd(filter.end_date) : filter.end_date;
+    voucherWhere += ` AND created_at <= $${vIdx++}`;
+    vParams.push(eDate);
+  }
+  const voucherSummaryQuery = `
+    SELECT
+      COALESCE(SUM(voucher_sale_price * delivered_qty), 0)::BIGINT AS voucher_gross_sales,
+      COALESCE(SUM(locked_purchase_price * delivered_qty), 0)::BIGINT AS voucher_cogs,
+      COUNT(*)::BIGINT AS voucher_invoices,
+      COALESCE(SUM(delivered_qty), 0)::BIGINT AS voucher_items_sold
+    FROM pos_direct_vouchers
+    ${voucherWhere}
+  `;
+
   try {
-    // Run all five queries in parallel for minimal latency
-    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes] = await Promise.all([
+    // Run all six queries in parallel for minimal latency
+    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes, voucherRes] = await Promise.all([
       pool.query(salesSummaryQuery, params),
       pool.query(linesSummaryQuery, lineParams),
       pool.query(mobileSummaryQuery, mobileParams),
       pool.query(returnsRevenueQuery, retRevParams),
       pool.query(returnsCogsQuery, retCogsParams),
+      pool.query(voucherSummaryQuery, vParams).catch(() => ({ rows: [{}] })),
     ]);
 
     const sRow = salesRes.rows[0] as Record<string, unknown>;
@@ -255,19 +286,25 @@ export async function getProfitSummary(
     const mRow = mobileRes.rows[0] as Record<string, unknown>;
     const rrRow = retRevRes.rows[0] as Record<string, unknown>;
     const rcRow = retCogsRes.rows[0] as Record<string, unknown>;
+    const vRow = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
 
-    // Gross figures from sales / sale_lines / mobile_sale_items
-    const grossSales         = Number(sRow?.['gross_sales']         ?? 0);
+    // Gross figures from sales / sale_lines / mobile_sale_items / eligible vouchers
+    const voucherGrossSales  = Number(vRow?.['voucher_gross_sales'] ?? 0);
+    const voucherCogs        = Number(vRow?.['voucher_cogs']        ?? 0);
+    const voucherInvoices    = Number(vRow?.['voucher_invoices']    ?? 0);
+    const voucherItemsSold   = Number(vRow?.['voucher_items_sold']  ?? 0);
+
+    const grossSales         = Number(sRow?.['gross_sales']         ?? 0) + voucherGrossSales;
     const totalDiscounts     = Number(sRow?.['total_discounts']     ?? 0);
-    const grossNetSales      = Number(sRow?.['net_sales']           ?? 0);
-    const grossInvoices      = Number(sRow?.['total_invoices']      ?? 0);
+    const grossNetSales      = Number(sRow?.['net_sales']           ?? 0) + voucherGrossSales;
+    const grossInvoices      = Number(sRow?.['total_invoices']      ?? 0) + voucherInvoices;
     const linesCogs          = Number(lRow?.['total_cogs']          ?? 0);
     const linesItemsSold     = Number(lRow?.['total_items_sold']    ?? 0);
     const mobileCogs         = Number(mRow?.['total_mobile_cogs']   ?? 0);
     const mobileItemsSold    = Number(mRow?.['total_mobiles_sold']  ?? 0);
 
-    const grossCogs      = linesCogs + mobileCogs;
-    const totalItemsSold = linesItemsSold + mobileItemsSold;
+    const grossCogs      = linesCogs + mobileCogs + voucherCogs;
+    const totalItemsSold = linesItemsSold + mobileItemsSold + voucherItemsSold;
 
     // DASHBOARD-KPI-PHASE3: Return deductions
     const returnedRevenue = Number(rrRow?.['returned_revenue'] ?? 0);
