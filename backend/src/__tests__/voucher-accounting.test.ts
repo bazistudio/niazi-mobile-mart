@@ -20,6 +20,9 @@ import {
   matchVoucherInventory,
 } from '../services/voucher.service';
 import { VoucherRepoError } from '../repositories/voucher.repo';
+import { listHistoryItems } from '../repositories/history.repo';
+import { getProfitSummary } from '../repositories/profit.repo';
+import { getAnalyticsOverview } from '../repositories/sales_analytics.repo';
 
 const BRANCH_MAIN = '00000000-0000-0000-0000-000000000002';
 const BRANCH_ALPHA = '00000000-0000-0000-0000-000000000004';
@@ -697,5 +700,645 @@ describe('Direct Advance Voucher — Service & Accounting Invariants', () => {
     });
     assert.equal(res.voucher.matched_qty, 1);
     assert.equal(updatedVoucherMatched, 1);
+  });
+
+  it('12. Rejects missing or unsupported payment method with controlled 400 (never 500)', async () => {
+    const { mockPool } = makeMockPool();
+    await assert.rejects(
+      () =>
+        createVoucher(mockPool, cashierIdentity, {
+          voucher_type: 'DIRECT_ADVANCE',
+          branch_id: BRANCH_MAIN,
+          customer_id: CUSTOMER_ID,
+          product_name: 'Screen Panel',
+          voucher_qty: 1,
+          locked_purchase_price: 5000,
+          voucher_sale_price: 10000,
+          idempotency_key: 'idem-bad-method-1',
+          payments: [{ method: undefined as unknown as string, amount: 5000 }],
+        }),
+      (err: unknown) => err instanceof VoucherRepoError && err.statusCode === 400
+    );
+  });
+
+  it('13. Full-credit DIRECT_ADVANCE (10k, paid 0): posts 10k SALE debit, 0 payment credit, 0 cash movements, ON_ACCOUNT', async () => {
+    const { mockPool, queries } = makeMockPool({ customerCreditLimit: 50000, customerBalance: 0 });
+    const result = await createVoucher(mockPool, cashierIdentity, {
+      voucher_type: 'DIRECT_ADVANCE',
+      branch_id: BRANCH_MAIN,
+      customer_id: CUSTOMER_ID,
+      product_name: 'Display Unit',
+      voucher_qty: 1,
+      locked_purchase_price: 7000,
+      voucher_sale_price: 10000,
+      idempotency_key: 'idem-full-credit-1',
+      payments: [],
+    });
+    assert.equal(result.voucher.payment_status, 'ON_ACCOUNT');
+    assert.equal(result.voucher.payment_method, 'CREDIT');
+    assert.equal(result.voucher.paid_amount, 0);
+    const cashInserts = queries.filter((q) => q.sql.includes('INSERT INTO cash_movements'));
+    const ledgerInserts = queries.filter((q) => q.sql.includes('INSERT INTO customer_ledger_entries'));
+    assert.equal(cashInserts.length, 0);
+    assert.equal(ledgerInserts.length, 1);
+  });
+
+  it('14. Partial non-cash DIRECT_ADVANCE (10k, paid 4k BANK): posts 10k SALE debit, 4k PAYMENT credit, 0 physical cash movements', async () => {
+    const { mockPool, queries } = makeMockPool({ customerCreditLimit: 50000, customerBalance: 0 });
+    const result = await createVoucher(mockPool, cashierIdentity, {
+      voucher_type: 'DIRECT_ADVANCE',
+      branch_id: BRANCH_MAIN,
+      customer_id: CUSTOMER_ID,
+      product_name: 'Display Unit',
+      voucher_qty: 1,
+      locked_purchase_price: 7000,
+      voucher_sale_price: 10000,
+      idempotency_key: 'idem-partial-bank-1',
+      payments: [{ method: 'BANK', amount: 4000, reference_number: 'TXN-99' }],
+    });
+    assert.equal(result.voucher.payment_status, 'PARTIALLY_PAID');
+    assert.equal(result.voucher.paid_amount, 4000);
+    const cashInserts = queries.filter((q) => q.sql.includes('INSERT INTO cash_movements'));
+    const ledgerInserts = queries.filter((q) => q.sql.includes('INSERT INTO customer_ledger_entries'));
+    assert.equal(cashInserts.length, 0);
+    assert.equal(ledgerInserts.length, 2);
+  });
+
+  it('15. History integration: includes eligible pos_direct_vouchers and excludes INSTANT_INVENTORY & CANCELLED', async () => {
+    const seenSql: string[] = [];
+    const mockHistoryPool = {
+      query: async (sql: string) => {
+        seenSql.push(sql);
+        if (sql.includes('COUNT(*)')) return { rows: [{ total: '1' }], rowCount: 1 };
+        return {
+          rows: [{
+            id: VOUCHER_ID,
+            type: 'sale',
+            referenceId: 'MAIN-VCH-202612-000001',
+            party_id: CUSTOMER_ID,
+            party_name: 'Ali',
+            party_type: 'customer',
+            amount: 10000,
+            status: 'paid',
+            source: 'pos',
+            createdAt: '2026-12-02T10:00:00Z',
+          }],
+          rowCount: 1,
+        };
+      },
+    } as unknown as import('pg').Pool;
+
+    const res = await listHistoryItems(mockHistoryPool, { branch_id: BRANCH_MAIN, type: 'voucher' });
+    assert.equal(res.data.length, 1);
+    assert.equal(res.data[0]!.referenceId, 'MAIN-VCH-202612-000001');
+    const unionSql = seenSql.join('\n');
+    assert.match(unionSql, /FROM pos_direct_vouchers/);
+    assert.match(unionSql, /'voucher'\s+AS type/);
+    assert.match(unionSql, /voucher_type != 'INSTANT_INVENTORY'/);
+    assert.match(unionSql, /status != 'CANCELLED'/);
+  });
+
+  it('16. Dashboard profit summary: includes eligible voucher sales & historical COGS without double-counting', async () => {
+    const mockProfitPool = {
+      query: async (sql: string) => {
+        if (sql.includes('FROM pos_direct_vouchers')) {
+          return { rows: [{ voucher_gross_sales: '10000', voucher_cogs: '7000', voucher_invoices: '1', voucher_items_sold: '1' }], rowCount: 1 };
+        }
+        return { rows: [{}], rowCount: 1 };
+      },
+    } as unknown as import('pg').Pool;
+
+    const summary = await getProfitSummary(mockProfitPool, { branch_id: BRANCH_MAIN, start_date: '2026-12-01', end_date: '2026-12-02' });
+    assert.equal(summary.gross_sales, 10000);
+    assert.equal(summary.net_sales, 10000);
+    assert.equal(summary.total_cogs, 7000);
+    assert.equal(summary.gross_profit, 3000);
+    assert.equal(summary.total_invoices, 1);
+    assert.equal(summary.total_items_sold, 1);
+  });
+
+  it('17. Sales Analytics overview: applies CTE date+branch filters to voucher_cash_received and separates cash vs credit', async () => {
+    let voucherQuerySql = '';
+    const mockSaPool = {
+      query: async (sql: string) => {
+        if (sql.includes('eligible_vouchers')) {
+          voucherQuerySql = sql;
+          return { rows: [{ voucher_gross_sales: '10000', voucher_cogs: '7000', voucher_invoices: '1', voucher_cash_received: '4000' }], rowCount: 1 };
+        }
+        if (sql.includes('FROM customer_ledger_entries')) {
+          return { rows: [{ credit_sales: '10000' }], rowCount: 1 };
+        }
+        return { rows: [{}], rowCount: 1 };
+      },
+    } as unknown as import('pg').Pool;
+
+    const overview = await getAnalyticsOverview(mockSaPool, { branch_id: BRANCH_MAIN, start_date: '2026-12-01', end_date: '2026-12-02' });
+    assert.equal(overview.gross_sales, 10000);
+    assert.equal(overview.total_cogs, 7000);
+    assert.equal(overview.gross_profit, 3000);
+    assert.equal(overview.cash_received, 4000);
+    assert.equal(overview.credit_sales, 10000);
+    assert.match(voucherQuerySql, /WITH eligible_vouchers AS/);
+    assert.match(voucherQuerySql, /v\.branch_id = \$1/);
+    assert.match(voucherQuerySql, /v\.created_at >= \$2/);
+    assert.match(voucherQuerySql, /v\.created_at <= \$3/);
+    assert.match(voucherQuerySql, /JOIN eligible_vouchers ev ON vp\.voucher_id = ev\.id/);
+  });
+
+  it('18. Phase 4A — Supplier DEMAND_DRAFT: persists invoice_stage=DEMAND_DRAFT with zero product/stock/ledger/cash mutations', async () => {
+    const { completePurchase } = await import('../repositories/purchase.repo');
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const mockClient = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('FROM suppliers WHERE id = $1')) {
+          return { rows: [{ id: 'sup-1', name: 'Test Supplier' }], rowCount: 1 };
+        }
+        if (sql.includes('FROM branches WHERE id = $1')) {
+          return { rows: [{ id: BRANCH_MAIN }], rowCount: 1 };
+        }
+        if (sql.includes('UPDATE counters')) {
+          return { rows: [{ value: 1 }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: () => {},
+    };
+    const mockPool = { connect: async () => mockClient } as unknown as import('pg').Pool;
+
+    const result = await completePurchase(
+      mockPool,
+      {
+        supplier_id: 'sup-1',
+        branch_id: BRANCH_MAIN,
+        invoice_stage: 'DEMAND_DRAFT',
+        lines: [{ product_name: 'X682 Charging Flex', quantity: 100, purchase_price: 250, sale_price: 350 }],
+      },
+      USER_ID
+    );
+
+    assert.equal(result.payment_status, 'UNPAID');
+    assert.equal(result.paid_amount, 0);
+    const allSql = executedSql.map((e) => e.sql).join('\n');
+    assert.doesNotMatch(allSql, /INSERT INTO products/);
+    assert.doesNotMatch(allSql, /INSERT INTO stock_movements/);
+    assert.doesNotMatch(allSql, /INSERT INTO supplier_ledger_entries/);
+    assert.doesNotMatch(allSql, /INSERT INTO cash_movements/);
+    const purchaseInsert = executedSql.find((e) => e.sql.includes('INSERT INTO purchases'));
+    assert.ok(purchaseInsert, 'INSERT INTO purchases must execute');
+    assert.match(purchaseInsert.sql, /invoice_stage/);
+    assert.ok(purchaseInsert.params.includes('DEMAND_DRAFT'));
+  });
+
+  it('19. Phase 4A — Draft partial receiving (88 of 100) + TEXT[] cast + duplicate receiving blocked with 409', async () => {
+    const { updateOrReceivePurchaseDraft } = await import('../repositories/purchase.repo');
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    let currentStatus = 'DRAFT';
+    let currentStage = 'DEMAND_DRAFT';
+
+    const mockClient = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('FROM purchases WHERE id = $1 FOR UPDATE')) {
+          return {
+            rows: [{ id: 'pur-1', purchase_number: 'PUR-000001', supplier_id: 'sup-1', branch_id: BRANCH_MAIN, status: currentStatus, invoice_stage: currentStage }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes('FROM suppliers WHERE id = $1')) {
+          return { rows: [{ id: 'sup-1', name: 'Test Supplier' }], rowCount: 1 };
+        }
+        if (sql.includes('FROM products WHERE id = ANY')) {
+          return { rows: [{ id: 'prod-1', name: 'X682 Flex', sku: 'SKU-1' }], rowCount: 1 };
+        }
+        if (sql.includes('UPDATE purchases')) {
+          currentStatus = 'COMPLETED';
+          currentStage = 'RECEIVED_INVENTORY';
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes('SELECT average_cost FROM products')) {
+          return { rows: [{ average_cost: '250' }], rowCount: 1 };
+        }
+        if (sql.includes('SUM(quantity)')) {
+          return { rows: [{ total_qty: '0' }], rowCount: 1 };
+        }
+        if (sql.includes('SELECT quantity FROM stock')) {
+          return { rows: [{ quantity: '88' }], rowCount: 1 };
+        }
+        if (sql.includes('SUM(debit) - SUM(credit)')) {
+          return { rows: [{ balance: '0' }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: () => {},
+    };
+    const mockPool = { connect: async () => mockClient } as unknown as import('pg').Pool;
+
+    // Partial receive: 88 of 100
+    const res = await updateOrReceivePurchaseDraft(
+      mockPool,
+      'pur-1',
+      {
+        supplier_id: 'sup-1',
+        branch_id: BRANCH_MAIN,
+        invoice_stage: 'RECEIVED_INVENTORY',
+        lines: [{ product_id: 'prod-1', quantity: 88, unit_cost: 250, new_sale_price: 350 }],
+      },
+      USER_ID
+    );
+    assert.equal(res.total_amount, 88 * 250);
+    const prodSelect = executedSql.find((e) => e.sql.includes('FROM products WHERE id = ANY'));
+    assert.ok(prodSelect, 'Product lookup must execute');
+    assert.match(prodSelect.sql, /ANY\(\$1::text\[\]\)/);
+    assert.doesNotMatch(prodSelect.sql, /::uuid\[\]/);
+    const stockUpsert = executedSql.find((e) => e.sql.includes('INSERT INTO stock '));
+    assert.ok(stockUpsert, 'Stock upsert must execute');
+    assert.equal(stockUpsert.params[2], 88);
+
+    // Repeated receive attempt must be blocked with 409 Conflict
+    await assert.rejects(
+      () =>
+        updateOrReceivePurchaseDraft(
+          mockPool,
+          'pur-1',
+          {
+            supplier_id: 'sup-1',
+            branch_id: BRANCH_MAIN,
+            invoice_stage: 'RECEIVED_INVENTORY',
+            lines: [{ product_id: 'prod-1', quantity: 88, unit_cost: 250 }],
+          },
+          USER_ID
+        ),
+      (err: any) => err?.statusCode === 409
+    );
+  });
+
+  it('20. Phase 4A — POS Voucher persists supplier_id & supplier_invoice_number in SQL', async () => {
+    const db = makeMockPool({ customerBalance: 0 });
+    await createVoucher(
+      db.mockPool,
+      cashierIdentity,
+      {
+        voucher_type: 'DIRECT_ADVANCE',
+        branch_id: BRANCH_MAIN,
+        customer_id: CUSTOMER_ID,
+        product_name: 'X682 Charging Flex',
+        voucher_qty: 1,
+        locked_purchase_price: 250,
+        voucher_sale_price: 350,
+        supplier_id: 'sup-99',
+        supplier_invoice_number: 'SUP-INV-777',
+        payments: [{ method: 'CASH', amount: 350 }],
+        idempotency_key: 'idem-sup-attr-01',
+      }
+    );
+
+    const voucherInsert = db.queries.find((q) => q.sql.includes('INSERT INTO pos_direct_vouchers'));
+    assert.ok(voucherInsert, 'INSERT INTO pos_direct_vouchers must execute');
+    assert.match(voucherInsert.sql, /supplier_id,\s*supplier_invoice_number/);
+    assert.ok((voucherInsert.params ?? []).includes('sup-99'));
+    assert.ok((voucherInsert.params ?? []).includes('SUP-INV-777'));
+  });
+
+  it('21. Gap A — completePurchase (Path 1) uses ANY($1::text[]) for existing product_id lookup', async () => {
+    const { completePurchase } = await import('../repositories/purchase.repo');
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const mockClient = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('FROM suppliers WHERE id = $1')) {
+          return { rows: [{ id: 'sup-1', name: 'Test Supplier' }], rowCount: 1 };
+        }
+        if (sql.includes('FROM branches WHERE id = $1')) {
+          return { rows: [{ id: BRANCH_MAIN }], rowCount: 1 };
+        }
+        if (sql.includes('FROM products WHERE id = ANY')) {
+          return { rows: [{ id: PRODUCT_ID, name: 'Oppo A54', sku: 'SKU-54', average_cost: '1500', sale_price: '1700' }], rowCount: 1 };
+        }
+        if (sql.includes('UPDATE counters')) {
+          return { rows: [{ value: 2 }], rowCount: 1 };
+        }
+        if (sql.includes('SELECT average_cost FROM products')) {
+          return { rows: [{ average_cost: '1500' }], rowCount: 1 };
+        }
+        if (sql.includes('SUM(quantity)')) {
+          return { rows: [{ total_qty: '0' }], rowCount: 1 };
+        }
+        if (sql.includes('SELECT quantity FROM stock')) {
+          return { rows: [{ quantity: '5' }], rowCount: 1 };
+        }
+        if (sql.includes('SUM(debit) - SUM(credit)')) {
+          return { rows: [{ balance: '0' }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: () => {},
+    };
+    const mockPool = { connect: async () => mockClient } as unknown as import('pg').Pool;
+
+    const res = await completePurchase(
+      mockPool,
+      {
+        supplier_id: 'sup-1',
+        branch_id: BRANCH_MAIN,
+        lines: [{ product_id: PRODUCT_ID, quantity: 5, unit_cost: 1560, new_sale_price: 1700 }],
+      },
+      USER_ID
+    );
+
+    assert.equal(res.total_amount, 5 * 1560);
+    const prodSelect = executedSql.find((e) => e.sql.includes('FROM products WHERE id = ANY'));
+    assert.ok(prodSelect, 'completePurchase product lookup must execute');
+    assert.match(prodSelect.sql, /ANY\(\$1::text\[\]\)/);
+    assert.doesNotMatch(prodSelect.sql, /::uuid\[\]/);
+    assert.deepEqual(prodSelect.params, [[PRODUCT_ID]]);
+  });
+
+  it('22. Gap B — SupplierRepo.getSupplierDetail uses ANY($1::text[]) for purchase_lines lookup', async () => {
+    const { SupplierRepo } = await import('../repositories/supplier.repo');
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('FROM suppliers WHERE id = $1')) {
+          return {
+            rows: [{
+              id: 'sup-1', supplier_code: 'SUP-001', name: 'Test Supplier',
+              phone: '03001234567', alternate_phone: null, email: null, address: null,
+              notes: null, credit_limit: '0', is_active: true,
+              created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+            }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes('FROM purchases') && sql.includes('ORDER BY created_at DESC LIMIT 10')) {
+          return {
+            rows: [
+              { id: 'pur-1', purchase_number: 'PUR-000001', total_amount: '5000', paid_amount: '0', credit_amount: '5000', payment_status: 'UNPAID', status: 'COMPLETED', notes: null, created_at: '2026-12-01T00:00:00Z' },
+              { id: 'pur-2', purchase_number: 'PUR-000002', total_amount: '3000', paid_amount: '3000', credit_amount: '0', payment_status: 'PAID', status: 'COMPLETED', notes: null, created_at: '2026-12-02T00:00:00Z' },
+            ],
+            rowCount: 2,
+          };
+        }
+        if (sql.includes('FROM purchase_lines')) {
+          return {
+            rows: [
+              { purchase_id: 'pur-1', id: 'pl-1', product_name_snapshot: 'Oppo A54', sku_snapshot: 'SKU-54', quantity: '5', unit_cost: '1000', line_total: '5000' },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as import('pg').Pool;
+
+    const repo = new SupplierRepo(mockPool);
+    const detail = await repo.getSupplierDetail('sup-1');
+    assert.ok(detail, 'Supplier detail must be returned');
+    assert.equal(detail.recent_purchases.length, 2);
+    assert.equal(detail.recent_purchases[0]!.lines.length, 1);
+
+    const linesQuery = executedSql.find((e) => e.sql.includes('FROM purchase_lines'));
+    assert.ok(linesQuery, 'purchase_lines query must execute');
+    assert.match(linesQuery.sql, /WHERE purchase_id = ANY\(\$1::text\[\]\)/);
+    assert.doesNotMatch(linesQuery.sql, /::uuid\[\]/);
+    assert.deepEqual(linesQuery.params, [['pur-1', 'pur-2']]);
+  });
+
+  it('23. Gap C1 — getLowStockItems uses WHERE p.is_active = 1 on INTEGER schema', async () => {
+    const modPath = require.resolve('../repositories/product.repo');
+    delete require.cache[modPath];
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { getLowStockItems } = require(modPath) as typeof import('../repositories/product.repo');
+
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const integerPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('information_schema.columns')) {
+          return {
+            rows: [
+              { column_name: 'category_id', data_type: 'text' },
+              { column_name: 'is_active', data_type: 'integer' },
+            ],
+            rowCount: 2,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as import('pg').Pool;
+
+    await getLowStockItems(integerPool, BRANCH_MAIN);
+    const q = executedSql.find((e) => e.sql.includes('FROM products p'));
+    assert.ok(q, 'Low-stock query must execute for INTEGER schema');
+    assert.match(q.sql, /WHERE p\.is_active = 1/);
+    assert.doesNotMatch(q.sql, /WHERE p\.is_active = TRUE/);
+    assert.deepEqual(q.params, [BRANCH_MAIN]);
+  });
+
+  it('24. Gap C2 — getLowStockItems uses WHERE p.is_active = TRUE on BOOLEAN schema', async () => {
+    const modPath = require.resolve('../repositories/product.repo');
+    delete require.cache[modPath];
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { getLowStockItems } = require(modPath) as typeof import('../repositories/product.repo');
+
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const boolPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('information_schema.columns')) {
+          return {
+            rows: [
+              { column_name: 'category_id', data_type: 'text' },
+              { column_name: 'is_active', data_type: 'boolean' },
+            ],
+            rowCount: 2,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as import('pg').Pool;
+
+    await getLowStockItems(boolPool, BRANCH_MAIN);
+    const q = executedSql.find((e) => e.sql.includes('FROM products p'));
+    assert.ok(q, 'Low-stock query must execute for BOOLEAN schema');
+    assert.match(q.sql, /WHERE p\.is_active = TRUE/);
+    assert.doesNotMatch(q.sql, /WHERE p\.is_active = 1/);
+    assert.deepEqual(q.params, [BRANCH_MAIN]);
+  });
+
+  it('25. BLK-02 — listPurchases returns invoice_stage and batch-loaded purchase_lines using ANY($1::text[])', async () => {
+    const { listPurchases } = await import('../repositories/purchase.repo');
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        executedSql.push({ sql, params });
+        if (sql.includes('FROM purchases p')) {
+          return {
+            rows: [
+              {
+                id: 'pur-draft-1', purchase_number: 'PUR-000010', supplier_id: 'sup-1',
+                supplier_name: 'Niazi Wholesale', branch_id: BRANCH_MAIN,
+                subtotal: '25000', discount: '0', total_amount: '25000',
+                paid_amount: '0', credit_amount: '25000', payment_status: 'UNPAID',
+                status: 'DRAFT', invoice_stage: 'DEMAND_DRAFT', notes: null,
+                performed_by: USER_ID, created_at: '2026-12-03T10:00:00Z',
+                updated_at: '2026-12-03T10:00:00Z', payment_method: 'CREDIT', account_id: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes('FROM purchase_lines')) {
+          return {
+            rows: [
+              {
+                id: 'pl-10', purchase_id: 'pur-draft-1', product_id: PRODUCT_ID,
+                product_name_snapshot: 'X682 Charging Flex', sku_snapshot: 'SKU-682',
+                quantity: '100', unit_cost: '250', discount: '0', line_total: '25000',
+                created_at: '2026-12-03T10:00:00Z',
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as import('pg').Pool;
+
+    const list = await listPurchases(mockPool, { branch_id: BRANCH_MAIN });
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.id, 'pur-draft-1');
+    assert.equal(list[0]!.invoice_stage, 'DEMAND_DRAFT');
+    assert.equal(list[0]!.items?.length, 1);
+    assert.equal(list[0]!.items![0]!.quantity, 100);
+
+    const linesQuery = executedSql.find((e) => e.sql.includes('FROM purchase_lines'));
+    assert.ok(linesQuery, 'purchase_lines batch query must execute');
+    assert.match(linesQuery.sql, /WHERE purchase_id = ANY\(\$1::text\[\]\)/);
+    assert.doesNotMatch(linesQuery.sql, /::uuid\[\]/);
+    assert.deepEqual(linesQuery.params, [['pur-draft-1']]);
+  });
+
+  it('26. BLK-04 — Cashier & Manager voucher new_product persists pending_admin_review = true', async () => {
+    const { isOrgAdmin } = await import('../auth');
+    const managerIdentity: RequestIdentity = { ...cashierIdentity, role: 'MANAGER' };
+    assert.equal(isOrgAdmin(cashierIdentity), false);
+    assert.equal(isOrgAdmin(managerIdentity), false);
+
+    for (const [idx, actor] of [cashierIdentity, managerIdentity].entries()) {
+      const db = makeMockPool({ customerBalance: 0 });
+      await createVoucher(db.mockPool, actor, {
+        voucher_type: 'DIRECT_ADVANCE',
+        branch_id: BRANCH_MAIN,
+        customer_id: CUSTOMER_ID,
+        product_name: 'X682 Charging Flex',
+        voucher_qty: 1,
+        locked_purchase_price: 250,
+        voucher_sale_price: 350,
+        new_product: {
+          name: 'X682 Charging Flex',
+          sku: `PRD-BLK04-${idx}`,
+          purchase_price: 250,
+          catalog_sale_price: 350,
+          open_stock: 5,
+        },
+        payments: [{ method: 'CASH', amount: 350 }],
+        idempotency_key: `idem-blk04-nonadmin-${idx}`,
+      });
+
+      const prodInsert = db.queries.find((q) => q.sql.includes('INSERT INTO products'));
+      assert.ok(prodInsert, `INSERT INTO products must execute for ${actor.role}`);
+      assert.match(prodInsert.sql, /pending_admin_review/);
+      assert.equal(prodInsert.params?.[16], true, `${actor.role} must set pending_admin_review = true`);
+    }
+  });
+
+  it('27. BLK-04 — Org Admin voucher new_product persists pending_admin_review = false', async () => {
+    const { isOrgAdmin } = await import('../auth');
+    const orgAdminIdentity: RequestIdentity = { ...cashierIdentity, role: 'ADMIN' };
+    assert.equal(isOrgAdmin(orgAdminIdentity), true);
+
+    const db = makeMockPool({ customerBalance: 0 });
+    await createVoucher(db.mockPool, orgAdminIdentity, {
+      voucher_type: 'DIRECT_ADVANCE',
+      branch_id: BRANCH_MAIN,
+      customer_id: CUSTOMER_ID,
+      product_name: 'X682 Charging Flex Admin',
+      voucher_qty: 1,
+      locked_purchase_price: 250,
+      voucher_sale_price: 350,
+      new_product: {
+        name: 'X682 Charging Flex Admin',
+        sku: 'PRD-BLK04-ADM',
+        purchase_price: 250,
+        catalog_sale_price: 350,
+        open_stock: 5,
+      },
+      payments: [{ method: 'CASH', amount: 350 }],
+      idempotency_key: 'idem-blk04-admin-1',
+    });
+
+    const prodInsert = db.queries.find((q) => q.sql.includes('INSERT INTO products'));
+    assert.ok(prodInsert, 'INSERT INTO products must execute for Org Admin');
+    assert.match(prodInsert.sql, /pending_admin_review/);
+    assert.equal(prodInsert.params?.[16], false, 'Org Admin must set pending_admin_review = false');
+  });
+
+  it('28. BLK-04 — updateProduct clears pending_admin_review ONLY when clearPendingReview=true (Org Admin)', async () => {
+    const { updateProduct } = await import('../repositories/product.repo');
+    const makeProductPool = () => {
+      const executed: Array<{ sql: string; params: unknown[] }> = [];
+      const row = {
+        id: PRODUCT_ID, name: 'X682 Flex', normalized_name: 'x682 flex', sku: 'SKU-1',
+        barcode: null, category_id: '00000000-0000-0000-0000-000000000010',
+        brand_id: null, company_id: null, quality_id: null, color_id: null,
+        unit_id: '00000000-0000-0000-0000-000000000020',
+        purchase_price: 250, average_cost: 250, sale_price: 350,
+        low_stock_threshold: 2, description: null, is_active: true,
+        pending_admin_review: true,
+        created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+      };
+      const mockClient = {
+        query: async (sql: string, params: unknown[] = []) => {
+          executed.push({ sql, params });
+          if (sql.includes('SELECT') && sql.includes('FROM products WHERE id = $1 FOR UPDATE')) {
+            return { rows: [row], rowCount: 1 };
+          }
+          if (sql.includes('UPDATE products SET')) {
+            return { rows: [{ ...row, pending_admin_review: params[17] ? false : row.pending_admin_review }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release: () => {},
+      };
+      const pool = {
+        connect: async () => mockClient,
+        query: async (sql: string) => {
+          if (sql.includes('information_schema.columns')) {
+            return { rows: [{ column_name: 'category_id', data_type: 'text' }, { column_name: 'is_active', data_type: 'boolean' }], rowCount: 2 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+      } as unknown as import('pg').Pool;
+      return { pool, executed };
+    };
+
+    // Org Admin (clearPendingReview: true) -> clears flag
+    const adminRun = makeProductPool();
+    const adminRes = await updateProduct(adminRun.pool, PRODUCT_ID, { sale_price: 360 }, { clearPendingReview: true });
+    const adminUpdate = adminRun.executed.find((e) => e.sql.includes('UPDATE products SET'));
+    assert.ok(adminUpdate, 'UPDATE products must execute for Org Admin');
+    assert.match(adminUpdate.sql, /pending_admin_review = CASE WHEN \$18::boolean THEN FALSE ELSE pending_admin_review END/);
+    assert.equal(adminUpdate.params[17], true);
+    assert.equal(adminRes.pending_admin_review, false);
+
+    // Non-Admin (clearPendingReview: false) -> cannot clear flag
+    const nonAdminRun = makeProductPool();
+    const nonAdminRes = await updateProduct(nonAdminRun.pool, PRODUCT_ID, { sale_price: 360 }, { clearPendingReview: false });
+    const nonAdminUpdate = nonAdminRun.executed.find((e) => e.sql.includes('UPDATE products SET'));
+    assert.ok(nonAdminUpdate, 'UPDATE products must execute for non-Admin');
+    assert.equal(nonAdminUpdate.params[17], false);
+    assert.equal(nonAdminRes.pending_admin_review, true);
   });
 });

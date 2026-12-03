@@ -2,9 +2,11 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { DBCustomer } from '@/types/db.types';
-import { X, CheckCircle2, Printer, Receipt } from 'lucide-react';
+import { X, CheckCircle2, Printer, Receipt, Banknote, CreditCard, Smartphone } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { useQueryClient } from '@tanstack/react-query';
 import { ledgerApi } from '@/services/ledger.api';
+import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 
@@ -43,7 +45,12 @@ export const LedgerSettlementModal: React.FC<Props> = ({
   onSuccess,
   standaloneMode = false,
 }) => {
+  const queryClient = useQueryClient();
+  const activeShopId = useOrganizationStore(
+    (s) => s.activeShopId || s.activeShop?._id || s.activeShop?.id || null
+  );
   const [cashReceived, setCashReceived] = useState<string>('');
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank' | 'wallet'>('cash');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [completedReceipt, setCompletedReceipt] = useState<PaymentReceipt | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -86,18 +93,35 @@ export const LedgerSettlementModal: React.FC<Props> = ({
       return;
     }
 
+    if (!activeShopId) {
+      toast.error('No branch selected. Please select a branch before recording a payment.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
+      const customerId = customer.id || (customer as any)._id;
       const result = await ledgerApi.recordPayment({
-        partyId: customer.id || (customer as any)._id,
+        partyId: customerId,
         partyType: 'CUSTOMER',
         amount: receivedAmount,
-        method: 'CASH',
+        method: paymentMethod,
+        branchId: activeShopId || null,
         notes: `POS standalone payment - ${new Date().toLocaleDateString()}`,
       });
 
       const activeShop = useOrganizationStore.getState().activeShop;
       const authUser = useAuthStore.getState().user;
+
+      invalidateQueries.customers(queryClient, authUser);
+      invalidateQueries.ledger(queryClient, authUser, 'CUSTOMER', customerId);
+
+      const methodLabel =
+        paymentMethod === 'bank'
+          ? 'Bank Transfer'
+          : paymentMethod === 'wallet'
+            ? 'JazzCash / EasyPaisa'
+            : 'Cash';
 
       setCompletedReceipt({
         paymentId: result.data.paymentId,
@@ -105,7 +129,7 @@ export const LedgerSettlementModal: React.FC<Props> = ({
         newBalance: result.data.newBalance,
         paidAmount: receivedAmount,
         customerName: customer.name,
-        paymentMethod: 'Cash',
+        paymentMethod: methodLabel,
         branchName: (activeShop as any)?.name || 'Branch',
         cashierName: authUser?.name || 'Cashier',
         timestamp: new Date().toLocaleString('en-PK', {
@@ -118,7 +142,7 @@ export const LedgerSettlementModal: React.FC<Props> = ({
       // that track the amount still work, but onSuccess does NOT record a second payment.
       onSuccess(receivedAmount, customer);
     } catch (err: any) {
-      toast.error(err?.message || 'Failed to record payment. Please try again.');
+      toast.error(err?.response?.data?.message || err?.message || 'Failed to record payment. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -267,9 +291,42 @@ export const LedgerSettlementModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Payment Method Selector (Standalone Receive Payment Mode) */}
+          {standaloneMode && (
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+                Payment Method
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: 'cash' as const, label: 'Cash', icon: Banknote },
+                  { id: 'bank' as const, label: 'Bank Transfer', icon: CreditCard },
+                  { id: 'wallet' as const, label: 'Wallet', icon: Smartphone },
+                ].map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setPaymentMethod(id)}
+                    className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg border text-xs font-semibold transition-all cursor-pointer disabled:opacity-60 ${
+                      paymentMethod === id
+                        ? 'bg-[#006970]/10 border-[#006970] text-[#006970] dark:bg-[#006970]/20 dark:text-[#00B4BB]'
+                        : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Cash Received Input */}
           <div>
-            <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Cash Received</label>
+            <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">
+              {standaloneMode ? 'Amount Received' : 'Cash Received'}
+            </label>
             <div className="relative">
               <span className="absolute left-3 top-1/2 -translate-y-1/2 font-bold text-gray-500">Rs</span>
               <input

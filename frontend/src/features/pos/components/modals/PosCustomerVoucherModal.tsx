@@ -19,9 +19,12 @@ import { useProducts } from '@/features/inventory/hooks/useProducts';
 import { DynamicMasterSelect } from '@/features/inventory/components/master-data/DynamicMasterSelect';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { customerApi } from '@/services/customer.api';
+import { supplierApi } from '@/services/supplier.api';
+import { useInventoryUIStore } from '@/features/inventory/store/inventory-ui.store';
 import { queryKeys } from '@/lib/react-query/queryKeys';
+import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { DBCustomer } from '@/types/db.types';
 import { httpClient } from '@/lib/http/httpClient';
 import type { Branch } from '@/lib/tauri/tauriClient';
@@ -52,6 +55,7 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
   onClose,
   onSuccess,
 }) => {
+  const queryClient = useQueryClient();
   // ── Product Creation Hook & Inventory Store ────────────────────────────────
   const { createProduct } = useProducts({ page: 1, limit: 10 }, { enabled: false });
   const fetchProducts = useInventoryStore((state) => state.fetchProducts);
@@ -125,6 +129,30 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
   const [tenderMethod, setTenderMethod] = useState<string>('CASH');
   const [tenderAmount, setTenderAmount] = useState<string>('');
   const [tenderRef, setTenderRef] = useState<string>('');
+
+  // ── Optional Supplier Tag & Invoice # (for parcel/supplier attribution) ────
+  const [supplierId, setSupplierId] = useState<string>('');
+  const [supplierSearch, setSupplierSearch] = useState<string>('');
+  const [isSupplierDropOpen, setSupplierDropOpen] = useState<boolean>(false);
+  const supplierDropRef = useRef<HTMLDivElement>(null);
+  const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState<string>('');
+  const { data: supplierResponse } = useQuery({
+    queryKey: ['suppliers-voucher-list'],
+    queryFn: () => supplierApi.getSuppliers(),
+    staleTime: 60000,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
+  const suppliersList: any[] = (supplierResponse as any)?.data || [];
+  const filteredSuppliers = suppliersList.filter((s: any) => {
+    const q = supplierSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (s.name || '').toLowerCase().includes(q) ||
+      (s.companyName || '').toLowerCase().includes(q) ||
+      (s.phone || '').toLowerCase().includes(q)
+    );
+  });
 
   // ── Load branches on mount and default to Main Branch or User's Branch ──────
   useEffect(() => {
@@ -244,6 +272,9 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
       if (custDropRef.current && !custDropRef.current.contains(e.target as Node)) {
         setCustDropOpen(false);
       }
+      if (supplierDropRef.current && !supplierDropRef.current.contains(e.target as Node)) {
+        setSupplierDropOpen(false);
+      }
     };
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
@@ -345,6 +376,7 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
       const catalogSalePrice = Number(salePrice) || actualAcceptedSalePrice;
 
       // If not from inventory, instantly create product and add open stock
+      let atomicNewProduct: Record<string, any> | null = null;
       if (!selectedInventoryItem) {
         // Remember master selections for convenience
         try {
@@ -363,53 +395,29 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
         const totalOpenStockNumber = Number(openStock) || 0;
         const vQtyNumber = Number(voucherType === 'INSTANT_INVENTORY' ? openStock : voucherQty) || 1;
 
-        // When adding new product with DIRECT_ADVANCE:
-        // Total open stock (e.g. 10 pcs) arrives into shop;
-        // The voucher quantity (e.g. 1 pc) is immediately handed over / sold to the customer.
-        // Net shelf inventory becomes: totalOpenStock - voucherSoldQty (e.g. 10 - 1 = 9 pcs).
-        const initialShelfStock = voucherType === 'DIRECT_ADVANCE'
-          ? Math.max(0, totalOpenStockNumber - vQtyNumber)
-          : voucherType === 'INSTANT_INVENTORY'
-          ? totalOpenStockNumber
-          : 0;
+        // Atomic product + voucher registration via POST /api/v1/pos/vouchers
+        // Never call POST /api/products before voucher creation; pass new_product
+        // inside voucherDto so both commit or roll back together in one DB transaction.
+        if (voucherType !== 'PRE_BOOKING') {
+          const initialShelfStock = voucherType === 'DIRECT_ADVANCE'
+            ? Math.max(0, totalOpenStockNumber - vQtyNumber)
+            : totalOpenStockNumber;
 
-        const newProductPayload = {
-          name: name.trim(),
-          productCode: autoCode,
-          sku: autoCode,
-          barcode: '',
-          description: 'Created via POS Product Voucher',
-          categoryId,
-          brandId: brandId || undefined,
-          companyId: companyId || undefined,
-          colorId: colorId || undefined,
-          qualityId: qualityId || undefined,
-          purchasePrice: Number(purchasePrice) || 0,
-          price: catalogSalePrice, // Inventory catalog sale price
-          quantity: initialShelfStock,
-          branchId: selectedBranchId || undefined,
-          branch_id: selectedBranchId || undefined,
-          lowStockThreshold: 2,
-          trackInventory: true,
-        };
-
-        const created = await createProduct(newProductPayload);
-        finalProduct = created || {
-          ...newProductPayload,
-          id: (created as any)?.id || autoCode,
-        };
-
-        // Immediately refresh inventory cache
-        try {
-          fetchProducts({ scope: 'organization' });
-        } catch (e) {
-          // ignore
-        }
-
-        if (voucherType === 'DIRECT_ADVANCE') {
-          toast.success(`Added ${totalOpenStockNumber} units: ${vQtyNumber} delivered on voucher, ${initialShelfStock} in inventory!`);
-        } else {
-          toast.success(`Product "${name.trim()}" added to inventory with ${totalOpenStockNumber} units!`);
+          atomicNewProduct = {
+            name: name.trim(),
+            sku: autoCode,
+            barcode: null,
+            description: 'Created via POS Product Voucher',
+            category_id: categoryId || null,
+            brand_id: brandId || null,
+            company_id: companyId || null,
+            color_id: colorId || null,
+            quality_id: qualityId || null,
+            purchase_price: Number(purchasePrice) || 0,
+            catalog_sale_price: catalogSalePrice,
+            open_stock: initialShelfStock,
+            low_stock_threshold: 2,
+          };
         }
       }
 
@@ -434,14 +442,17 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
         spec_company: companyId || null,
         spec_color: colorId || null,
         spec_quality: qualityId || null,
+        new_product: atomicNewProduct,
         voucher_qty: Math.max(1, Number(voucherType === 'INSTANT_INVENTORY' ? openStock : voucherQty) || 1),
         locked_purchase_price: Number(purchasePrice) || 0,
         catalog_sale_price: catalogSalePrice || null,
         voucher_sale_price: actualAcceptedSalePrice || catalogSalePrice || 0,
         payments:
           voucherType !== 'INSTANT_INVENTORY' && tenderAmount && Number(tenderAmount) > 0
-            ? [{ payment_method: tenderMethod, amount: Number(tenderAmount), reference_number: tenderRef.trim() || null, notes: null }]
+            ? [{ method: tenderMethod, amount: Number(tenderAmount), reference_number: tenderRef.trim() || null, notes: null }]
             : [],
+        supplier_id: supplierId || null,
+        supplier_invoice_number: supplierInvoiceNumber.trim() || null,
         notes: null,
         idempotency_key: idempotencyKey,
       };
@@ -451,15 +462,33 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
         const response = await httpClient.post('/api/v1/pos/vouchers', voucherDto);
         backendVoucher = (response as any)?.data ?? response;
       } catch (voucherErr: any) {
-        // Log but do not block the UI — the product was already created.
-        // The POS operator should be notified so they can retry if needed.
         console.error('[PosCustomerVoucherModal] Backend voucher registration failed:', voucherErr);
         const vErrMsg =
           voucherErr?.response?.data?.message ||
           voucherErr?.message ||
-          'Voucher registration failed — product was saved but voucher record was not created.';
-        toast.error(`Voucher Warning: ${vErrMsg}`);
-        // Continue flow — do not re-throw, let onSuccess receive partial payload
+          'Voucher registration failed. Please review the details and try again.';
+        toast.error(vErrMsg);
+        return;
+      }
+
+      // If created by Cashier/Manager (non-Org-Admin), mark product as green pending-admin review.
+      // If created by Org Admin directly, it merges into normal black inventory immediately.
+      const resolvedProductId =
+        backendVoucher?.product_id ||
+        backendVoucher?.voucher?.product_id ||
+        backendVoucher?.product?.id ||
+        productId;
+      if (!isOrgAdmin && resolvedProductId) {
+        useInventoryUIStore.getState().markVoucherProductPending(String(resolvedProductId));
+      }
+
+      // Invalidate customer & ledger caches only after confirmed backend voucher success
+      invalidateQueries.customers(queryClient, user);
+      if (selectedCustomer) {
+        const custId = (selectedCustomer as any).id || (selectedCustomer as any)._id;
+        if (custId) {
+          invalidateQueries.ledger(queryClient, user, 'CUSTOMER', custId);
+        }
       }
 
       // Build voucher result payload (enriched with backend response if available)
@@ -508,7 +537,7 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
         const pName = esc(name.trim());
         const pPurchase = Number(purchasePrice) || 0;
         const pSale = Number(actualAcceptedSalePrice) || Number(salePrice) || 0;
-        const qty = Number(openStock) || 0;
+        const qty = voucherDto.voucher_qty;
         const paymentLine = tenderAmount && Number(tenderAmount) > 0 && voucherType !== 'INSTANT_INVENTORY'
           ? `<div class="row"><span class="lbl">Payment:</span><span class="val">PKR ${Number(tenderAmount).toLocaleString()} (${esc(tenderMethod)})</span></div>`
           : '';
@@ -579,24 +608,89 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
       <div className="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-4xl flex flex-col max-h-[95vh] overflow-hidden">
 
         {/* ── Header ── */}
-        <div className="px-6 py-4 border-b border-border bg-surface-hover/50 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-teal-500/10 border border-teal-500/20 flex items-center justify-center shrink-0">
-              <Package className="w-5 h-5 text-teal-600 dark:text-teal-400" />
+        <div className="px-5 py-3.5 border-b border-border bg-surface-hover/50 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-teal-500/10 border border-teal-500/20 flex items-center justify-center shrink-0">
+              <Package className="w-4 h-4 text-teal-600 dark:text-teal-400" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-black text-text-primary tracking-wide">
-                  Product Advance Voucher
-                </h3>
-                <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-                  {voucherType === 'INSTANT_INVENTORY' ? 'Instant Inventory Add' : voucherType === 'DIRECT_ADVANCE' ? 'Direct Advance' : 'Pre-Booking'}
-                </span>
-              </div>
-              <p className="text-xs text-text-muted">
-                Configure catalog specifications, pricing, and add open stock directly into inventory with this voucher.
-              </p>
+            <h3 className="text-sm font-black text-text-primary tracking-wide whitespace-nowrap">
+              Product Advance Voucher
+            </h3>
+          </div>
+
+          {/* Inline Searchable Supplier + Supplier Invoice # */}
+          <div className="flex-1 flex flex-wrap items-center gap-2 min-w-[260px] max-w-md">
+            {/* Searchable Supplier Combobox */}
+            <div className="relative flex-1 min-w-[150px]" ref={supplierDropRef}>
+              <Search className="w-3.5 h-3.5 text-text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={supplierSearch}
+                onFocus={() => setSupplierDropOpen(true)}
+                onChange={(e) => {
+                  setSupplierSearch(e.target.value);
+                  setSupplierId('');
+                  setSupplierDropOpen(true);
+                }}
+                placeholder="Find & select supplier..."
+                aria-label="Find and select supplier"
+                className="w-full pl-7 pr-6 py-1.5 bg-surface border border-border rounded-lg text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500 transition-all"
+              />
+              {(supplierSearch || supplierId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSupplierId('');
+                    setSupplierSearch('');
+                    setSupplierDropOpen(false);
+                  }}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-text-muted hover:text-text-primary"
+                  title="Clear supplier"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+
+              {isSupplierDropOpen && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-50 bg-surface border border-border rounded-xl shadow-xl max-h-48 overflow-y-auto custom-scrollbar">
+                  {filteredSuppliers.length === 0 ? (
+                    <div className="px-3 py-2 text-[11px] text-text-muted">No matching suppliers</div>
+                  ) : (
+                    filteredSuppliers.slice(0, 20).map((s: any) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setSupplierId(s.id);
+                          setSupplierSearch(s.name + (s.companyName ? ` (${s.companyName})` : ''));
+                          setSupplierDropOpen(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 text-xs hover:bg-teal-50 dark:hover:bg-teal-950/40 flex flex-col border-b border-border/40 last:border-b-0 ${
+                          supplierId === s.id ? 'bg-teal-50/80 dark:bg-teal-950/60 font-bold text-teal-700 dark:text-teal-300' : 'text-text-primary'
+                        }`}
+                      >
+                        <span className="truncate font-semibold">{s.name}</span>
+                        {(s.companyName || s.phone) && (
+                          <span className="text-[10px] text-text-muted truncate">
+                            {[s.companyName, s.phone].filter(Boolean).join(' • ')}
+                          </span>
+                        )}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
+
+            {/* Supplier Invoice # */}
+            <input
+              type="text"
+              value={supplierInvoiceNumber}
+              onChange={(e) => setSupplierInvoiceNumber(e.target.value)}
+              placeholder="Invoice # (e.g. SUP-1042)"
+              aria-label="Supplier Invoice Number"
+              className="w-40 px-2.5 py-1.5 bg-surface border border-border rounded-lg text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500 transition-all"
+            />
           </div>
 
           <div className="flex items-center gap-3">

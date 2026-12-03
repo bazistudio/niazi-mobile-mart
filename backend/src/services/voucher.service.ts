@@ -75,6 +75,8 @@ export interface CreateVoucherRequestDto {
     reference_number?: string | null;
     notes?: string | null;
   }>;
+  supplier_id?: string | null;
+  supplier_invoice_number?: string | null;
   notes?: string | null;
   idempotency_key?: string | null;
 }
@@ -115,8 +117,11 @@ export interface CancelVoucherDto {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function normalizeMethod(raw: string): CanonicalPaymentMethod {
-  const m = String(raw || '').trim().toUpperCase();
+function normalizeMethod(raw: unknown): CanonicalPaymentMethod {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new VoucherRepoError('Payment method is required (CASH, BANK_TRANSFER, JAZZCASH, EASYPAISA, CARD, or OTHER)', 400);
+  }
+  const m = raw.trim().toUpperCase();
   if (m === 'CASH') return 'CASH';
   if (m === 'CARD' || m === 'DEBIT_CARD' || m === 'CREDIT_CARD') return 'CARD';
   if (m === 'BANK' || m === 'BANK_TRANSFER' || m === 'BANK TRANSFER') return 'BANK_TRANSFER';
@@ -223,11 +228,11 @@ export async function createVoucher(
     throw new VoucherRepoError('PRE_BOOKING vouchers require a registered customer_id', 400);
   }
 
-  // Validate new_product for INSTANT_INVENTORY
+  // Validate new_product for INSTANT_INVENTORY and DIRECT_ADVANCE (atomic product + voucher creation)
   let newProductPayload: CreateVoucherRepoInput['new_product'] = null;
   if (dto.new_product) {
-    if (voucherType !== 'INSTANT_INVENTORY') {
-      throw new VoucherRepoError('new_product registration is only permitted for INSTANT_INVENTORY vouchers', 400);
+    if (voucherType !== 'INSTANT_INVENTORY' && voucherType !== 'DIRECT_ADVANCE') {
+      throw new VoucherRepoError('new_product registration is only permitted for INSTANT_INVENTORY or DIRECT_ADVANCE vouchers', 400);
     }
     const npPurchase = parseWholeRupee(dto.new_product.purchase_price, 'new_product.purchase_price', true);
     const npCatalogSale = parseWholeRupee(dto.new_product.catalog_sale_price, 'new_product.catalog_sale_price', false);
@@ -437,6 +442,9 @@ export async function createVoucher(
       spec_color: dto.spec_color?.trim() || null,
       spec_brand: dto.spec_brand?.trim() || null,
       spec_company: dto.spec_company?.trim() || null,
+      supplier_id: dto.supplier_id?.trim() || null,
+      supplier_invoice_number: dto.supplier_invoice_number?.trim() || null,
+      pending_admin_review: !isOrgAdmin(identity),
       new_product: newProductPayload,
       voucher_qty: voucherQty,
       delivered_qty: deliveredQty,

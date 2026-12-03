@@ -162,6 +162,9 @@ export interface CreateVoucherRepoInput {
   spec_color: string | null;
   spec_brand: string | null;
   spec_company: string | null;
+  supplier_id?: string | null;
+  supplier_invoice_number?: string | null;
+  pending_admin_review?: boolean;
   new_product?: {
     name: string;
     category_id?: string | null;
@@ -468,7 +471,7 @@ export async function createVoucherTx(
   let resolvedProductId = input.product_id;
   let registeredProduct: Record<string, unknown> | null = null;
 
-  if (input.voucher_type === 'INSTANT_INVENTORY' && input.new_product) {
+  if ((input.voucher_type === 'INSTANT_INVENTORY' || input.voucher_type === 'DIRECT_ADVANCE') && input.new_product) {
     const np = input.new_product;
     const caps = await getSchemaCaps(pool);
     const categoryId = await resolveEffectiveCategoryId(pool, np.category_id);
@@ -484,8 +487,8 @@ export async function createVoucherTx(
       `INSERT INTO products (
          id, name, normalized_name, sku, barcode, ${caps.catCol}, brand_id,
          company_id, quality_id, color_id, unit_id, purchase_price, average_cost, sale_price,
-         low_stock_threshold, is_active, description, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         low_stock_threshold, is_active, pending_admin_review, description, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
        RETURNING *`,
       [
         newProductId,
@@ -504,6 +507,7 @@ export async function createVoucherTx(
         np.catalog_sale_price,
         threshold,
         activeVal,
+        Boolean(input.pending_admin_review),
         np.description ?? 'Created via POS Product Advance Voucher',
         now,
         now,
@@ -619,7 +623,8 @@ export async function createVoucherTx(
        locked_purchase_price, catalog_sale_price, voucher_sale_price,
        payment_method, payment_status, paid_amount,
        cash_movement_id, customer_ledger_id, status, notes,
-       performed_by, created_at, updated_at, idempotency_key, request_fingerprint
+       performed_by, created_at, updated_at, idempotency_key, request_fingerprint,
+       supplier_id, supplier_invoice_number
      ) VALUES (
        $1,$2,$3,$4,$5,
        $6,$7,$8,
@@ -628,7 +633,8 @@ export async function createVoucherTx(
        $18,$19,$20,
        $21,$22,$23,
        NULL,$24,$25,$26,
-       $27,$28,$28,$29,$30
+       $27,$28,$28,$29,$30,
+       $31,$32
      )
      RETURNING *`,
     [
@@ -662,6 +668,8 @@ export async function createVoucherTx(
       now,
       input.idempotency_key,
       input.request_fingerprint,
+      input.supplier_id ?? null,
+      input.supplier_invoice_number ?? null,
     ]
   );
 
