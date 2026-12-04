@@ -1,6 +1,6 @@
 import React, { useState, useRef, useCallback } from 'react';
 import { useHistoryStore } from '../store/history.store';
-import { Search, Filter, Calendar, X } from 'lucide-react';
+import { Search, Filter, Calendar, X, RotateCcw } from 'lucide-react';
 import { startOfWeek, startOfMonth } from 'date-fns';
 
 type DatePreset = 'today' | 'week' | 'month' | 'all' | 'custom';
@@ -16,7 +16,7 @@ function localDayToUtcBounds(localDate: Date): { startDate: string; endDate: str
 }
 
 export const HistoryFilters: React.FC = () => {
-  const { filters, setFilters } = useHistoryStore();
+  const { filters, setFilters, isLoading } = useHistoryStore();
   const [datePreset, setDatePreset] = useState<DatePreset>('today');
   const [customDate, setCustomDate] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>(filters.search || '');
@@ -82,6 +82,32 @@ export const HistoryFilters: React.FC = () => {
         dateInputRef.current.focus();
       }
     }
+  };
+
+  const hasActiveFilters =
+    Boolean(searchInput.trim()) ||
+    Boolean(filters.search) ||
+    Boolean(filters.type) ||
+    Boolean(filters.status) ||
+    datePreset !== 'all' ||
+    Boolean(customDate);
+
+  const handleResetFilters = () => {
+    if (searchTimerRef.current) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+    setSearchInput('');
+    setCustomDate('');
+    setDatePreset('all');
+    setFilters({
+      page: 1,
+      search: '',
+      type: '',
+      status: '',
+      startDate: undefined,
+      endDate: undefined,
+    });
   };
 
   return (
@@ -170,6 +196,22 @@ export const HistoryFilters: React.FC = () => {
             </button>
           )}
         </div>
+
+        {/* Reset All Filters Button */}
+        <button
+          type="button"
+          onClick={handleResetFilters}
+          disabled={!hasActiveFilters || isLoading}
+          className={`flex items-center gap-1.5 px-3 py-2 border rounded-lg text-sm font-medium transition-colors ${
+            hasActiveFilters && !isLoading
+              ? 'border-[#006970]/40 bg-[#006970]/10 text-[#006970] hover:bg-[#006970]/20 dark:border-[#00B4BB]/40 dark:bg-[#00B4BB]/10 dark:text-[#00B4BB] dark:hover:bg-[#00B4BB]/20 cursor-pointer'
+              : 'border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 text-gray-400 dark:text-gray-500 cursor-not-allowed opacity-60'
+          }`}
+          title={hasActiveFilters ? 'Reset all filters to All Time' : 'Already showing All Time unfiltered history'}
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          <span>Reset</span>
+        </button>
       </div>
 
       <button className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 dark:text-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 rounded-lg transition-colors">

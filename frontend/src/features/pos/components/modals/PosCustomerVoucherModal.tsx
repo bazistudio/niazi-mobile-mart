@@ -541,6 +541,17 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
         const printerState = usePrinterStore.getState();
         const authUser = useAuthStore.getState().user;
         const shopHdr = printerState.shopHeader;
+        const specParts = [
+          selectedInventoryItem?.category,
+          selectedInventoryItem?.brand,
+          selectedInventoryItem?.company,
+          selectedInventoryItem?.quality,
+          selectedInventoryItem?.color,
+        ]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter((v) => v.length > 0 && v !== '-');
+        const specsText = Array.from(new Set(specParts)).join(' • ');
+
         const voucherInvoice = {
           invoiceNo: vNum,
           date: new Date().toLocaleString(),
@@ -559,6 +570,7 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
           items: [
             {
               name: pName,
+              specs: specsText || undefined,
               qty,
               price: pSale,
               total: lineTotal,
