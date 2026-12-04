@@ -576,9 +576,8 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
   const fontFamily = settings.font?.family === 'monospace' ? 'Courier, "Courier New", monospace' : 'Arial, sans-serif';
 
   return `
-    <div style="font-family: ${fontFamily}; font-size: ${baseFontSize}px; width: ${pxWidth}px; max-width: ${pxWidth}px; margin: 0 auto; line-height: 1.25; color: #000000; background-color: #ffffff; padding: 6px 4px 6px 4px; box-sizing: border-box; font-weight: bold; overflow: hidden;">
+    <div class="thermal-receipt" style="font-family: ${fontFamily}; font-size: ${baseFontSize}px; width: ${pxWidth}px; max-width: ${pxWidth}px; margin: 0 auto; line-height: 1.25; color: #000000; background-color: #ffffff; padding: 6px 4px 6px 4px; box-sizing: border-box; font-weight: bold; overflow: hidden;">
       <style>
-        @import url('https://fonts.googleapis.com/css2?family=Noto+Nastaliq+Urdu:wght@400;700&display=swap');
         @media print {
           @page {
             margin: 0;
@@ -591,6 +590,14 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
             padding: 0 !important;
             width: ${pxWidth}px !important;
             max-width: ${pxWidth}px !important;
+            height: max-content !important;
+            overflow: hidden !important;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+          }
+          .thermal-receipt {
+            page-break-after: avoid !important;
+            break-after: avoid !important;
           }
         }
       </style>
@@ -872,8 +879,8 @@ const _formatExchangeThermal = (data: ExchangeReceiptData, settings: PrinterSett
   const fontFamily = settings.font?.family === 'monospace' ? 'Courier, "Courier New", monospace' : 'Arial, sans-serif';
   const tblHead = `<table style="width:100%;font-size:11px;border-collapse:collapse;margin-bottom:4px;table-layout:fixed;overflow-wrap:break-word;"><thead><tr style="border-bottom:1px dashed #000;"><th style="text-align:left;padding:3px 2px;width:46%;">Item</th><th style="text-align:center;padding:3px 0;width:10%;">Qty</th><th style="text-align:right;padding:3px 0;width:22%;">Price</th><th style="text-align:right;padding:3px 0;width:22%;">Amount</th></tr></thead><tbody>`;
 
-  return `<div style="font-family:${fontFamily};font-size:13.23px;width:272px;max-width:272px;margin:0 auto;line-height:1.3;color:#000;background:#fff;padding:10px 5px 8px 5px;box-sizing:border-box; /* 80mm: 5px L/R margins, 98% scale */">
-    <style>@media print{body,html{background:#fff !important;color:#000 !important;margin:0 !important;padding:0 !important;}}</style>
+  return `<div class="thermal-receipt" style="font-family:${fontFamily};font-size:13.23px;width:256px;max-width:256px;margin:0 auto;line-height:1.3;color:#000;background:#fff;padding:10px 5px 8px 5px;box-sizing:border-box;">
+    <style>@media print{@page{margin:0;size:auto;}body,html{background:#fff !important;color:#000 !important;margin:0 !important;padding:0 !important;width:256px !important;max-width:256px !important;height:max-content !important;overflow:hidden !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}.thermal-receipt{page-break-after:avoid !important;break-after:avoid !important;}}</style>
     <div style="text-align:center;margin-bottom:8px;">
       ${settings.invoice?.showLogo && data.shop.logoUrl ? `<img src="${escapeHtml(data.shop.logoUrl)}" style="max-width:70%;max-height:55px;margin-bottom:4px;" />` : ''}
       ${settings.invoice?.showShopInfo !== false ? `${rtlDiv(data.shop.name, 'font-weight:900;font-size:17px;text-transform:uppercase;letter-spacing:0.5px;text-align:center;')}${data.shop.branchName ? `<div style="font-size:12px;font-weight:bold;margin-top:2px;color:#222;">[ ${escapeHtml(data.shop.branchName)} ]</div>` : ''}${data.shop.address ? rtlDiv(data.shop.address, 'font-size:11px;white-space:pre-wrap;margin-top:2px;text-align:center;') : ''}${data.shop.phone ? `<div style="font-size:11px;margin-top:2px;">Tel: ${escapeHtml(data.shop.phone)}</div>` : ''}${data.shop.taxNumber ? `<div style="font-size:11px;">NTN: ${escapeHtml(data.shop.taxNumber)}</div>` : ''}` : ''}

@@ -120,11 +120,11 @@ export async function getInvoicePrinterSettings(
        'THERMAL_80MM', 'BROWSER_PRINT', '80mm', 'sans-serif', 12,
        0, 0, 0, 0,
        1, 1, 1, 0, 0, 1,
-       0, 1, DEFAULT_URDU_RETURN_POLICY,
+       0, 1, $3,
        '',
-       'Thank you for shopping with us!', $3
+       'Thank you for shopping with us!', $4
      ) ON CONFLICT (branch_id) DO NOTHING`,
-    [bId, branchName, now]
+    [bId, branchName, DEFAULT_URDU_RETURN_POLICY, now]
   );
 
   const res2 = await pool.query('SELECT * FROM invoice_printer_settings WHERE branch_id = $1', [bId]);
