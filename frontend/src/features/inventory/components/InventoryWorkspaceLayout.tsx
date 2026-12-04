@@ -66,7 +66,7 @@ function WorkspaceHeaderActions({
     filters.companyId ||
     filters.colorId ||
     filters.qualityId ||
-    ((isProducts || isStock || isLowStock) && stockThresholdFilter !== 'in_stock')
+    ((isProducts || isStock || isLowStock) && stockThresholdFilter !== 'all')
   );
 
   const formatCurrency = (value: number) => {

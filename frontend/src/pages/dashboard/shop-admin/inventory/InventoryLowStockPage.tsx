@@ -75,8 +75,13 @@ export function InventoryLowStockPage() {
     [thresholdMatchedProducts]
   );
   const lowStockProducts = useMemo(
-    () => thresholdMatchedProducts.filter((p) => (p.stock ?? 0) > 0),
-    [thresholdMatchedProducts]
+    () =>
+      thresholdMatchedProducts.filter((p) => {
+        const qty = p.stock ?? 0;
+        if (qty <= 0) return false;
+        return stockThresholdFilter === 'all' ? qty <= lowStockThreshold : true;
+      }),
+    [thresholdMatchedProducts, stockThresholdFilter, lowStockThreshold]
   );
   // Combined list shown on this page (critical first, then remaining matched products)
   const zeroStockProducts = useMemo(
@@ -117,7 +122,12 @@ export function InventoryLowStockPage() {
       qualityId: filterSnapshot.qualityId,
     });
 
-    const items = (res.products || []).filter((p) => matchesStockThreshold(p.stock, stockThresholdFilter));
+    const items = (res.products || []).filter((p) => {
+      if (!matchesStockThreshold(p.stock, stockThresholdFilter)) return false;
+      const qty = p.stock ?? 0;
+      if (qty <= 0) return true;
+      return stockThresholdFilter === 'all' ? qty <= lowStockThreshold : true;
+    });
 
     const categoryLabel = filterSnapshot.categoryId
       ? categories.find((c: any) => c.id === filterSnapshot.categoryId)?.name || filterSnapshot.categoryId
@@ -144,7 +154,7 @@ export function InventoryLowStockPage() {
       qualityLabel,
       searchKeyword: filterSnapshot.search,
     };
-  }, [filters, categories, brands, companies, colors, qualities]);
+  }, [filters, categories, brands, companies, colors, qualities, stockThresholdFilter, lowStockThreshold]);
 
   const handlePrintA4 = useCallback(async () => {
     if (isExporting) return;

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 
 export type StockThresholdFilter =
+  | 'all'
   | 'in_stock'
   | '0'
   | '1'
@@ -16,6 +17,7 @@ export const STOCK_THRESHOLD_OPTIONS: ReadonlyArray<{
   value: StockThresholdFilter;
   label: string;
 }> = [
+  { value: 'all', label: 'All Stock' },
   { value: 'in_stock', label: 'In Stock' },
   { value: '0', label: '0 Stock' },
   { value: '1', label: '1 Stock' },
@@ -32,6 +34,7 @@ export function matchesStockThreshold(
   stock: number | null | undefined,
   filter: StockThresholdFilter
 ): boolean {
+  if (filter === 'all') return true;
   const qty = Number(stock ?? 0);
   if (filter === 'in_stock') return qty >= 1;
   const threshold = Number(filter);
@@ -71,7 +74,7 @@ interface InventoryUIState {
 export const useInventoryUIStore = create<InventoryUIState>((set) => ({
   isAddProductOpen: false,
   setAddProductOpen: (isOpen) => set({ isAddProductOpen: isOpen }),
-  stockThresholdFilter: 'in_stock',
+  stockThresholdFilter: 'all',
   setStockThresholdFilter: (filter) => set({ stockThresholdFilter: filter }),
   pendingVoucherProductIds: loadPendingIds(),
   markVoucherProductPending: (productId) =>
