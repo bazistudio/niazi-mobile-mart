@@ -180,7 +180,8 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
   // Branch attribution hierarchy:
   // Primary: s.branch_id via cle.reference_id = s.id
   // Fallback: u.branch_id via cle.performed_by = u.id
-  let creditWhere = "WHERE cle.entry_type = 'SALE'";
+  let creditWhere =
+    "WHERE cle.entry_type = 'SALE' AND NOT EXISTS (SELECT 1 FROM pos_direct_vouchers v WHERE v.id = cle.reference_id)";
   const creditParams: unknown[] = [];
   let cIdx = 1;
   if (f.branch_id) {
@@ -284,7 +285,22 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
         FROM pos_voucher_payments vp
         JOIN eligible_vouchers ev ON vp.voucher_id = ev.id
         WHERE vp.payment_method = 'CASH'
-      ), 0)::BIGINT                                                                                  AS voucher_cash_received
+          AND vp.reversed_by_payment_id IS NULL
+      ), 0)::BIGINT                                                                                  AS voucher_cash_received,
+      COALESCE((
+        SELECT SUM(
+          GREATEST(
+            0,
+            (ev.voucher_sale_price * ev.delivered_qty) - COALESCE((
+              SELECT SUM(vp.amount)
+              FROM pos_voucher_payments vp
+              WHERE vp.voucher_id = ev.id
+                AND vp.reversed_by_payment_id IS NULL
+            ), 0)
+          )
+        )
+        FROM eligible_vouchers ev
+      ), 0)::BIGINT                                                                                  AS voucher_credit_sales
   `;
 
   const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes] = await Promise.all([
@@ -303,13 +319,14 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
   const voucherCogs         = Number(vRow['voucher_cogs']          ?? 0);
   const voucherInvoices     = Number(vRow['voucher_invoices']      ?? 0);
   const voucherCashReceived = Number(vRow['voucher_cash_received'] ?? 0);
+  const voucherCreditSales  = Number(vRow['voucher_credit_sales']  ?? 0);
 
   const grossSales      = Number(sRes.rows[0]?.['gross_sales']      ?? 0) + voucherGrossSales;
   const totalInvoices   = Number(sRes.rows[0]?.['total_invoices']   ?? 0) + voucherInvoices;
   const linesCogs       = Number(lcRes.rows[0]?.['lines_cogs']      ?? 0);
   const mobileCogs      = Number(mcRes.rows[0]?.['mobile_cogs']     ?? 0);
   const cashReceived    = Number(cashRes.rows[0]?.['cash_received']  ?? 0) + voucherCashReceived;
-  const creditSales     = Number(creditRes.rows[0]?.['credit_sales'] ?? 0);
+  const creditSales     = Number(creditRes.rows[0]?.['credit_sales'] ?? 0) + voucherCreditSales;
   const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0);
   const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0);
   const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0);
@@ -339,37 +356,71 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
 export async function getProductAnalytics(pool: Pool, f: SaFilters): Promise<SaProductRow[]> {
   const params: unknown[] = [];
   let pIdx = 1;
-  let branchJoin = '';
   let branchWhere = '';
+  let vBranchWhere = '';
   if (f.branch_id) {
-    branchWhere = ` AND s.branch_id = $${pIdx++}`;
+    branchWhere = ` AND s.branch_id = $${pIdx}`;
+    vBranchWhere = ` AND v.branch_id = $${pIdx}`;
+    pIdx++;
     params.push(f.branch_id);
   }
   if (f.start_date) {
-    branchWhere += ` AND s.created_at >= $${pIdx++}`;
+    branchWhere += ` AND s.created_at >= $${pIdx}`;
+    vBranchWhere += ` AND v.created_at >= $${pIdx}`;
+    pIdx++;
     params.push(f.start_date.length === 10 ? parseDateStart(f.start_date) : f.start_date);
   }
   if (f.end_date) {
-    branchWhere += ` AND s.created_at <= $${pIdx++}`;
+    branchWhere += ` AND s.created_at <= $${pIdx}`;
+    vBranchWhere += ` AND v.created_at <= $${pIdx}`;
+    pIdx++;
     params.push(f.end_date.length === 10 ? parseDateEnd(f.end_date) : f.end_date);
   }
-  void branchJoin;
 
   const q = `
     SELECT
-      sl.product_id,
-      MIN(sl.product_name_snapshot)                                       AS product_name,
-      MIN(sl.sku_snapshot)                                                AS sku,
-      COALESCE(SUM(sl.quantity), 0)::BIGINT                              AS quantity_sold,
-      COALESCE(SUM(sl.unit_price * sl.quantity), 0)::BIGINT              AS gross_revenue,
-      COALESCE(SUM(sl.line_total), 0)::BIGINT                            AS net_revenue,
-      COALESCE(SUM(sl.quantity * sl.cost_price_snapshot), 0)::BIGINT     AS total_cogs,
-      BOOL_OR(sl.cost_price_snapshot IS NULL OR sl.cost_price_snapshot = 0) AS missing_cost_snapshot
-    FROM sale_lines sl
-    JOIN sales s ON sl.sale_id = s.id
-    WHERE s.sale_status != 'VOIDED'${branchWhere}
-    GROUP BY sl.product_id
-    ORDER BY SUM(sl.line_total) DESC
+      product_id,
+      MIN(product_name)                                       AS product_name,
+      MIN(sku)                                                AS sku,
+      COALESCE(SUM(quantity_sold), 0)::BIGINT                 AS quantity_sold,
+      COALESCE(SUM(gross_revenue), 0)::BIGINT                 AS gross_revenue,
+      COALESCE(SUM(net_revenue), 0)::BIGINT                   AS net_revenue,
+      COALESCE(SUM(total_cogs), 0)::BIGINT                    AS total_cogs,
+      BOOL_OR(missing_cost_snapshot)                          AS missing_cost_snapshot
+    FROM (
+      SELECT
+        sl.product_id::TEXT                                                AS product_id,
+        sl.product_name_snapshot                                           AS product_name,
+        sl.sku_snapshot                                                    AS sku,
+        sl.quantity                                                        AS quantity_sold,
+        (sl.unit_price * sl.quantity)                                      AS gross_revenue,
+        sl.line_total                                                      AS net_revenue,
+        (sl.quantity * sl.cost_price_snapshot)                             AS total_cogs,
+        (sl.cost_price_snapshot IS NULL OR sl.cost_price_snapshot = 0)     AS missing_cost_snapshot
+      FROM sale_lines sl
+      JOIN sales s ON sl.sale_id = s.id
+      WHERE s.sale_status != 'VOIDED'${branchWhere}
+
+      UNION ALL
+
+      SELECT
+        COALESCE(v.product_id::TEXT, 'voucher:' || LOWER(TRIM(v.product_name))) AS product_id,
+        v.product_name                                                          AS product_name,
+        COALESCE(p.sku, '')                                                     AS sku,
+        v.delivered_qty                                                         AS quantity_sold,
+        (v.voucher_sale_price * v.delivered_qty)                                AS gross_revenue,
+        (v.voucher_sale_price * v.delivered_qty)                                AS net_revenue,
+        (v.locked_purchase_price * v.delivered_qty)                             AS total_cogs,
+        (v.locked_purchase_price IS NULL OR v.locked_purchase_price = 0)        AS missing_cost_snapshot
+      FROM pos_direct_vouchers v
+      LEFT JOIN products p ON p.id = v.product_id
+      WHERE v.voucher_type != 'INSTANT_INVENTORY'
+        AND v.status != 'CANCELLED'
+        AND (v.voucher_type = 'DIRECT_ADVANCE' OR (v.voucher_type = 'PRE_BOOKING' AND v.delivered_qty > 0))
+        ${vBranchWhere}
+    ) combined
+    GROUP BY product_id
+    ORDER BY SUM(net_revenue) DESC
     LIMIT 200
   `;
 

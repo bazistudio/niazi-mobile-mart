@@ -18,7 +18,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Pool } from 'pg';
-import { getAnalyticsOverview, SaFilters } from '../repositories/sales_analytics.repo';
+import { getAnalyticsOverview, getProductAnalytics, SaFilters } from '../repositories/sales_analytics.repo';
 
 interface QueryMockState {
   salesGross: string;
@@ -379,5 +379,77 @@ describe('Sales Analytics Return Accounting Suite', () => {
     assert.ok(cogsQuery);
     assert.strictEqual(cogsQuery.params.length, 1);
     assert.ok(cogsQuery.sql.includes('sr.created_at >= $1'));
+  });
+});
+
+describe('Voucher Sales & Credit Analytics (Release 100)', () => {
+  test('11. Overview adds per-voucher unpaid credit (voucher_credit_sales) to credit_sales and excludes reversed payments', async () => {
+    const captured: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        captured.push({ sql, params });
+        if (sql.includes('voucher_credit_sales')) {
+          return {
+            rows: [{
+              voucher_gross_sales: '5000',
+              voucher_cogs: '3000',
+              voucher_invoices: '2',
+              voucher_cash_received: '2000',
+              voucher_credit_sales: '3000',
+            }],
+          };
+        }
+        if (sql.includes('credit_sales')) {
+          return { rows: [{ credit_sales: '1000' }] };
+        }
+        return { rows: [{}] };
+      },
+    } as any;
+
+    const overview = await getAnalyticsOverview(mockPool, { branch_id: 'b1' });
+    const vQuery = captured.find(q => q.sql.includes('voucher_credit_sales'));
+    assert.ok(vQuery, 'voucherOverviewQ must be executed');
+    assert.ok(vQuery.sql.includes('GREATEST('), 'must compute per-voucher GREATEST(0, eligible - paid)');
+    assert.ok(vQuery.sql.includes('vp.reversed_by_payment_id IS NULL'), 'must exclude reversed payments');
+    assert.strictEqual(overview.gross_sales, 5000);
+    assert.strictEqual(overview.cash_received, 2000);
+    assert.strictEqual(overview.credit_sales, 4000, 'credit_sales = 1000 (sales) + 3000 (vouchers)');
+    assert.strictEqual(overview.total_cogs, 3000);
+    assert.strictEqual(overview.gross_profit, 2000);
+  });
+
+  test('12. getProductAnalytics unions eligible pos_direct_vouchers with sale_lines and excludes INSTANT_INVENTORY & CANCELLED', async () => {
+    const captured: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        captured.push({ sql, params });
+        return {
+          rows: [{
+            product_id: 'prod-1',
+            product_name: 'x680',
+            sku: 'P000001',
+            quantity_sold: '2',
+            gross_revenue: '5500',
+            net_revenue: '5500',
+            total_cogs: '4000',
+            missing_cost_snapshot: false,
+          }],
+        };
+      },
+    } as any;
+
+    const rows = await getProductAnalytics(mockPool, { branch_id: 'b1', start_date: '2026-12-01' });
+    assert.strictEqual(captured.length, 1);
+    const sql = captured[0]!.sql;
+    assert.ok(sql.includes('UNION ALL'), 'must union sale_lines with pos_direct_vouchers');
+    assert.ok(sql.includes("v.voucher_type != 'INSTANT_INVENTORY'"), 'must exclude INSTANT_INVENTORY');
+    assert.ok(sql.includes("v.status != 'CANCELLED'"), 'must exclude CANCELLED');
+    assert.ok(sql.includes("v.voucher_type = 'DIRECT_ADVANCE'"), 'must include DIRECT_ADVANCE');
+    assert.ok(sql.includes("v.voucher_type = 'PRE_BOOKING' AND v.delivered_qty > 0"), 'must include delivered PRE_BOOKING');
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0]!.quantity_sold, 2);
+    assert.strictEqual(rows[0]!.net_revenue, 5500);
+    assert.strictEqual(rows[0]!.total_cogs, 4000);
+    assert.strictEqual(rows[0]!.gross_profit, 1500);
   });
 });
