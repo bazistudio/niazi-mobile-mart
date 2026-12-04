@@ -14,6 +14,8 @@ import {
   Building2,
 } from 'lucide-react';
 import { usePrintStore } from '@/lib/printer/print.store';
+import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
+import { printFormatter } from '@/features/settings/printer/utils/printFormatter';
 import { useInventoryStore } from '@/features/inventory/core/inventory.store';
 import { useProducts } from '@/features/inventory/hooks/useProducts';
 import { DynamicMasterSelect } from '@/features/inventory/components/master-data/DynamicMasterSelect';
@@ -524,62 +526,62 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
           : 'Product Voucher created successfully!'
       );
 
-      // Defect 6: Generate and open thermal receipt preview
+      // Generate and open unified Voucher Invoice receipt preview (matching Sale/Credit Invoice layout)
       try {
-        const esc = (s: string) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const vNum = esc(backendVoucher?.voucher_number || backendVoucher?.voucher?.voucher_number || '—');
-        const vDate = new Date().toLocaleString('en-PK', { dateStyle: 'short', timeStyle: 'short' });
-        const vTypeLabel = voucherType === 'INSTANT_INVENTORY' ? 'Instant Inventory'
-          : voucherType === 'DIRECT_ADVANCE' ? 'Direct Advance'
-          : 'Pre-Booking';
-        const custName = esc(selectedCustomer ? selectedCustomer.name : 'Walk-In Customer');
-        const custPhone = esc(selectedCustomer ? (selectedCustomer as any).phone || '' : '');
-        const pName = esc(name.trim());
-        const pPurchase = Number(purchasePrice) || 0;
+        const vNum = String(backendVoucher?.voucher_number || backendVoucher?.voucher?.voucher_number || '—');
+        const pName = name.trim();
         const pSale = Number(actualAcceptedSalePrice) || Number(salePrice) || 0;
         const qty = voucherDto.voucher_qty;
-        const paymentLine = tenderAmount && Number(tenderAmount) > 0 && voucherType !== 'INSTANT_INVENTORY'
-          ? `<div class="row"><span class="lbl">Payment:</span><span class="val">PKR ${Number(tenderAmount).toLocaleString()} (${esc(tenderMethod)})</span></div>`
-          : '';
-        const refLine = tenderRef.trim()
-          ? `<div class="row"><span class="lbl">Ref #:</span><span class="val">${esc(tenderRef.trim())}</span></div>`
-          : '';
-        const receiptHtml = `<style>
-          *{margin:0;padding:0;box-sizing:border-box}
-          body{font-family:'Courier New',monospace;font-size:11px;color:#000;background:#fff;width:302px;padding:8px}
-          .hdr{text-align:center;margin-bottom:6px}
-          .shop{font-size:14px;font-weight:bold;letter-spacing:1px}
-          .sub{font-size:10px;color:#444}
-          .div{border-top:1px dashed #000;margin:5px 0}
-          .row{display:flex;justify-content:space-between;margin:2px 0;gap:4px}
-          .lbl{color:#555;white-space:nowrap}
-          .val{font-weight:bold;text-align:right;word-break:break-word}
-          .badge{display:inline-block;padding:1px 5px;border:1px solid #000;border-radius:2px;font-size:9px;font-weight:bold;text-transform:uppercase}
-          .ftr{text-align:center;margin-top:8px;font-size:10px;color:#666}
-        </style>
-        <div class="hdr"><div class="shop">NIAZI MOBILE MART</div><div class="sub">PRODUCT VOUCHER</div></div>
-        <div class="div"></div>
-        <div class="row"><span class="lbl">Voucher #:</span><span class="val">${vNum}</span></div>
-        <div class="row"><span class="lbl">Date:</span><span class="val">${esc(vDate)}</span></div>
-        <div class="row"><span class="lbl">Type:</span><span class="val"><span class="badge">${esc(vTypeLabel)}</span></span></div>
-        <div class="div"></div>
-        <div class="row"><span class="lbl">Product:</span><span class="val">${pName}</span></div>
-        <div class="row"><span class="lbl">Qty:</span><span class="val">${qty}</span></div>
-        <div class="row"><span class="lbl">Purchase Price:</span><span class="val">PKR ${pPurchase.toLocaleString()}</span></div>
-        <div class="row"><span class="lbl">Sale Price:</span><span class="val">PKR ${pSale.toLocaleString()}</span></div>
-        <div class="div"></div>
-        <div class="row"><span class="lbl">Customer:</span><span class="val">${custName}</span></div>
-        ${custPhone ? `<div class="row"><span class="lbl">Phone:</span><span class="val">${custPhone}</span></div>` : ''}
-        ${paymentLine}
-        ${refLine}
-        <div class="div"></div>
-        <div class="ftr">Thank you for your business!</div>`;
+        const lineTotal = pSale * qty;
+        const paidNow = voucherType === 'INSTANT_INVENTORY' ? 0 : Math.max(0, Number(tenderAmount) || 0);
+        const dueAmount = Math.max(0, lineTotal - paidNow);
+        const prevBal = selectedCustomer
+          ? Number((selectedCustomer as any).currentBalance ?? (selectedCustomer as any).balance ?? 0)
+          : undefined;
+        const printerState = usePrinterStore.getState();
+        const authUser = useAuthStore.getState().user;
+        const shopHdr = printerState.shopHeader;
+        const voucherInvoice = {
+          invoiceNo: vNum,
+          date: new Date().toLocaleString(),
+          cashier: authUser?.name || authUser?.username || 'Cashier',
+          customer: selectedCustomer
+            ? {
+                name: selectedCustomer.name,
+                phone: (selectedCustomer as any).phone || undefined,
+              }
+            : undefined,
+          shop: {
+            ...(shopHdr || {}),
+            name: shopHdr?.name || activeShop?.name || 'Niazi Mobile Mart',
+            branchName: shopHdr?.branchName || activeShop?.name || undefined,
+          },
+          items: [
+            {
+              name: pName,
+              qty,
+              price: pSale,
+              total: lineTotal,
+            },
+          ],
+          subtotal: lineTotal,
+          discount: 0,
+          tax: 0,
+          total: lineTotal,
+          tendered: paidNow,
+          change: Math.max(0, paidNow - lineTotal),
+          due: dueAmount,
+          paymentMethod: voucherType === 'INSTANT_INVENTORY' ? 'CREDIT' : (tenderMethod || 'CASH'),
+          previousBalance: typeof prevBal === 'number' && !Number.isNaN(prevBal) ? prevBal : undefined,
+          currentBalance: typeof prevBal === 'number' && !Number.isNaN(prevBal) ? prevBal + dueAmount : undefined,
+        };
+        const receiptHtml = printFormatter.format(voucherInvoice as any, printerState.settings as any, 'VOUCHER INVOICE');
 
         usePrintStore.getState().openPreview({
           html: receiptHtml,
           documentType: 'Generic',
           referenceId: backendVoucher?.id || backendVoucher?.voucher?.id || 'voucher',
-          title: `Voucher Receipt — ${vNum}`,
+          title: `Voucher Invoice — ${vNum}`,
         });
       } catch (_printErr) {
         // Printer unavailable does not reverse a successfully created voucher

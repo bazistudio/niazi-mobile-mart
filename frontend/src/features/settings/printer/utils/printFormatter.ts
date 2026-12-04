@@ -428,8 +428,8 @@ export const printFormatter = {
   },
 
   // Fallback for generic/mock preview
-  format: (invoice: UnifiedInvoice, settings: PrinterSettings): string => {
-    return renderDocument(invoice, settings, 'Receipt');
+  format: (invoice: UnifiedInvoice, settings: PrinterSettings, title = 'Receipt'): string => {
+    return renderDocument(invoice, settings, title);
   }
 };
 
@@ -567,6 +567,28 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
       </div>
     </div>
   `;
+};
+
+const renderThermalPolicyBlock = (returnPolicy?: string, warrantyInstructions?: string): string => {
+  const hasUrduPol = Boolean(returnPolicy && hasUrdu(returnPolicy));
+  const hasUrduWar = Boolean(warrantyInstructions && hasUrdu(warrantyInstructions));
+
+  let out = '';
+  if (returnPolicy && returnPolicy.trim().length > 0) {
+    out += `
+          <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: ${hasUrduPol ? 'right' : 'center'}; font-size: ${hasUrduPol ? '11px' : '9.5px'}; font-weight: bold;">
+            ${!hasUrduPol ? '<div style="font-weight: bold; margin-bottom: 1px;">Return Policy:</div>' : ''}
+            ${rtlDiv(returnPolicy, `text-align:${hasUrduPol ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
+          </div>`;
+  }
+  if (warrantyInstructions && warrantyInstructions.trim().length > 0) {
+    out += `
+          <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: ${hasUrduWar ? 'right' : 'center'}; font-size: ${hasUrduWar ? '11px' : '9px'}; font-weight: bold; color: #000;">
+            ${!hasUrduWar ? '<div style="font-weight: bold; margin-bottom: 1px;">Warranty Terms:</div>' : ''}
+            ${rtlDiv(warrantyInstructions, `text-align:${hasUrduWar ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
+          </div>`;
+  }
+  return out;
 };
 
 const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, widthMm: number, title: string): string => {
@@ -747,29 +769,7 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
       </div>
       
       <!-- Return Policy & Warranty Instructions -->
-      ${(() => {
-        const pol = invoice.returnPolicy || invoice.shop.returnPolicy;
-        const war = invoice.warrantyInstructions || invoice.shop.warrantyInstructions;
-        const hasUrduPol = pol && hasUrdu(pol);
-        const hasUrduWar = war && hasUrdu(war);
-
-        let out = '';
-        if (pol && pol.trim().length > 0) {
-          out += `
-          <div style="border-top: 1px dashed #000; margin-top: 6px; padding-top: 4px; text-align: ${hasUrduPol ? 'right' : 'center'}; font-size: ${hasUrduPol ? '11px' : '9.5px'}; font-weight: bold;">
-            ${!hasUrduPol ? '<div style="font-weight: bold; margin-bottom: 1px;">Return Policy:</div>' : ''}
-            ${rtlDiv(pol, `text-align:${hasUrduPol ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
-          </div>`;
-        }
-        if (war && war.trim().length > 0) {
-          out += `
-          <div style="border-top: 1px dotted #000; margin-top: 4px; padding-top: 3px; text-align: ${hasUrduWar ? 'right' : 'center'}; font-size: ${hasUrduWar ? '11px' : '9px'}; font-weight: bold; color: #000;">
-            ${!hasUrduWar ? '<div style="font-weight: bold; margin-bottom: 1px;">Warranty Terms:</div>' : ''}
-            ${rtlDiv(war, `text-align:${hasUrduWar ? 'right' : 'center'}; line-height: 1.6; padding: 0 2px;`)}
-          </div>`;
-        }
-        return out;
-      })()}
+      ${renderThermalPolicyBlock(invoice.returnPolicy || invoice.shop.returnPolicy, invoice.warrantyInstructions || invoice.shop.warrantyInstructions)}
       
       <!-- Barcode Section -->
       ${settings.invoice?.showBarcode !== false ? `
@@ -875,41 +875,46 @@ const _exchangeSettlementLine = (data: ExchangeReceiptData, thermal: boolean): s
 
 const _formatExchangeThermal = (data: ExchangeReceiptData, settings: PrinterSettings): string => {
   const isPureReturn = !data.replacementItems || data.replacementItems.length === 0;
-  const docTitle = isPureReturn ? 'PRODUCT RETURN INVOICE' : 'PRODUCT REPLACE / EXCHANGE INVOICE';
+  const docTitle = isPureReturn ? 'RETURN INVOICE' : 'REPLACE / EXCHANGE INVOICE';
+  const is58 = settings.paperSize?.width === '58mm';
+  const pxWidth = is58 ? 190 : 256;
+  const baseFontSize = is58 ? 12 : 11;
   const fontFamily = settings.font?.family === 'monospace' ? 'Courier, "Courier New", monospace' : 'Arial, sans-serif';
-  const tblHead = `<table style="width:100%;font-size:11px;border-collapse:collapse;margin-bottom:4px;table-layout:fixed;overflow-wrap:break-word;"><thead><tr style="border-bottom:1px dashed #000;"><th style="text-align:left;padding:3px 2px;width:46%;">Item</th><th style="text-align:center;padding:3px 0;width:10%;">Qty</th><th style="text-align:right;padding:3px 0;width:22%;">Price</th><th style="text-align:right;padding:3px 0;width:22%;">Amount</th></tr></thead><tbody>`;
+  const tblHead = `<table style="width:100%;font-size:11px;font-weight:bold;border-collapse:collapse;margin-bottom:4px;table-layout:fixed;overflow-wrap:break-word;"><thead><tr style="border-bottom:1px dashed #000;"><th style="text-align:left;padding:2px 1px;width:48%;">Item</th><th style="text-align:center;padding:2px 0;width:10%;">Qty</th><th style="text-align:right;padding:2px 0;width:20%;">Price</th><th style="text-align:right;padding:2px 1px;width:22%;">Amount</th></tr></thead><tbody>`;
 
-  return `<div class="thermal-receipt" style="font-family:${fontFamily};font-size:13.23px;width:256px;max-width:256px;margin:0 auto;line-height:1.3;color:#000;background:#fff;padding:10px 5px 8px 5px;box-sizing:border-box;">
-    <style>@media print{@page{margin:0;size:auto;}body,html{background:#fff !important;color:#000 !important;margin:0 !important;padding:0 !important;width:256px !important;max-width:256px !important;height:max-content !important;overflow:hidden !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}.thermal-receipt{page-break-after:avoid !important;break-after:avoid !important;}}</style>
-    <div style="text-align:center;margin-bottom:8px;">
-      ${settings.invoice?.showLogo && data.shop.logoUrl ? `<img src="${escapeHtml(data.shop.logoUrl)}" style="max-width:70%;max-height:55px;margin-bottom:4px;" />` : ''}
-      ${settings.invoice?.showShopInfo !== false ? `${rtlDiv(data.shop.name, 'font-weight:900;font-size:17px;text-transform:uppercase;letter-spacing:0.5px;text-align:center;')}${data.shop.branchName ? `<div style="font-size:12px;font-weight:bold;margin-top:2px;color:#222;">[ ${escapeHtml(data.shop.branchName)} ]</div>` : ''}${data.shop.address ? rtlDiv(data.shop.address, 'font-size:11px;white-space:pre-wrap;margin-top:2px;text-align:center;') : ''}${data.shop.phone ? `<div style="font-size:11px;margin-top:2px;">Tel: ${escapeHtml(data.shop.phone)}</div>` : ''}${data.shop.taxNumber ? `<div style="font-size:11px;">NTN: ${escapeHtml(data.shop.taxNumber)}</div>` : ''}` : ''}
-      <div style="margin-top:4px;font-weight:bold;font-size:12.5px;text-transform:uppercase;letter-spacing:0.5px;">*** ${docTitle} ***</div>
+  return `<div class="thermal-receipt" style="font-family:${fontFamily};font-size:${baseFontSize}px;width:${pxWidth}px;max-width:${pxWidth}px;margin:0 auto;line-height:1.25;color:#000000;background-color:#ffffff;padding:6px 4px 6px 4px;box-sizing:border-box;font-weight:bold;overflow:hidden;">
+    <style>@media print{@page{margin:0;size:auto;}body,html{background-color:#ffffff !important;color:#000000 !important;margin:0 !important;padding:0 !important;width:${pxWidth}px !important;max-width:${pxWidth}px !important;height:max-content !important;overflow:hidden !important;-webkit-print-color-adjust:exact;print-color-adjust:exact;}.thermal-receipt{page-break-after:avoid !important;break-after:avoid !important;}}</style>
+    <div style="text-align:center;margin-bottom:6px;">
+      ${settings.invoice?.showLogo && data.shop.logoUrl ? `<img src="${escapeHtml(data.shop.logoUrl)}" style="max-width:70%;max-height:50px;margin-bottom:4px;" />` : ''}
+      ${settings.invoice?.showShopInfo !== false ? `${rtlDiv(data.shop.name, 'font-weight:900;font-size:15px;text-transform:uppercase;letter-spacing:0.5px;text-align:center;')}${data.shop.branchName ? `<div style="font-size:11px;font-weight:bold;margin-top:1px;color:#222;">[ ${escapeHtml(data.shop.branchName)} ]</div>` : ''}${data.shop.address ? rtlDiv(data.shop.address, 'font-size:10px;font-weight:bold;white-space:pre-wrap;margin-top:2px;text-align:center;') : ''}${data.shop.phone || data.shop.secondaryPhone ? `<div style="font-size:10px;font-weight:bold;margin-top:1px;">Tel: ${escapeHtml(data.shop.phone || '')}${data.shop.secondaryPhone ? ' / ' + escapeHtml(data.shop.secondaryPhone) : ''}</div>` : ''}${data.shop.whatsapp ? `<div style="font-size:10px;font-weight:bold;">WhatsApp: ${escapeHtml(data.shop.whatsapp)}</div>` : ''}${data.shop.taxNumber ? `<div style="font-size:10px;font-weight:bold;">NTN: ${escapeHtml(data.shop.taxNumber)}</div>` : ''}` : ''}
+      <div style="margin-top:3px;font-weight:bold;font-size:11.5px;text-transform:uppercase;letter-spacing:0.5px;">*** ${docTitle} ***</div>
     </div>
-    <div style="border-top:1px dashed #000;border-bottom:1px dashed #000;padding:5px 0;margin-bottom:6px;font-size:11.5px;">
-      <div style="display:flex;justify-content:space-between;"><span>Ref #:</span><span style="font-weight:bold;">${escapeHtml(data.invoiceNo)}</span></div>
+    <div style="border-top:1px dashed #000;border-bottom:1px dashed #000;padding:4px 0;margin-bottom:5px;font-size:10.5px;font-weight:bold;">
+      <div style="display:flex;justify-content:space-between;"><span>Invoice #:</span><span style="font-weight:bold;">${escapeHtml(data.invoiceNo)}</span></div>
       <div style="display:flex;justify-content:space-between;"><span>Date:</span><span>${escapeHtml(data.date)}</span></div>
       ${data.cashier ? `<div style="display:flex;justify-content:space-between;"><span>Cashier:</span><span>${escapeHtml(data.cashier)}</span></div>` : ''}
-      ${data.customer ? `<div style="display:flex;justify-content:space-between;"><span>Customer:</span><span style="font-weight:600;">${escapeHtml(data.customer.name)}</span></div>${data.customer.phone ? `<div style="display:flex;justify-content:space-between;"><span>Phone:</span><span>${escapeHtml(data.customer.phone)}</span></div>` : ''}` : ''}
+      ${data.customer ? `<div style="display:flex;justify-content:space-between;"><span>Customer:</span><span style="font-weight:bold;">${escapeHtml(data.customer.name)}</span></div>${data.customer.phone ? `<div style="display:flex;justify-content:space-between;"><span>Cust Phone:</span><span>${escapeHtml(data.customer.phone)}</span></div>` : ''}` : ''}
     </div>
     <div style="font-size:11px;font-weight:bold;margin-bottom:2px;border-bottom:1px solid #000;">${isPureReturn ? 'RETURNED ITEMS' : 'A. RETURNED MERCHANDISE (Credit)'}</div>
     ${tblHead}${_exchangeItemRows(data.returnedItems, true)}</tbody></table>
-    <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:bold;margin-bottom:6px;"><span>${isPureReturn ? 'Total Return Value:' : 'Return Credit:'}</span><span>Rs ${data.returnedCredit.toLocaleString()}</span></div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:bold;margin-bottom:5px;"><span>${isPureReturn ? 'Total Return Value:' : 'Return Credit:'}</span><span>Rs ${data.returnedCredit.toLocaleString()}</span></div>
     ${!isPureReturn ? `
     <div style="font-size:11px;font-weight:bold;margin-bottom:2px;border-bottom:1px solid #000;">B. REPLACEMENT MERCHANDISE (Debit)</div>
     ${tblHead}${_exchangeItemRows(data.replacementItems, true)}</tbody></table>
-    <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:bold;margin-bottom:6px;"><span>Replacement Value:</span><span>Rs ${data.replacementValue.toLocaleString()}</span></div>
+    <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:bold;margin-bottom:5px;"><span>Replacement Value:</span><span>Rs ${data.replacementValue.toLocaleString()}</span></div>
     <div style="font-size:11px;font-weight:bold;margin-bottom:2px;border-bottom:1px solid #000;">C. SETTLEMENT</div>
-    <div style="font-size:11.5px;margin-bottom:2px;">
+    <div style="font-size:10.5px;margin-bottom:2px;">
       <div style="display:flex;justify-content:space-between;"><span>Return Credit:</span><span>Rs ${data.returnedCredit.toLocaleString()}</span></div>
       <div style="display:flex;justify-content:space-between;"><span>Replacement Value:</span><span>Rs ${data.replacementValue.toLocaleString()}</span></div>
       <div style="display:flex;justify-content:space-between;margin-top:2px;"><span>Net Difference:</span><span style="font-weight:bold;">Rs ${Math.abs(data.replacementValue - data.returnedCredit).toLocaleString()} ${data.replacementValue > data.returnedCredit ? '(Cust. owes)' : data.replacementValue < data.returnedCredit ? '(We owe)' : ''}</span></div>
     </div>` : `
     <div style="font-size:11px;font-weight:bold;margin-bottom:2px;border-bottom:1px solid #000;">SETTLEMENT SUMMARY</div>`}
     ${_exchangeSettlementLine(data, true)}
-    <div style="text-align:center;margin-top:10px;font-size:10.5px;border-top:1px dashed #000;padding-top:5px;">
+    ${renderThermalPolicyBlock(data.shop.returnPolicy, data.shop.warrantyInstructions)}
+    ${settings.invoice?.showBarcode !== false ? `<div style="margin-top:8px;">${generateBarcodeSvg(data.invoiceNo, pxWidth - 10, 50)}</div>` : ''}
+    <div style="text-align:center;margin-top:8px;font-size:9.5px;border-top:1px dashed #000;padding-top:4px;">
       <div style="font-weight:bold;">${rtlSpan(data.shop.footerText || 'Thank you for shopping with us!')}</div>
-      <div style="font-size:9px;color:#555;margin-top:4px;">Powered by Niazi Mobile Mart</div>
+      <div style="font-size:8.5px;color:#555;margin-top:3px;letter-spacing:0.5px;">Powered by Niazi Mobile Mart</div>
     </div>
   </div>`;
 };
