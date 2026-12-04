@@ -156,6 +156,7 @@ export interface Purchase {
   updated_at: string;
   payment_method: string | null; // Phase 1: persisted from migration 057
   account_id: string | null;    // Phase 1: FK to business_accounts for digital payments
+  supplier_invoice_number?: string | null;
   lines?: PurchaseLine[];
   items?: PurchaseLine[];
 }
@@ -422,8 +423,9 @@ export async function completePurchase(
     for (const line of dto.lines) {
       const unitCost = Math.round(Number(line.unit_cost ?? line.purchase_price ?? 0));
       line.unit_cost = unitCost;
-      if (line.new_sale_price === undefined && line.sale_price !== undefined && line.sale_price !== null && Number(line.sale_price) > 0) {
-        line.new_sale_price = Math.round(Number(line.sale_price));
+      const validatedSalePrice = resolveValidatedLineSalePrice(line, unitCost);
+      if (validatedSalePrice !== undefined) {
+        line.new_sale_price = validatedSalePrice;
       }
 
       if (line.product_id?.trim()) {
@@ -582,8 +584,8 @@ export async function completePurchase(
          id, purchase_number, supplier_id, branch_id,
          subtotal, discount, total_amount, paid_amount, credit_amount,
          payment_status, status, invoice_stage, notes, performed_by, created_at, updated_at,
-         idempotency_key, request_fingerprint, payment_method, account_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19)`,
+         idempotency_key, request_fingerprint, payment_method, account_id, supplier_invoice_number
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19,$20)`,
       [
         purchaseId, purchaseNumber, supplierId, branchId,
         subtotal, totalDiscount, totalAmount, effectivePaid, effectiveCredit,
@@ -597,6 +599,7 @@ export async function completePurchase(
         requestFingerprint,                   // payload hash for conflict detection
         (dto.payment_method ?? 'CASH').toUpperCase(),  // Phase 1: persist payment method
         dto.account_id ?? null,                        // Phase 1: FK to business_accounts
+        dto.supplier_invoice_ref?.trim() || null,      // migration 057: supplier invoice reference
       ]
     );
 
@@ -655,7 +658,7 @@ export async function completePurchase(
       let updatedSalePrice: number | null = null;
       if (line.new_sale_price !== undefined && line.new_sale_price !== null) {
         const sp = Math.round(Number(line.new_sale_price));
-        if (sp < 0) throw new PurchaseRepoError('sale_price cannot be negative', 400);
+        if (!Number.isFinite(sp) || sp < 0) throw new PurchaseRepoError('sale_price cannot be negative or invalid', 400);
         if (sp < cNew) {
           throw new PurchaseRepoError(
             `Sale price (Rs. ${sp.toLocaleString()}) cannot be below purchase unit cost (Rs. ${cNew.toLocaleString()}).`,
@@ -1050,7 +1053,7 @@ export async function getPurchaseLines(pool: Pool, purchaseId: string): Promise<
   return result.rows.map((r): PurchaseLine => ({
     id: String(r.id),
     purchase_id: String(r.purchase_id),
-    product_id: String(r.product_id),
+    product_id: safeStr(r.product_id) ?? '',
     product_name_snapshot: String(r.product_name_snapshot),
     sku_snapshot: safeStr(r.sku_snapshot),
     quantity: bigint(r.quantity),
@@ -1268,6 +1271,31 @@ export async function updateDemandStatus(
   return getDemand(pool, demandId);
 }
 
+function resolveValidatedLineSalePrice(
+  line: PurchaseLineInputDto,
+  unitCost: number
+): number | undefined {
+  const raw: unknown = line.new_sale_price !== undefined ? line.new_sale_price : line.sale_price;
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
+    throw new PurchaseRepoError('new_sale_price must be a valid non-negative number', 400);
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new PurchaseRepoError('new_sale_price cannot be negative or invalid', 400);
+  }
+  const salePriceVal = Math.round(parsed);
+  if (salePriceVal < unitCost) {
+    throw new PurchaseRepoError(
+      `Sale price (Rs. ${salePriceVal.toLocaleString()}) cannot be below purchase unit cost (Rs. ${unitCost.toLocaleString()}).`,
+      400
+    );
+  }
+  return salePriceVal;
+}
+
 // ─── Row mappers ──────────────────────────────────────────────────────────────
 
 function rowToPurchase(r: Record<string, unknown>): Purchase {
@@ -1295,6 +1323,7 @@ function rowToPurchase(r: Record<string, unknown>): Purchase {
     updated_at: String(r['updated_at']),
     payment_method: safeStr(r['payment_method']),  // Phase 1: null for pre-057 rows
     account_id: safeStr(r['account_id']),      // Phase 1: null for cash/card/other
+    supplier_invoice_number: safeStr(r['supplier_invoice_number']),
   };
 }
 
@@ -1415,6 +1444,9 @@ export async function updateOrReceivePurchaseDraft(
     }
 
     for (const line of dto.lines) {
+      if (!line.product_id?.trim() && !line.product_name?.trim()) {
+        throw new PurchaseRepoError('Each purchase line must specify product_id or product_name', 400);
+      }
       const qty = Math.round(Number(line.quantity ?? 0));
       if (qty <= 0) {
         throw new PurchaseRepoError(`quantity must be > 0 for product ${line.product_id || line.product_name}`, 400);
@@ -1424,8 +1456,9 @@ export async function updateOrReceivePurchaseDraft(
         throw new PurchaseRepoError(`unit_cost cannot be negative`, 400);
       }
       line.unit_cost = unitCost;
-      if (line.new_sale_price === undefined && line.sale_price !== undefined && line.sale_price !== null && Number(line.sale_price) > 0) {
-        line.new_sale_price = Math.round(Number(line.sale_price));
+      const validatedSalePrice = resolveValidatedLineSalePrice(line, unitCost);
+      if (validatedSalePrice !== undefined) {
+        line.new_sale_price = validatedSalePrice;
       }
 
       if (line.product_id?.trim()) {
@@ -1509,8 +1542,10 @@ export async function updateOrReceivePurchaseDraft(
        SET subtotal = $1, discount = $2, total_amount = $3,
            paid_amount = $4, credit_amount = $5, payment_status = $6,
            status = $7, invoice_stage = $8, notes = COALESCE($9, notes),
-           payment_method = $10, updated_at = $11
-       WHERE id = $12`,
+           payment_method = $10, account_id = COALESCE($11, account_id),
+           supplier_invoice_number = COALESCE($12, supplier_invoice_number),
+           updated_at = $13
+       WHERE id = $14`,
       [
         subtotal, totalDiscount, totalAmount,
         effectivePaid, effectiveCredit, paymentStatus,
@@ -1518,6 +1553,8 @@ export async function updateOrReceivePurchaseDraft(
         targetStage,
         dto.notes ?? null,
         (dto.payment_method ?? 'CASH').toUpperCase(),
+        dto.account_id ?? null,
+        dto.supplier_invoice_ref?.trim() || null,
         now,
         purchaseId.trim(),
       ]
@@ -1533,17 +1570,16 @@ export async function updateOrReceivePurchaseDraft(
       const disc = Math.round(Number(line.discount ?? 0));
       const lineTotal = Math.max(0, qRec * cNew - disc);
 
-      if (targetStage === 'DEMAND_DRAFT' && !pid) {
-        continue;
-      }
-      const prod = productMap.get(pid)!;
+      const prod = pid ? productMap.get(pid) : undefined;
+      const lineNameSnapshot = prod ? prod.name : (line.product_name?.trim() || 'Draft Item');
+      const lineSkuSnapshot = prod ? (prod.sku ?? null) : null;
 
       await client.query(
         `INSERT INTO purchase_lines (
            id, purchase_id, product_id, product_name_snapshot,
            sku_snapshot, quantity, unit_cost, discount, line_total, created_at
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [uuidv4(), purchaseId.trim(), pid, prod.name, prod.sku ?? null, qRec, cNew, disc, lineTotal, now]
+        [uuidv4(), purchaseId.trim(), pid || null, lineNameSnapshot, lineSkuSnapshot, qRec, cNew, disc, lineTotal, now]
       );
 
       if (targetStage === 'DEMAND_DRAFT') {
