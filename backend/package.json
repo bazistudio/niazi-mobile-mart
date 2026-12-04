@@ -1,6 +1,6 @@
 {
   "name": "niazi-mobile-mart-product-backend",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "private": true,
   "description": "Niazi Mobile Mart TypeScript Product Backend",
   "type": "commonjs",
