@@ -336,6 +336,20 @@ export const PosCustomerVoucherModal: React.FC<CustomerVoucherModalProps> = ({
     const effectiveCustomPrice = customSalePrice.trim() ? parseFloat(customSalePrice) : saleNum;
     if (isNaN(effectiveCustomPrice) || effectiveCustomPrice <= 0) {
       errs.customSalePrice = 'Custom sale price must be greater than 0.';
+    } else if (voucherType !== 'INSTANT_INVENTORY') {
+      const dbPurchase = selectedInventoryItem
+        ? Math.round(Number(selectedInventoryItem.purchasePrice ?? selectedInventoryItem.costPrice ?? 0))
+        : 0;
+      const dbAvg = selectedInventoryItem
+        ? Math.round(Number(selectedInventoryItem.averageCost ?? selectedInventoryItem.avgCost ?? 0))
+        : 0;
+      const dbCostBasis = dbPurchase > 0 ? dbPurchase : (dbAvg > 0 ? dbAvg : 0);
+      const lockedCost = !isNaN(costNum) && costNum > 0 ? Math.round(costNum) : 0;
+      const authoritativeCost = Math.max(lockedCost, dbCostBasis);
+      if (authoritativeCost > 0 && effectiveCustomPrice < authoritativeCost) {
+        const targetField = customSalePrice.trim() ? 'customSalePrice' : 'salePrice';
+        errs[targetField] = `Selling price (Rs. ${effectiveCustomPrice.toLocaleString()}) cannot be below authoritative product cost (Rs. ${authoritativeCost.toLocaleString()}).`;
+      }
     }
 
     const stockNum = parseFloat(openStock);
