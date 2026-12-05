@@ -408,6 +408,36 @@ export async function listHistoryItems(
       FROM sales_returns
       WHERE status = 'COMPLETED' ${clause}
     `);
+
+    const vRetFrag = buildWhereFragments(filter, paramIdx, {
+      branchCol: 'vr.branch_id',
+      dateCol: 'vr.created_at',
+      searchCols: [
+        'vr.return_number',
+        'v.voucher_number',
+        'v.customer_name_snapshot',
+        'vr.product_name_snapshot',
+      ],
+    });
+    paramIdx = vRetFrag.nextIdx;
+    allParams.push(...vRetFrag.params);
+
+    unionArms.push(`
+      SELECT
+        vr.id,
+        'return'                                       AS type,
+        vr.return_number::TEXT                         AS "referenceId",
+        COALESCE(v.customer_id, '')                    AS party_id,
+        COALESCE(v.customer_name_snapshot, 'Walk-in Customer') AS party_name,
+        'customer'                                     AS party_type,
+        vr.return_amount                               AS amount,
+        'paid'                                         AS status,
+        'pos'                                          AS source,
+        vr.created_at                                  AS "createdAt"
+      FROM pos_voucher_returns vr
+      LEFT JOIN pos_direct_vouchers v ON v.id = vr.voucher_id
+      WHERE 1=1 ${vRetFrag.clause}
+    `);
   }
 
   if (unionArms.length === 0) {

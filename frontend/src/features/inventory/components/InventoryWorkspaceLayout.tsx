@@ -12,6 +12,7 @@ import {
   StockThresholdFilter,
   matchesStockThreshold,
 } from '@/features/inventory/store/inventory-ui.store';
+import { useInventoryStore } from '@/features/inventory/core/inventory.store';
 import { useDemandStore } from '@/features/inventory/store/demand.store';
 import { usePermissions } from '@/lib/auth/usePermissions';
 import { PERMISSIONS } from '@/constants/permissions';
@@ -233,7 +234,17 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
 
   useEffect(() => {
     loadPendingReturns();
-  }, [loadPendingReturns]);
+    if (!isAdminReviewer || typeof window === 'undefined') return;
+    const handleRefresh = () => {
+      void loadPendingReturns();
+    };
+    window.addEventListener('inventory-updated', handleRefresh);
+    window.addEventListener('focus', handleRefresh);
+    return () => {
+      window.removeEventListener('inventory-updated', handleRefresh);
+      window.removeEventListener('focus', handleRefresh);
+    };
+  }, [loadPendingReturns, isAdminReviewer, pathname]);
 
   const handleReviewReturn = async (returnId: string, action: 'APPROVE' | 'REJECT') => {
     if (reviewBusyId) return; // duplicate-action guard
@@ -245,6 +256,11 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
         try {
           const qc = getQueryClient();
           qc.invalidateQueries({ queryKey: ['products'] });
+        } catch {
+          // Non-fatal
+        }
+        try {
+          void useInventoryStore.getState().fetchProducts();
         } catch {
           // Non-fatal
         }

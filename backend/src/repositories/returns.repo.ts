@@ -609,7 +609,47 @@ export async function listSalesReturns(
   pool: Pool,
   filter?: SalesReturnFilterDto
 ): Promise<SalesReturn[]> {
-  let query = 'SELECT * FROM sales_returns WHERE 1=1';
+  let query = `
+    SELECT * FROM (
+      SELECT
+        sr.id::TEXT                                     AS id,
+        sr.return_number::TEXT                          AS return_number,
+        sr.sale_id::TEXT                                AS sale_id,
+        sr.branch_id::TEXT                              AS branch_id,
+        sr.customer_id::TEXT                            AS customer_id,
+        sr.customer_name_snapshot::TEXT                 AS customer_name_snapshot,
+        sr.total_amount::BIGINT                         AS total_amount,
+        sr.refund_method::TEXT                          AS refund_method,
+        sr.status::TEXT                                 AS status,
+        sr.reason::TEXT                                 AS reason,
+        sr.notes::TEXT                                  AS notes,
+        sr.performed_by::TEXT                           AS performed_by,
+        sr.created_at::TEXT                             AS created_at,
+        sr.updated_at::TEXT                             AS updated_at
+      FROM sales_returns sr
+
+      UNION ALL
+
+      SELECT
+        vr.id::TEXT                                     AS id,
+        vr.return_number::TEXT                          AS return_number,
+        vr.voucher_id::TEXT                             AS sale_id,
+        vr.branch_id::TEXT                              AS branch_id,
+        v.customer_id::TEXT                             AS customer_id,
+        COALESCE(v.customer_name_snapshot, 'Walk-in Customer')::TEXT AS customer_name_snapshot,
+        vr.return_amount::BIGINT                        AS total_amount,
+        vr.refund_method::TEXT                          AS refund_method,
+        'COMPLETED'::TEXT                               AS status,
+        vr.reason::TEXT                                 AS reason,
+        COALESCE(NULLIF(vr.notes, ''), 'Voucher Return (' || vr.inventory_review_status || ')')::TEXT AS notes,
+        vr.performed_by::TEXT                           AS performed_by,
+        vr.created_at::TEXT                             AS created_at,
+        vr.updated_at::TEXT                             AS updated_at
+      FROM pos_voucher_returns vr
+      LEFT JOIN pos_direct_vouchers v ON v.id = vr.voucher_id
+    ) combined_returns
+    WHERE 1=1
+  `;
   const params: unknown[] = [];
   let pIdx = 1;
 
@@ -634,7 +674,8 @@ export async function listSalesReturns(
     params.push(filter.end_date);
   }
 
-  query += ' ORDER BY created_at DESC LIMIT ' + (filter?.limit ?? 50);
+  const limit = Math.min(Math.max(Number(filter?.limit ?? 50) || 50, 1), 500);
+  query += ` ORDER BY created_at DESC LIMIT ${limit}`;
 
   const res = await pool.query(query, params);
   return res.rows.map((r) => {
