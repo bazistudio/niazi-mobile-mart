@@ -165,7 +165,7 @@ describe('Migration 055 — Runner discoverability', () => {
     );
   });
 
-  test('B6: 055 precedes 056, 057, 058, and 059 is the highest version in the current inventory', () => {
+  test('B6: 055 precedes 056..060, and 061 is the highest version in the current inventory', () => {
     const allFiles = fs.readdirSync(MIGRATIONS_DIR)
       .filter(f => f.endsWith('.sql'))
       .sort();
@@ -176,20 +176,26 @@ describe('Migration 055 — Runner discoverability', () => {
     const idx057 = filtered.indexOf('057_supplier_purchase_and_voucher_review.sql');
     const idx058 = filtered.indexOf('058_purchase_payment_method.sql');
     const idx059 = filtered.indexOf('059_purchase_draft_nullable_product.sql');
+    const idx060 = filtered.indexOf('060_voucher_returns_and_quarantine.sql');
+    const idx061 = filtered.indexOf('061_drop_legacy_voucher_qty_checks.sql');
     assert.ok(idx055 !== -1, '055_repair_parts_source_type.sql must exist in inventory');
     assert.ok(idx056 !== -1, '056_reconcile_cash_movement_types.sql must exist in inventory');
     assert.ok(idx057 !== -1, '057_supplier_purchase_and_voucher_review.sql must exist in inventory');
     assert.ok(idx058 !== -1, '058_purchase_payment_method.sql must exist in inventory');
     assert.ok(idx059 !== -1, '059_purchase_draft_nullable_product.sql must exist in inventory');
+    assert.ok(idx060 !== -1, '060_voucher_returns_and_quarantine.sql must exist in inventory');
+    assert.ok(idx061 !== -1, '061_drop_legacy_voucher_qty_checks.sql must exist in inventory');
     assert.ok(idx055 < idx056, '055_repair_parts_source_type.sql must be ordered before 056_reconcile_cash_movement_types.sql');
     assert.ok(idx056 < idx057, '056_reconcile_cash_movement_types.sql must be ordered before 057_supplier_purchase_and_voucher_review.sql');
     assert.ok(idx057 < idx058, '057_supplier_purchase_and_voucher_review.sql must be ordered before 058_purchase_payment_method.sql');
     assert.ok(idx058 < idx059, '058_purchase_payment_method.sql must be ordered before 059_purchase_draft_nullable_product.sql');
+    assert.ok(idx059 < idx060, '059_purchase_draft_nullable_product.sql must be ordered before 060_voucher_returns_and_quarantine.sql');
+    assert.ok(idx060 < idx061, '060_voucher_returns_and_quarantine.sql must be ordered before 061_drop_legacy_voucher_qty_checks.sql');
     const last = filtered[filtered.length - 1];
     assert.strictEqual(
       last,
-      '059_purchase_draft_nullable_product.sql',
-      '059 must be the last (highest) migration in the current inventory'
+      '061_drop_legacy_voucher_qty_checks.sql',
+      '061 must be the last (highest) migration in the current inventory'
     );
   });
 });
