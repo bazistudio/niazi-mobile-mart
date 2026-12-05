@@ -22,12 +22,21 @@ import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { CashSessionOpenModal, useCashStore } from '@/features/cash';
 import { ExchangeSettlementModal } from './modals/ExchangeSettlementModal';
 import { ExchangeResultSummaryModal } from './modals/ExchangeResultSummaryModal';
+import { accountsApi, BusinessAccount } from '@/services/accounts.api';
 
 export const CartSummary: React.FC = () => {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
   const [isCashOpenModalOpen, setCashOpenModalOpen] = useState(false);
+
+  // Voucher return refund settlement state (used ONLY when linkedSourceType === 'VOUCHER')
+  const [voucherRefundMethod, setVoucherRefundMethod] = useState<
+    'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT'
+  >('CASH');
+  const [voucherRefundAccountId, setVoucherRefundAccountId] = useState<string>('');
+  const [voucherReturnReason, setVoucherReturnReason] = useState<string>('');
+  const [digitalAccounts, setDigitalAccounts] = useState<BusinessAccount[]>([]);
 
   const clearCart = usePosStore((s) => s.clearCart);
   const activeSession = usePosStore((s) => s.saleTabs.find(t => t.id === s.activeTabId));
@@ -171,6 +180,24 @@ export const CartSummary: React.FC = () => {
     ? (returnLines.length > 0 ? selectedRefundAmt : Math.abs(grandTotal))
     : grandTotal;
 
+  // Load business digital accounts lazily when a voucher is loaded in POS
+  const isVoucherSession = activeSession?.linkedSourceType === 'VOUCHER' && Boolean(activeSession?.linkedVoucher);
+  useEffect(() => {
+    if (!isVoucherSession) return;
+    let cancelled = false;
+    accountsApi
+      .listAccounts()
+      .then((accs) => {
+        if (!cancelled && Array.isArray(accs)) setDigitalAccounts(accs);
+      })
+      .catch(() => {
+        // Non-fatal if cashier role does not have accounts list permission
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVoucherSession]);
+
   // Phase 2: Unified Return handler (renamed from handleCashReturn).
   // Routes through processReturn() which auto-detects the correct refund method:
   //   - Walk-in customer → CASH
@@ -212,7 +239,23 @@ export const CartSummary: React.FC = () => {
     if (isProcessing) return; // duplicate-click guard
     setIsProcessing(true);
     try {
-      await processReturn();
+      if (isVoucherSession) {
+        await processReturn({
+          refundMethod: voucherRefundMethod,
+          refundAccountId:
+            voucherRefundMethod === 'BANK' ||
+            voucherRefundMethod === 'EASYPAISA' ||
+            voucherRefundMethod === 'JAZZCASH'
+              ? voucherRefundAccountId.trim() || null
+              : null,
+          reason: voucherReturnReason.trim() || 'POS Voucher Return',
+        });
+        setVoucherRefundMethod('CASH');
+        setVoucherRefundAccountId('');
+        setVoucherReturnReason('');
+      } else {
+        await processReturn();
+      }
     } catch {
       // processReturn already toasts on error; it also calls exitCashReturnMode on failure
     } finally {
@@ -422,7 +465,11 @@ export const CartSummary: React.FC = () => {
   // F-04: server-authoritative exchange result
   const lastExchangeResult = usePosStore((s) => s.lastExchangeResult);
   const clearLastExchangeResult = usePosStore((s) => s.clearLastExchangeResult);
-  const handleExchangeConfirm = async (options?: { refundMethod?: 'CASH' | 'CREDIT' }) => {
+  const handleExchangeConfirm = async (options?: {
+    refundMethod?: 'CASH' | 'CREDIT';
+    voucherRefundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT';
+    refundAccountId?: string | null;
+  }) => {
     setExchangeModalOpen(false);
 
     // If customer owes positive difference, collect payment via MultiPaymentModal if not already paid
@@ -436,8 +483,14 @@ export const CartSummary: React.FC = () => {
     try {
       const res = await processExchange({
         refundMethod: options?.refundMethod,
+        voucherRefundMethod: options?.voucherRefundMethod,
+        refundAccountId: options?.refundAccountId,
       });
-      toast.success('Exchange processed successfully.');
+      toast.success(
+        isVoucherSession
+          ? 'Voucher replacement processed. Returned stock quarantined for ADMIN approval.'
+          : 'Exchange processed successfully.'
+      );
       window.dispatchEvent(new CustomEvent('pos:sale-completed'));
       if (pendingExchangeShouldPrint && res?.exchangeResult) {
         await triggerExchangePrint(res.exchangeResult, selectedCustomer ? { id: selectedCustomer.id, name: selectedCustomer.name, phone: selectedCustomer.phone } : null);
@@ -642,6 +695,31 @@ export const CartSummary: React.FC = () => {
 
   return (
     <div className="flex flex-col w-full bg-surface border border-border rounded-xl shadow-card p-3 gap-2.5 shrink-0 select-none">
+      {/* Loaded Voucher Identity Banner */}
+      {isVoucherSession && activeSession.linkedVoucher && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="px-1.5 py-0.5 rounded bg-amber-600 text-white text-[10px] font-black uppercase tracking-wider">
+              Voucher
+            </span>
+            <span className="font-mono font-bold text-amber-800 dark:text-amber-300 truncate">
+              {activeSession.linkedVoucher.voucherNumber}
+            </span>
+            <span className="text-[10px] text-text-muted">
+              ({activeSession.linkedVoucher.voucherType})
+            </span>
+          </div>
+          <span className="text-[11px] font-bold text-amber-800 dark:text-amber-300 tabular-nums">
+            Returnable: {activeSession.linkedVoucher.returnableQty} / {activeSession.linkedVoucher.deliveredQty}
+            {activeSession.linkedVoucher.alreadyReturnedQty > 0 && (
+              <span className="ml-1 text-text-muted font-normal">
+                (Returned: {activeSession.linkedVoucher.alreadyReturnedQty})
+              </span>
+            )}
+          </span>
+        </div>
+      )}
+
       {/* Exchange Mode Return Banner */}
       {activeSession.mode === 'replace' && returnTotal > 0 && (
         <div className="flex justify-between items-center px-2.5 py-1.5 rounded-lg bg-warning/10 border border-warning/20 text-xs">
@@ -728,6 +806,75 @@ export const CartSummary: React.FC = () => {
                 {drawerInsufficient && <span className="ml-1 text-orange-600 dark:text-orange-400">(⚠ low)</span>}
               </span>
             </div>
+            {isVoucherSession && (
+              <div className="mt-1.5 pt-1.5 border-t border-red-200 dark:border-red-800/60 flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                  <span className="text-[10px] font-bold text-red-700 dark:text-red-300 uppercase">
+                    Refund Method:
+                  </span>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {(['CASH', 'BANK', 'EASYPAISA', 'JAZZCASH', 'CUSTOMER_CREDIT'] as const).map((m) => {
+                      const hasCustomer = !!selectedCustomer && selectedCustomer.id !== 'walk-in';
+                      const disabled = m === 'CUSTOMER_CREDIT' && !hasCustomer;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            setVoucherRefundMethod(m);
+                            setVoucherRefundAccountId('');
+                          }}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border transition-colors ${
+                            voucherRefundMethod === m
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-white dark:bg-gray-800 text-text-secondary border-border hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed'
+                          }`}
+                        >
+                          {m === 'CUSTOMER_CREDIT' ? 'Credit' : m}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {(voucherRefundMethod === 'BANK' ||
+                  voucherRefundMethod === 'EASYPAISA' ||
+                  voucherRefundMethod === 'JAZZCASH') && (() => {
+                  const matchingAccs = digitalAccounts.filter(
+                    (a) => String(a.account_type).toUpperCase() === voucherRefundMethod
+                  );
+                  return matchingAccs.length > 0 ? (
+                    <select
+                      value={voucherRefundAccountId}
+                      onChange={(e) => setVoucherRefundAccountId(e.target.value)}
+                      className="h-7 px-2 rounded border border-red-300 dark:border-red-700 bg-white dark:bg-gray-900 text-[11px] text-text-primary"
+                    >
+                      <option value="">-- Select {voucherRefundMethod} account * --</option>
+                      {matchingAccs.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.account_holder_name} ({acc.account_number_masked})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={voucherRefundAccountId}
+                      onChange={(e) => setVoucherRefundAccountId(e.target.value)}
+                      placeholder={`Enter ${voucherRefundMethod} account ID / ref *`}
+                      className="h-7 px-2 rounded border border-red-300 dark:border-red-700 bg-white dark:bg-gray-900 text-[11px] text-text-primary"
+                    />
+                  );
+                })()}
+                <input
+                  type="text"
+                  value={voucherReturnReason}
+                  onChange={(e) => setVoucherReturnReason(e.target.value)}
+                  placeholder="Return reason (optional)"
+                  className="h-7 px-2 rounded border border-border bg-white dark:bg-gray-900 text-[11px] text-text-primary"
+                />
+              </div>
+            )}
           </div>
         );
       })()}
@@ -1099,6 +1246,9 @@ export const CartSummary: React.FC = () => {
           }}
           isProcessing={isProcessing}
           hasCustomerAccount={!!selectedCustomer && selectedCustomer.id !== 'walk-in'}
+          isVoucher={isVoucherSession}
+          voucherNumber={activeSession.linkedVoucher?.voucherNumber}
+          digitalAccounts={digitalAccounts}
           onConfirm={handleExchangeConfirm}
           onCancel={() => setExchangeModalOpen(false)}
           onSelectInvoice={() => {

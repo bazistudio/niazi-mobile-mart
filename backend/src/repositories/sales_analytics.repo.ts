@@ -303,7 +303,32 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
       ), 0)::BIGINT                                                                                  AS voucher_credit_sales
   `;
 
-  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes] = await Promise.all([
+  // 9. Voucher Returns (Migration 060: pos_voucher_returns)
+  let vrWhere = 'WHERE 1=1';
+  const vrParams: unknown[] = [];
+  let vrIdx = 1;
+  if (f.branch_id) {
+    vrWhere += ` AND branch_id = $${vrIdx++}`;
+    vrParams.push(f.branch_id);
+  }
+  if (f.start_date) {
+    vrWhere += ` AND created_at >= $${vrIdx++}`;
+    vrParams.push(f.start_date.length === 10 ? parseDateStart(f.start_date) : f.start_date);
+  }
+  if (f.end_date) {
+    vrWhere += ` AND created_at <= $${vrIdx++}`;
+    vrParams.push(f.end_date.length === 10 ? parseDateEnd(f.end_date) : f.end_date);
+  }
+  const voucherReturnsQ = `
+    SELECT
+      COALESCE(SUM(return_amount), 0)::BIGINT                   AS voucher_returned_revenue,
+      COALESCE(SUM(returned_qty * unit_cost_snapshot), 0)::BIGINT AS voucher_returned_cogs,
+      COUNT(*)::BIGINT                                          AS voucher_returns_count
+    FROM pos_voucher_returns
+    ${vrWhere}
+  `;
+
+  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes, voucherRetRes] = await Promise.all([
     pool.query(salesQ, salesParams),
     pool.query(linesCogsQ, linesParams),
     pool.query(mobileCogsQ, mobileParams),
@@ -312,14 +337,19 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     pool.query(returnsQ, retParams),
     pool.query(returnsCogsQ, retCogsParams),
     pool.query(voucherOverviewQ, vParams).catch(() => ({ rows: [{}] })),
+    pool.query(voucherReturnsQ, vrParams).catch(() => ({ rows: [{}] })),
   ]);
 
   const vRow                = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
+  const vrRow               = (voucherRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
   const voucherGrossSales   = Number(vRow['voucher_gross_sales']   ?? 0);
   const voucherCogs         = Number(vRow['voucher_cogs']          ?? 0);
   const voucherInvoices     = Number(vRow['voucher_invoices']      ?? 0);
   const voucherCashReceived = Number(vRow['voucher_cash_received'] ?? 0);
   const voucherCreditSales  = Number(vRow['voucher_credit_sales']  ?? 0);
+  const voucherRetRevenue   = Number(vrRow['voucher_returned_revenue'] ?? 0);
+  const voucherRetCogs      = Number(vrRow['voucher_returned_cogs']    ?? 0);
+  const voucherRetCount     = Number(vrRow['voucher_returns_count']    ?? 0);
 
   const grossSales      = Number(sRes.rows[0]?.['gross_sales']      ?? 0) + voucherGrossSales;
   const totalInvoices   = Number(sRes.rows[0]?.['total_invoices']   ?? 0) + voucherInvoices;
@@ -327,9 +357,9 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
   const mobileCogs      = Number(mcRes.rows[0]?.['mobile_cogs']     ?? 0);
   const cashReceived    = Number(cashRes.rows[0]?.['cash_received']  ?? 0) + voucherCashReceived;
   const creditSales     = Number(creditRes.rows[0]?.['credit_sales'] ?? 0) + voucherCreditSales;
-  const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0);
-  const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0);
-  const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0);
+  const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0) + voucherRetRevenue;
+  const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0) + voucherRetCount;
+  const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0) + voucherRetCogs;
 
   const grossCogs   = linesCogs + mobileCogs + voucherCogs;
   const totalCogs   = grossCogs - returnedCogs;

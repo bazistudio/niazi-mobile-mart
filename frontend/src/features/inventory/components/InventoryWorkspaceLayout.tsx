@@ -1,5 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link, useLocation, Outlet } from 'react-router-dom';
+import toast from 'react-hot-toast';
+import { salesApi } from '@/services/sales.api';
+import { getQueryClient } from '@/components/providers/ReactQueryProvider';
+import { platformAdapter } from '@/lib/platformAdapter';
 import { InventoryFilterProvider, useInventoryFilters } from './InventoryFilterContext';
 import { InventoryFilterBar } from './InventoryFilterBar';
 import {
@@ -211,6 +215,58 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
   const isDemand = pathname.includes('/dashboard/shop-admin/inventory/demand') || pathname.includes('/dashboard/shop-admin/inventory/import');
   const isPurchases = pathname.includes('/dashboard/shop-admin/inventory/purchases');
 
+  const isAdminReviewer =
+    isOrgAdmin || normalizedRole === 'ADMIN' || normalizedRole === 'SHOP_ADMIN' || normalizedRole === 'OWNER';
+  const [pendingReturns, setPendingReturns] = useState<any[]>([]);
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const [reviewNotesById, setReviewNotesById] = useState<Record<string, string>>({});
+
+  const loadPendingReturns = useCallback(async () => {
+    if (!isAdminReviewer) return;
+    try {
+      const items = await salesApi.listPendingVoucherReturns();
+      setPendingReturns(items);
+    } catch {
+      // Non-fatal: table or endpoint may be unavailable offline
+    }
+  }, [isAdminReviewer]);
+
+  useEffect(() => {
+    loadPendingReturns();
+  }, [loadPendingReturns]);
+
+  const handleReviewReturn = async (returnId: string, action: 'APPROVE' | 'REJECT') => {
+    if (reviewBusyId) return; // duplicate-action guard
+    setReviewBusyId(returnId);
+    const notes = reviewNotesById[returnId]?.trim() || undefined;
+    try {
+      if (action === 'APPROVE') {
+        await salesApi.approveVoucherReturn(returnId, notes);
+        try {
+          const qc = getQueryClient();
+          qc.invalidateQueries({ queryKey: ['products'] });
+        } catch {
+          // Non-fatal
+        }
+        platformAdapter.emitEvent('inventory-updated');
+        toast.success('Returned voucher stock approved and added to sellable inventory.');
+      } else {
+        await salesApi.rejectVoucherReturn(returnId, notes);
+        toast.success('Returned voucher stock rejected (kept out of sellable inventory).');
+      }
+      setReviewNotesById((prev) => {
+        const next = { ...prev };
+        delete next[returnId];
+        return next;
+      });
+      await loadPendingReturns();
+    } catch (err: any) {
+      toast.error(err?.message || `Failed to ${action.toLowerCase()} returned voucher stock.`);
+    } finally {
+      setReviewBusyId(null);
+    }
+  };
+
   return (
     <InventoryFilterProvider>
       <div className="flex flex-col h-full bg-gray-50 dark:bg-gray-900">
@@ -232,6 +288,91 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
             <InventoryFilterBar />
           </div>
         </header>
+
+        {/* Quarantined Returned Voucher Stock — Pending ADMIN Review Strip */}
+        {isAdminReviewer && pendingReturns.length > 0 && (
+          <div className="mx-4 mt-3 p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                Pending Admin Review — Returned Voucher Stock ({pendingReturns.length})
+              </span>
+              <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                Quarantined until approved — not yet sellable in POS
+              </span>
+            </div>
+            <div className="flex flex-col gap-1.5 max-h-52 overflow-y-auto">
+              {pendingReturns.map((item) => {
+                const specs = [item.spec_category, item.spec_brand, item.spec_company, item.spec_quality, item.spec_color]
+                  .filter(Boolean)
+                  .join(' • ');
+                const voucherRef = item.voucher_number || item.voucher_id;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-gray-800 border border-amber-200 dark:border-amber-800 text-xs"
+                  >
+                    <div className="min-w-0 flex flex-col gap-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-gray-900 dark:text-white">{item.product_name_snapshot}</span>
+                        {specs && <span className="text-gray-500 dark:text-gray-400">({specs})</span>}
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-bold uppercase">
+                          {item.return_type || 'RETURN'} · {item.inventory_review_status || 'PENDING_ADMIN_REVIEW'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap text-[11px] text-gray-600 dark:text-gray-400">
+                        <span className="font-mono font-semibold text-amber-700 dark:text-amber-300">
+                          {item.return_number}
+                        </span>
+                        <span>·</span>
+                        <span>Voucher: <span className="font-mono">{voucherRef}</span></span>
+                        <span>·</span>
+                        <span className="font-semibold text-gray-800 dark:text-gray-200">Qty: {item.returned_qty}</span>
+                        <span>·</span>
+                        <span className="font-semibold text-gray-800 dark:text-gray-200">
+                          Amount: Rs. {Number(item.return_amount || 0).toLocaleString()}
+                        </span>
+                        {item.reason && (
+                          <>
+                            <span>·</span>
+                            <span className="italic">Reason: {item.reason}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <input
+                        type="text"
+                        value={reviewNotesById[item.id] ?? ''}
+                        onChange={(e) =>
+                          setReviewNotesById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="Review note (optional)"
+                        disabled={reviewBusyId === item.id}
+                        className="h-7 w-36 px-2 rounded-md border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-[11px] text-gray-800 dark:text-gray-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={reviewBusyId !== null}
+                        onClick={() => handleReviewReturn(item.id, 'APPROVE')}
+                        className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        Approve Stock
+                      </button>
+                      <button
+                        type="button"
+                        disabled={reviewBusyId !== null}
+                        onClick={() => handleReviewReturn(item.id, 'REJECT')}
+                        className="px-2.5 py-1 rounded-md bg-red-100 hover:bg-red-200 text-red-700 dark:bg-red-900/40 dark:text-red-300 font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Main Content Area */}
         <main className="flex-1 overflow-hidden flex flex-col relative">

@@ -48,7 +48,19 @@ export interface ExchangeSettlementModalProps {
   summary: ExchangeSettlementSummary;
   isProcessing?: boolean;
   hasCustomerAccount?: boolean;
-  onConfirm: (options?: { refundMethod?: 'CASH' | 'CREDIT' }) => void;
+  isVoucher?: boolean;
+  voucherNumber?: string;
+  digitalAccounts?: {
+    id: string;
+    account_type: string;
+    account_holder_name: string;
+    account_number_masked: string;
+  }[];
+  onConfirm: (options?: {
+    refundMethod?: 'CASH' | 'CREDIT';
+    voucherRefundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT';
+    refundAccountId?: string | null;
+  }) => void;
   onCancel: () => void;
   /** Called when the cashier wants to select/change the linked invoice */
   onSelectInvoice: () => void;
@@ -71,6 +83,9 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
   summary,
   isProcessing = false,
   hasCustomerAccount = false,
+  isVoucher = false,
+  voucherNumber,
+  digitalAccounts = [],
   onConfirm,
   onCancel,
   onSelectInvoice,
@@ -82,9 +97,28 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
   const customerOwed = exchangeDifference < 0;
 
   const [refundMethod, setRefundMethod] = React.useState<'CASH' | 'CREDIT'>('CASH');
+  const [voucherRefundMethod, setVoucherRefundMethod] = React.useState<
+    'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT'
+  >('CASH');
+  const [refundAccountId, setRefundAccountId] = React.useState<string>('');
 
-  // The confirm button is only active when there is a linked invoice
-  const canConfirm = hasLinkedInvoice && !isProcessing;
+  const isDigitalVoucherRefund =
+    isVoucher &&
+    customerOwed &&
+    (voucherRefundMethod === 'BANK' ||
+      voucherRefundMethod === 'EASYPAISA' ||
+      voucherRefundMethod === 'JAZZCASH');
+
+  const matchingAccounts = useMemo(
+    () => digitalAccounts.filter((a) => String(a.account_type).toUpperCase() === voucherRefundMethod),
+    [digitalAccounts, voucherRefundMethod]
+  );
+
+  // The confirm button is only active when there is a linked invoice (and digital account if required)
+  const canConfirm =
+    hasLinkedInvoice &&
+    !isProcessing &&
+    (!isDigitalVoucherRefund || refundAccountId.trim().length > 0);
 
   const diffLabel = useMemo(() => {
     if (isBalanced)   return 'Balanced Exchange — No payment needed';
@@ -175,8 +209,12 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
         <div className="px-4 pb-4">
           {hasLinkedInvoice ? (
             <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-surface-hover border border-border text-xs">
-              <span className="text-text-muted font-medium">Original invoice</span>
-              <span className="font-bold text-text-primary truncate max-w-[140px]">{linkedInvoiceId}</span>
+              <span className="text-text-muted font-medium">
+                {isVoucher ? 'Original voucher' : 'Original invoice'}
+              </span>
+              <span className="font-bold text-text-primary truncate max-w-[160px]">
+                {isVoucher && voucherNumber ? voucherNumber : linkedInvoiceId}
+              </span>
             </div>
           ) : (
             <div className="flex flex-col gap-2">
@@ -208,35 +246,102 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
             ) : (
               <div className="flex flex-col gap-1.5">
                 <span className="text-[11px] font-semibold text-text-secondary">Refund Settlement Method:</span>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setRefundMethod('CASH')}
-                    className={`h-8 rounded-lg text-xs font-bold border transition-all ${
-                      refundMethod === 'CASH'
-                        ? 'bg-rose-500/20 border-rose-500 text-rose-600 dark:text-rose-400'
-                        : 'bg-surface border-border text-text-muted hover:bg-surface-hover'
-                    }`}
-                  >
-                    Cash Refund
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRefundMethod('CREDIT')}
-                    disabled={!hasCustomerAccount}
-                    title={!hasCustomerAccount ? 'Customer account required for ledger credit' : undefined}
-                    className={`h-8 rounded-lg text-xs font-bold border transition-all ${
-                      refundMethod === 'CREDIT'
-                        ? 'bg-indigo-500/20 border-indigo-500 text-indigo-600 dark:text-indigo-400'
-                        : 'bg-surface border-border text-text-muted hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed'
-                    }`}
-                  >
-                    Account Credit
-                  </button>
-                </div>
+                {isVoucher ? (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['CASH', 'BANK', 'EASYPAISA', 'JAZZCASH', 'CUSTOMER_CREDIT'] as const).map((m) => {
+                        const disabled = m === 'CUSTOMER_CREDIT' && !hasCustomerAccount;
+                        const label =
+                          m === 'CASH'
+                            ? 'Cash'
+                            : m === 'BANK'
+                              ? 'Bank'
+                              : m === 'EASYPAISA'
+                                ? 'EasyPaisa'
+                                : m === 'JAZZCASH'
+                                  ? 'JazzCash'
+                                  : 'Credit';
+                        return (
+                          <button
+                            key={m}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => {
+                              setVoucherRefundMethod(m);
+                              setRefundAccountId('');
+                            }}
+                            className={`h-8 rounded-lg text-[11px] font-bold border transition-all ${
+                              voucherRefundMethod === m
+                                ? 'bg-rose-500/20 border-rose-500 text-rose-600 dark:text-rose-400'
+                                : 'bg-surface border-border text-text-muted hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {isDigitalVoucherRefund && (
+                      <div className="flex flex-col gap-1 mt-1">
+                        <span className="text-[10px] font-semibold text-text-secondary">
+                          Select {voucherRefundMethod} Refund Account *
+                        </span>
+                        {matchingAccounts.length > 0 ? (
+                          <select
+                            value={refundAccountId}
+                            onChange={(e) => setRefundAccountId(e.target.value)}
+                            className="h-8 px-2 rounded-lg border border-border bg-surface text-xs text-text-primary"
+                          >
+                            <option value="">-- Choose account --</option>
+                            {matchingAccounts.map((acc) => (
+                              <option key={acc.id} value={acc.id}>
+                                {acc.account_holder_name} ({acc.account_number_masked})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type="text"
+                            value={refundAccountId}
+                            onChange={(e) => setRefundAccountId(e.target.value)}
+                            placeholder={`Enter ${voucherRefundMethod} account ID / ref`}
+                            className="h-8 px-2 rounded-lg border border-border bg-surface text-xs text-text-primary"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRefundMethod('CASH')}
+                      className={`h-8 rounded-lg text-xs font-bold border transition-all ${
+                        refundMethod === 'CASH'
+                          ? 'bg-rose-500/20 border-rose-500 text-rose-600 dark:text-rose-400'
+                          : 'bg-surface border-border text-text-muted hover:bg-surface-hover'
+                      }`}
+                    >
+                      Cash Refund
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRefundMethod('CREDIT')}
+                      disabled={!hasCustomerAccount}
+                      title={!hasCustomerAccount ? 'Customer account required for ledger credit' : undefined}
+                      className={`h-8 rounded-lg text-xs font-bold border transition-all ${
+                        refundMethod === 'CREDIT'
+                          ? 'bg-indigo-500/20 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                          : 'bg-surface border-border text-text-muted hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed'
+                      }`}
+                    >
+                      Account Credit
+                    </button>
+                  </div>
+                )}
                 {!hasCustomerAccount && (
                   <p className="text-[10px] text-text-muted">
-                    Walk-in customer: difference will be refunded in Cash.
+                    Walk-in customer: customer ledger credit is disabled.
                   </p>
                 )}
               </div>
@@ -257,7 +362,16 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
             </button>
             <button
               type="button"
-              onClick={() => onConfirm({ refundMethod: customerOwed ? refundMethod : undefined })}
+              onClick={() =>
+                onConfirm(
+                  isVoucher
+                    ? {
+                        voucherRefundMethod: customerOwed ? voucherRefundMethod : undefined,
+                        refundAccountId: isDigitalVoucherRefund ? refundAccountId.trim() : null,
+                      }
+                    : { refundMethod: customerOwed ? refundMethod : undefined }
+                )
+              }
               disabled={!canConfirm}
               className="flex-1 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-sm font-bold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >

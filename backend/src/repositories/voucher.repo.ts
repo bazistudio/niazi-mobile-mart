@@ -360,6 +360,94 @@ async function getCustomerBalanceTx(client: PoolClient, customerId: string): Pro
 }
 
 /**
+ * Atomically validates branch/warehouse eligibility, locks the branch stock row
+ * with FOR UPDATE, enforces available-stock sufficiency, deducts delivered quantity
+ * using a relative UPDATE, and logs a matching stock_movements ('OUT') entry on the
+ * caller's active PoolClient transaction.
+ */
+async function deductVoucherStockTx(
+  client: PoolClient,
+  params: {
+    branch_id: string;
+    product_id: string;
+    product_name: string;
+    quantity: number;
+    reference_id: string;
+    reason: string;
+    performed_by: string;
+    now: string;
+  }
+): Promise<void> {
+  const bRes = await client.query<{
+    id?: string;
+    is_active?: number | boolean;
+    is_warehouse?: number | boolean;
+  }>('SELECT id, is_active, is_warehouse FROM branches WHERE id = $1', [params.branch_id]);
+  if (bRes.rows.length > 0) {
+    const bRow = bRes.rows[0]!;
+    if (bRow.is_active === false || bRow.is_active === 0) {
+      throw new VoucherRepoError(`Branch '${params.branch_id}' is inactive`, 400);
+    }
+    if (bRow.is_warehouse === true || bRow.is_warehouse === 1) {
+      throw new VoucherRepoError(
+        'Vouchers cannot deliver stock directly from the Central Warehouse. Transfer stock to a retail branch first.',
+        400
+      );
+    }
+  }
+
+  const stockRes = await client.query<{ quantity: string | number }>(
+    'SELECT quantity FROM stock WHERE product_id = $1 AND branch_id = $2 FOR UPDATE',
+    [params.product_id, params.branch_id]
+  );
+  if (stockRes.rows.length === 0) {
+    throw new VoucherRepoError(
+      `Stock record not found for product '${params.product_name}' at this branch. Please initialize stock before delivering.`,
+      400
+    );
+  }
+
+  const currentStock = Number(stockRes.rows[0]!.quantity ?? 0);
+  if (currentStock < params.quantity) {
+    throw new VoucherRepoError(
+      `Insufficient stock for product '${params.product_name}': available ${currentStock}, requested ${params.quantity}`,
+      400
+    );
+  }
+
+  const updRes = await client.query<{ previous_stock: string | number; new_stock: string | number }>(
+    `UPDATE stock
+        SET quantity = quantity - $1, updated_at = $2
+      WHERE product_id = $3 AND branch_id = $4
+      RETURNING (quantity + $1) AS previous_stock, quantity AS new_stock`,
+    [params.quantity, params.now, params.product_id, params.branch_id]
+  );
+  const prevStock =
+    updRes.rows.length > 0 ? Number(updRes.rows[0]!.previous_stock) : currentStock;
+  const newStock =
+    updRes.rows.length > 0 ? Number(updRes.rows[0]!.new_stock) : currentStock - params.quantity;
+
+  await client.query(
+    `INSERT INTO stock_movements
+       (id, product_id, branch_id, movement_type, quantity, previous_stock, resulting_stock,
+        reason, performed_by, reference_id, created_at)
+     VALUES ($1, $2, $3, 'OUT', $4, $5, $6, $7, $8, $9, $10)`,
+    [
+      uuidv4(),
+      params.product_id,
+      params.branch_id,
+      params.quantity,
+      prevStock,
+      newStock,
+      params.reason,
+      params.performed_by,
+      params.reference_id,
+      params.now,
+    ]
+  );
+}
+
+/**
  * Records a physical cash IN movement against the active OPEN cash session for branchId.
  * Fails closed if no open cash session exists.
  */
@@ -672,6 +760,28 @@ export async function createVoucherTx(
       input.supplier_invoice_number ?? null,
     ]
   );
+
+  // 7b. DEF-VCH-INV-01: Deduct physical branch stock for DIRECT_ADVANCE deliveries of existing products.
+  // - Existing product (!input.new_product && resolvedProductId): lock stock FOR UPDATE, fail closed if missing/insufficient, deduct & log OUT.
+  // - New product (input.new_product): open_stock IN movement already records shelf stock; do not double-deduct or deduct nonexistent stock.
+  // - INSTANT_INVENTORY and PRE_BOOKING (delivered_qty = 0): no stock deduction at creation.
+  if (
+    input.voucher_type === 'DIRECT_ADVANCE' &&
+    input.delivered_qty > 0 &&
+    resolvedProductId &&
+    !input.new_product
+  ) {
+    await deductVoucherStockTx(client, {
+      branch_id: input.branch_id,
+      product_id: resolvedProductId,
+      product_name: input.product_name,
+      quantity: input.delivered_qty,
+      reference_id: voucherId,
+      reason: `Direct Advance Voucher ${voucherNumber}`,
+      performed_by: input.performed_by,
+      now,
+    });
+  }
 
   // 8. Insert multi-tender payments + cash movements + payment ledger credit
   const insertedPayments: VoucherPaymentRecord[] = [];
@@ -1193,6 +1303,20 @@ export async function deliverVoucherTx(
     ]
   );
 
+  // DEF-VCH-INV-01: Deduct physical branch stock when delivering a linked product
+  if (voucher.product_id && qtyToDeliver > 0) {
+    await deductVoucherStockTx(client, {
+      branch_id: voucher.branch_id,
+      product_id: voucher.product_id,
+      product_name: voucher.product_name,
+      quantity: qtyToDeliver,
+      reference_id: voucher.id,
+      reason: `Voucher Delivery ${voucher.voucher_number}`,
+      performed_by: params.performed_by,
+      now,
+    });
+  }
+
   const newDeliveredQty = voucher.delivered_qty + qtyToDeliver;
   const updatedRes = await client.query<Record<string, unknown>>(
     `UPDATE pos_direct_vouchers
@@ -1438,4 +1562,546 @@ export async function cancelVoucherTx(
   );
 
   return mapVoucherRow(updatedRes.rows[0]!);
+}
+
+// =============================================================================
+// VOUCHER LIFECYCLE COMPLETION (Migration 060): SEARCH, RETURN, QUARANTINE
+// =============================================================================
+
+export type VoucherReturnType = 'RETURN' | 'REPLACEMENT';
+export type VoucherRefundMethod =
+  | 'CASH'
+  | 'BANK'
+  | 'EASYPAISA'
+  | 'JAZZCASH'
+  | 'CUSTOMER_CREDIT'
+  | 'EXCHANGE_OFFSET';
+export type InventoryReviewStatus = 'PENDING_ADMIN_REVIEW' | 'APPROVED' | 'REJECTED';
+
+export interface VoucherReturnRecord {
+  id: string;
+  return_number: string;
+  organization_id: string;
+  branch_id: string;
+  voucher_id: string;
+  return_type: VoucherReturnType;
+  replacement_sale_id: string | null;
+  replacement_voucher_id: string | null;
+  product_id: string | null;
+  product_name_snapshot: string;
+  spec_category: string | null;
+  spec_brand: string | null;
+  spec_company: string | null;
+  spec_quality: string | null;
+  spec_color: string | null;
+  returned_qty: number;
+  unit_sale_price: number;
+  unit_cost_snapshot: number;
+  return_amount: number;
+  refund_method: VoucherRefundMethod;
+  refund_account_id: string | null;
+  cash_movement_id: string | null;
+  customer_ledger_id: string | null;
+  inventory_review_status: InventoryReviewStatus;
+  stock_movement_id: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  reason: string | null;
+  notes: string | null;
+  idempotency_key: string;
+  performed_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapVoucherReturnRow(row: Record<string, unknown>): VoucherReturnRecord {
+  return {
+    id: String(row['id']),
+    return_number: String(row['return_number']),
+    organization_id: String(row['organization_id']),
+    branch_id: String(row['branch_id']),
+    voucher_id: String(row['voucher_id']),
+    return_type: String(row['return_type']) as VoucherReturnType,
+    replacement_sale_id: row['replacement_sale_id'] ? String(row['replacement_sale_id']) : null,
+    replacement_voucher_id: row['replacement_voucher_id'] ? String(row['replacement_voucher_id']) : null,
+    product_id: row['product_id'] ? String(row['product_id']) : null,
+    product_name_snapshot: String(row['product_name_snapshot'] ?? ''),
+    spec_category: row['spec_category'] ? String(row['spec_category']) : null,
+    spec_brand: row['spec_brand'] ? String(row['spec_brand']) : null,
+    spec_company: row['spec_company'] ? String(row['spec_company']) : null,
+    spec_quality: row['spec_quality'] ? String(row['spec_quality']) : null,
+    spec_color: row['spec_color'] ? String(row['spec_color']) : null,
+    returned_qty: Number(row['returned_qty'] ?? 0),
+    unit_sale_price: Number(row['unit_sale_price'] ?? 0),
+    unit_cost_snapshot: Number(row['unit_cost_snapshot'] ?? 0),
+    return_amount: Number(row['return_amount'] ?? 0),
+    refund_method: String(row['refund_method']) as VoucherRefundMethod,
+    refund_account_id: row['refund_account_id'] ? String(row['refund_account_id']) : null,
+    cash_movement_id: row['cash_movement_id'] ? String(row['cash_movement_id']) : null,
+    customer_ledger_id: row['customer_ledger_id'] ? String(row['customer_ledger_id']) : null,
+    inventory_review_status: String(row['inventory_review_status']) as InventoryReviewStatus,
+    stock_movement_id: row['stock_movement_id'] ? String(row['stock_movement_id']) : null,
+    reviewed_by: row['reviewed_by'] ? String(row['reviewed_by']) : null,
+    reviewed_at: row['reviewed_at'] ? String(row['reviewed_at']) : null,
+    reason: row['reason'] ? String(row['reason']) : null,
+    notes: row['notes'] ? String(row['notes']) : null,
+    idempotency_key: String(row['idempotency_key']),
+    performed_by: String(row['performed_by']),
+    created_at: String(row['created_at']),
+    updated_at: String(row['updated_at']),
+  };
+}
+
+/**
+ * Look up a customer voucher by full voucher_number (e.g. MAIN-VCH-202612-000002),
+ * scanned barcode (* 000002 *), or unambiguous numeric suffix (000002).
+ * Rejects ambiguous numeric suffixes with HTTP 409.
+ */
+export async function findVoucherByInvoiceOrBarcode(
+  pool: Pool,
+  rawQuery: string,
+  branchId?: string | null
+): Promise<{ voucher: VoucherRecord & { returned_qty: number }; payments: VoucherPaymentRecord[] } | null> {
+  const cleaned = rawQuery.replace(/^\*+|\*+$/g, '').trim();
+  if (!cleaned) return null;
+
+  // 1. Exact voucher_number match (case-insensitive)
+  const exactRes = await pool.query<Record<string, unknown>>(
+    `SELECT * FROM pos_direct_vouchers WHERE UPPER(voucher_number) = UPPER($1) LIMIT 1`,
+    [cleaned]
+  );
+
+  let row: Record<string, unknown> | null = exactRes.rows[0] ?? null;
+
+  // 2. Numeric suffix match (e.g. "000002" matching "...-000002")
+  if (!row && /^\d{1,12}$/.test(cleaned)) {
+    const padded = cleaned.padStart(6, '0');
+    const params: unknown[] = [`%-${padded}`];
+    let sql = `SELECT * FROM pos_direct_vouchers WHERE voucher_number LIKE $1`;
+    if (branchId) {
+      sql += ` AND branch_id = $2`;
+      params.push(branchId);
+    }
+    sql += ` ORDER BY created_at DESC LIMIT 2`;
+    const suffixRes = await pool.query<Record<string, unknown>>(sql, params);
+    if (suffixRes.rows.length > 1) {
+      throw new VoucherRepoError(
+        `Ambiguous voucher barcode suffix '${cleaned}'. Please enter the full voucher invoice number.`,
+        409
+      );
+    }
+    row = suffixRes.rows[0] ?? null;
+  }
+
+  if (!row) return null;
+
+  const voucher = {
+    ...mapVoucherRow(row),
+    returned_qty: Number(row['returned_qty'] ?? 0),
+  };
+
+  const payRes = await pool.query<Record<string, unknown>>(
+    'SELECT * FROM pos_voucher_payments WHERE voucher_id = $1 ORDER BY created_at ASC',
+    [voucher.id]
+  );
+  const payments = payRes.rows.map(mapVoucherPaymentRow);
+
+  return { voucher, payments };
+}
+
+export interface ReturnVoucherParams {
+  organization_id: string;
+  branch_id: string;
+  voucher_id: string;
+  return_type: VoucherReturnType;
+  returned_qty: number;
+  refund_method: VoucherRefundMethod;
+  refund_account_id?: string | null;
+  replacement_sale_id?: string | null;
+  replacement_voucher_id?: string | null;
+  reason?: string | null;
+  notes?: string | null;
+  idempotency_key: string;
+  performed_by: string;
+}
+
+/**
+ * Atomically records a voucher return or replacement inside a transaction.
+ * - Enforces advisory lock + FOR UPDATE + unique (branch_id, idempotency_key).
+ * - Prevents over-return (returned_qty <= delivered_qty - existing_returned_qty).
+ * - Quarantines returned stock in pos_voucher_returns (PENDING_ADMIN_REVIEW) without
+ *   touching sellable stock.quantity until ADMIN explicitly approves.
+ */
+export async function returnVoucherTx(
+  client: PoolClient,
+  params: ReturnVoucherParams
+): Promise<{ returnRecord: VoucherReturnRecord; voucher: VoucherRecord; idempotentReplay: boolean }> {
+  const now = new Date().toISOString();
+
+  // Serialize concurrent returns for this voucher
+  const [k1, k2] = advisoryLockKey(params.branch_id, `vret:${params.voucher_id}`);
+  await client.query('SELECT pg_advisory_xact_lock($1, $2)', [k1, k2]);
+
+  // 1. Idempotency check
+  const existingRes = await client.query<Record<string, unknown>>(
+    `SELECT * FROM pos_voucher_returns WHERE branch_id = $1 AND idempotency_key = $2 LIMIT 1`,
+    [params.branch_id, params.idempotency_key]
+  );
+  if (existingRes.rows.length > 0) {
+    const vNow = await client.query<Record<string, unknown>>(
+      'SELECT * FROM pos_direct_vouchers WHERE id = $1',
+      [params.voucher_id]
+    );
+    return {
+      returnRecord: mapVoucherReturnRow(existingRes.rows[0]!),
+      voucher: mapVoucherRow(vNow.rows[0]!),
+      idempotentReplay: true,
+    };
+  }
+
+  // 2. Lock original voucher
+  const vRes = await client.query<Record<string, unknown>>(
+    'SELECT * FROM pos_direct_vouchers WHERE id = $1 AND organization_id = $2 FOR UPDATE',
+    [params.voucher_id, params.organization_id]
+  );
+  if (vRes.rows.length === 0) {
+    throw new VoucherRepoError(`Voucher '${params.voucher_id}' not found`, 404);
+  }
+  const vRaw = vRes.rows[0]!;
+  const voucher = mapVoucherRow(vRaw);
+  const existingReturnedQty = Number(vRaw['returned_qty'] ?? 0);
+
+  if (voucher.branch_id !== params.branch_id) {
+    throw new VoucherRepoError('Branch mismatch: cannot return voucher from another branch', 403);
+  }
+  if (voucher.status === 'CANCELLED') {
+    throw new VoucherRepoError('Cannot return a cancelled voucher', 409);
+  }
+  if (voucher.voucher_type === 'INSTANT_INVENTORY') {
+    throw new VoucherRepoError('INSTANT_INVENTORY vouchers must be returned via ordinary POS sales return', 400);
+  }
+  if (!Number.isInteger(params.returned_qty) || params.returned_qty <= 0) {
+    throw new VoucherRepoError('returned_qty must be a positive integer', 400);
+  }
+  const returnableQty = voucher.delivered_qty - existingReturnedQty;
+  if (params.returned_qty > returnableQty) {
+    throw new VoucherRepoError(
+      `Cannot return ${params.returned_qty} unit(s): only ${returnableQty} delivered unit(s) remain returnable on voucher ${voucher.voucher_number}.`,
+      409
+    );
+  }
+
+  const returnAmount = voucher.voucher_sale_price * params.returned_qty;
+  const returnId = uuidv4();
+  const returnNumber = `VRET-${Date.now().toString().slice(-8)}-${returnId.slice(0, 4).toUpperCase()}`;
+
+  // 3. Financial postings based on refund_method
+  let cashMovementId: string | null = null;
+  let customerLedgerId: string | null = null;
+
+  if (params.refund_method === 'CASH' && returnAmount > 0) {
+    const sessRes = await client.query<{ id: string }>(
+      `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1 FOR UPDATE`,
+      [params.branch_id]
+    );
+    if (sessRes.rows.length === 0) {
+      throw new VoucherRepoError('Cannot process CASH voucher refund: no open cash session for this branch.', 400);
+    }
+    cashMovementId = uuidv4();
+    const moveType = params.return_type === 'REPLACEMENT' ? 'EXCHANGE_REFUND' : 'RETURN_REFUND';
+    await client.query(
+      `INSERT INTO cash_movements
+         (id, session_id, branch_id, movement_type, direction, amount,
+          reference_id, reference_number, payment_method, description, performed_by, created_at)
+       VALUES ($1, $2, $3, $4, 'OUT', $5, $6, $7, 'CASH', $8, $9, $10)`,
+      [
+        cashMovementId,
+        sessRes.rows[0]!.id,
+        params.branch_id,
+        moveType,
+        returnAmount,
+        returnId,
+        returnNumber,
+        `Voucher ${params.return_type.toLowerCase()} refund for ${voucher.voucher_number}`,
+        params.performed_by,
+        now,
+      ]
+    );
+  } else if (params.refund_method === 'CUSTOMER_CREDIT' && returnAmount > 0) {
+    if (!voucher.customer_id) {
+      throw new VoucherRepoError('CUSTOMER_CREDIT refund requires a customer-linked voucher', 400);
+    }
+    const balRes = await client.query<{ balance: string }>(
+      `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::TEXT AS balance
+       FROM customer_ledger_entries WHERE customer_id = $1`,
+      [voucher.customer_id]
+    );
+    const currentBal = Number(balRes.rows[0]?.balance ?? 0);
+    const nextBal = currentBal - returnAmount;
+    customerLedgerId = uuidv4();
+    await client.query(
+      `INSERT INTO customer_ledger_entries
+         (id, customer_id, reference_id, reference_number, entry_type,
+          debit, credit, balance_after, description, performed_by, created_at)
+       VALUES ($1, $2, $3, $4, 'RETURN', 0, $5, $6, $7, $8, $9)`,
+      [
+        customerLedgerId,
+        voucher.customer_id,
+        returnId,
+        returnNumber,
+        returnAmount,
+        nextBal,
+        `Voucher return credit for ${voucher.voucher_number} (${voucher.product_name} x${params.returned_qty})`,
+        params.performed_by,
+        now,
+      ]
+    );
+  }
+
+  // 4. Insert quarantined return record (stock.quantity is NOT touched until ADMIN approves)
+  const insRes = await client.query<Record<string, unknown>>(
+    `INSERT INTO pos_voucher_returns (
+       id, return_number, organization_id, branch_id, voucher_id,
+       return_type, replacement_sale_id, replacement_voucher_id,
+       product_id, product_name_snapshot,
+       spec_category, spec_brand, spec_company, spec_quality, spec_color,
+       returned_qty, unit_sale_price, unit_cost_snapshot, return_amount,
+       refund_method, refund_account_id, cash_movement_id, customer_ledger_id,
+       inventory_review_status, reason, notes, idempotency_key, performed_by,
+       created_at, updated_at
+     ) VALUES (
+       $1,$2,$3,$4,$5,
+       $6,$7,$8,
+       $9,$10,
+       $11,$12,$13,$14,$15,
+       $16,$17,$18,$19,
+       $20,$21,$22,$23,
+       'PENDING_ADMIN_REVIEW',$24,$25,$26,$27,
+       $28,$28
+     ) RETURNING *`,
+    [
+      returnId,
+      returnNumber,
+      params.organization_id,
+      params.branch_id,
+      voucher.id,
+      params.return_type,
+      params.replacement_sale_id ?? null,
+      params.replacement_voucher_id ?? null,
+      voucher.product_id,
+      voucher.product_name,
+      voucher.spec_category,
+      voucher.spec_brand,
+      voucher.spec_company,
+      voucher.spec_quality,
+      voucher.spec_color,
+      params.returned_qty,
+      voucher.voucher_sale_price,
+      voucher.locked_purchase_price,
+      returnAmount,
+      params.refund_method,
+      params.refund_account_id ?? null,
+      cashMovementId,
+      customerLedgerId,
+      params.reason?.trim() || null,
+      params.notes?.trim() || null,
+      params.idempotency_key,
+      params.performed_by,
+      now,
+    ]
+  );
+
+  // 5. Increment returned_qty on original voucher (preserving original voucher history intact)
+  const updV = await client.query<Record<string, unknown>>(
+    `UPDATE pos_direct_vouchers
+     SET returned_qty = returned_qty + $1,
+         updated_at = $2
+     WHERE id = $3
+     RETURNING *`,
+    [params.returned_qty, now, voucher.id]
+  );
+
+  return {
+    returnRecord: mapVoucherReturnRow(insRes.rows[0]!),
+    voucher: mapVoucherRow(updV.rows[0]!),
+    idempotentReplay: false,
+  };
+}
+
+/**
+ * List quarantined / reviewed voucher return items for ADMIN inventory review.
+ */
+export async function listVoucherReturns(
+  pool: Pool,
+  filter: { organization_id: string; branch_id?: string | null; status?: InventoryReviewStatus | null }
+): Promise<VoucherReturnRecord[]> {
+  const params: unknown[] = [filter.organization_id];
+  let idx = 2;
+  let where = 'WHERE organization_id = $1';
+  if (filter.branch_id) {
+    where += ` AND branch_id = $${idx++}`;
+    params.push(filter.branch_id);
+  }
+  if (filter.status) {
+    where += ` AND inventory_review_status = $${idx++}`;
+    params.push(filter.status);
+  }
+  const res = await pool.query<Record<string, unknown>>(
+    `SELECT * FROM pos_voucher_returns ${where} ORDER BY created_at DESC LIMIT 200`,
+    params
+  );
+  return res.rows.map(mapVoucherReturnRow);
+}
+
+/**
+ * ADMIN approval or rejection of a quarantined voucher return item.
+ * - Prevents duplicate approval / duplicate stock restoration via FOR UPDATE + status guard.
+ * - On APPROVE: atomically restores returned_qty to sellable stock.quantity and logs stock_movements ('IN').
+ * - On REJECT: marks REJECTED with zero stock restoration.
+ */
+export async function reviewVoucherReturnTx(
+  client: PoolClient,
+  params: {
+    organization_id: string;
+    return_id: string;
+    action: 'APPROVE' | 'REJECT';
+    reviewed_by: string;
+    notes?: string | null;
+  }
+): Promise<VoucherReturnRecord> {
+  const now = new Date().toISOString();
+
+  const res = await client.query<Record<string, unknown>>(
+    `SELECT * FROM pos_voucher_returns WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+    [params.return_id, params.organization_id]
+  );
+  if (res.rows.length === 0) {
+    throw new VoucherRepoError(`Voucher return '${params.return_id}' not found`, 404);
+  }
+  const rec = mapVoucherReturnRow(res.rows[0]!);
+  if (rec.inventory_review_status !== 'PENDING_ADMIN_REVIEW') {
+    throw new VoucherRepoError(
+      `Voucher return '${rec.return_number}' has already been ${rec.inventory_review_status} and cannot be reviewed again.`,
+      409
+    );
+  }
+
+  let stockMovementId: string | null = null;
+  if (params.action === 'APPROVE' && rec.product_id) {
+    const stockRes = await client.query<{ quantity: string }>(
+      `SELECT quantity FROM stock WHERE product_id = $1 AND branch_id = $2 FOR UPDATE`,
+      [rec.product_id, rec.branch_id]
+    );
+    const prevQty = stockRes.rows.length > 0 ? Number(stockRes.rows[0]!.quantity) : 0;
+    const nextQty = prevQty + rec.returned_qty;
+
+    if (stockRes.rows.length > 0) {
+      await client.query(
+        `UPDATE stock SET quantity = $1, updated_at = $2 WHERE product_id = $3 AND branch_id = $4`,
+        [nextQty, now, rec.product_id, rec.branch_id]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO stock (product_id, branch_id, quantity, updated_at) VALUES ($1, $2, $3, $4)`,
+        [rec.product_id, rec.branch_id, nextQty, now]
+      );
+    }
+
+    stockMovementId = uuidv4();
+    await client.query(
+      `INSERT INTO stock_movements
+         (id, product_id, branch_id, movement_type, quantity, previous_stock, resulting_stock,
+          reference_id, reason, performed_by, created_at)
+       VALUES ($1, $2, $3, 'IN', $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        stockMovementId,
+        rec.product_id,
+        rec.branch_id,
+        rec.returned_qty,
+        prevQty,
+        nextQty,
+        rec.id,
+        `ADMIN approved voucher return ${rec.return_number}`,
+        params.reviewed_by,
+        now,
+      ]
+    );
+  }
+
+  const nextStatus: InventoryReviewStatus = params.action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+  const mergedNotes = params.notes?.trim()
+    ? `${rec.notes ? rec.notes + ' | ' : ''}${params.action}: ${params.notes.trim()}`
+    : rec.notes;
+
+  const updRes = await client.query<Record<string, unknown>>(
+    `UPDATE pos_voucher_returns
+     SET inventory_review_status = $1,
+         stock_movement_id = $2,
+         reviewed_by = $3,
+         reviewed_at = $4,
+         notes = $5,
+         updated_at = $4
+     WHERE id = $6
+     RETURNING *`,
+    [nextStatus, stockMovementId, params.reviewed_by, now, mergedNotes, rec.id]
+  );
+
+  return mapVoucherReturnRow(updRes.rows[0]!);
+}
+
+/**
+ * Locks a voucher row inside an active transaction using the same advisory lock
+ * and FOR UPDATE lock as returnVoucherTx, and checks for an existing idempotent
+ * return/replacement record. Used by replaceVoucher() so replacement sale creation
+ * and voucher return execute atomically on one PoolClient.
+ */
+export async function lockVoucherForReplaceTx(
+  client: PoolClient,
+  params: {
+    organization_id: string;
+    branch_id: string;
+    voucher_id: string;
+    idempotency_key: string;
+  }
+): Promise<{
+  voucher: VoucherRecord & { returned_qty: number };
+  existingReturn: VoucherReturnRecord | null;
+}> {
+  // Re-entrant transaction-level advisory lock shared with returnVoucherTx
+  const [k1, k2] = advisoryLockKey(params.branch_id, `vret:${params.voucher_id}`);
+  await client.query('SELECT pg_advisory_xact_lock($1, $2)', [k1, k2]);
+
+  // Lock original voucher row first to serialize all concurrent replacements/returns
+  const vRes = await client.query<Record<string, unknown>>(
+    'SELECT * FROM pos_direct_vouchers WHERE id = $1 AND organization_id = $2 FOR UPDATE',
+    [params.voucher_id, params.organization_id]
+  );
+  if (vRes.rows.length === 0) {
+    throw new VoucherRepoError(`Voucher '${params.voucher_id}' not found`, 404);
+  }
+  const vRaw = vRes.rows[0]!;
+  const voucher = {
+    ...mapVoucherRow(vRaw),
+    returned_qty: Number(vRaw['returned_qty'] ?? 0),
+  };
+
+  if (voucher.branch_id !== params.branch_id) {
+    throw new VoucherRepoError('Branch mismatch: cannot replace voucher from another branch', 403);
+  }
+  if (voucher.status === 'CANCELLED') {
+    throw new VoucherRepoError('Cannot replace a cancelled voucher', 409);
+  }
+  if (voucher.voucher_type === 'INSTANT_INVENTORY') {
+    throw new VoucherRepoError('INSTANT_INVENTORY vouchers must be exchanged via ordinary POS sales exchange', 400);
+  }
+
+  const existingRes = await client.query<Record<string, unknown>>(
+    `SELECT * FROM pos_voucher_returns WHERE branch_id = $1 AND idempotency_key = $2 LIMIT 1`,
+    [params.branch_id, params.idempotency_key]
+  );
+
+  return {
+    voucher,
+    existingReturn: existingRes.rows.length > 0 ? mapVoucherReturnRow(existingRes.rows[0]!) : null,
+  };
 }

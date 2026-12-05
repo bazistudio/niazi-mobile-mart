@@ -1,4 +1,4 @@
-import { tauriClient, Sale, SaleResultDto } from '@/lib/tauri/tauriClient';
+import { tauriClient, httpFetch, Sale, SaleResultDto } from '@/lib/tauri/tauriClient';
 
 export interface CreateOrderPayload {
   items: {
@@ -62,6 +62,9 @@ export interface MappedSaleOrder {
   customer_name_snapshot?: string | null;
   cashier?: string | null;
   cashierName?: string | null;
+  sourceType?: 'SALE' | 'VOUCHER';
+  returnableQty?: number;
+  voucher?: any;
 }
 
 export function mapSaleToOrder(s: Sale, lines: any[] = [], payments: any[] = []): MappedSaleOrder {
@@ -339,13 +342,32 @@ export const salesApi = {
   }> => {
     try {
       if (params?.orderNumber && params.orderNumber.trim()) {
-        const exact = await tauriClient.saleGetByInvoice(params.orderNumber.trim());
-        if (exact) {
-          const lines = await tauriClient.saleGetLines(exact.id).catch(() => []);
-          const payments = await tauriClient.saleGetPayments(exact.id).catch(() => []);
+        const full = await tauriClient.saleGetInvoiceFull(params.orderNumber.trim());
+        if (full && full.sale) {
+          const mapped = mapSaleToOrder(full.sale, full.lines ?? [], full.payments ?? []);
+          const rawFull = full as any;
+          const rawSale = full.sale as any;
+          const isVoucher =
+            rawFull.source_type === 'VOUCHER' ||
+            rawSale.source_type === 'VOUCHER' ||
+            Boolean(rawFull.voucher);
+          mapped.sourceType = isVoucher ? 'VOUCHER' : 'SALE';
+          if (isVoucher) {
+            mapped.voucher = rawFull.voucher ?? undefined;
+            mapped.returnableQty =
+              typeof rawSale.returnable_qty === 'number'
+                ? rawSale.returnable_qty
+                : rawFull.voucher
+                  ? Math.max(
+                      0,
+                      Number(rawFull.voucher.delivered_qty ?? 0) -
+                        Number(rawFull.voucher.returned_qty ?? 0)
+                    )
+                  : undefined;
+          }
           return {
             success: true,
-            data: [mapSaleToOrder(exact, lines, payments)],
+            data: [mapped],
           };
         }
       }
@@ -426,5 +448,137 @@ export const salesApi = {
       success: true,
       message: 'Order cancelled',
     };
+  },
+
+  returnVoucher: async (
+    voucherId: string,
+    payload: {
+      branchId?: string | null;
+      returnType?: 'RETURN' | 'REPLACEMENT';
+      returnedQty: number;
+      refundMethod: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT' | 'EXCHANGE_OFFSET';
+      refundAccountId?: string | null;
+      replacementSaleId?: string | null;
+      replacementVoucherId?: string | null;
+      reason?: string | null;
+      notes?: string | null;
+      idempotencyKey: string;
+    }
+  ): Promise<any> => {
+    return await httpFetch<any>(`/api/v1/pos/vouchers/${encodeURIComponent(voucherId)}/return`, {
+      method: 'POST',
+      body: JSON.stringify({
+        branch_id: payload.branchId ?? null,
+        return_type: payload.returnType ?? 'RETURN',
+        returned_qty: payload.returnedQty,
+        refund_method: payload.refundMethod,
+        refund_account_id: payload.refundAccountId ?? null,
+        replacement_sale_id: payload.replacementSaleId ?? null,
+        replacement_voucher_id: payload.replacementVoucherId ?? null,
+        reason: payload.reason ?? null,
+        notes: payload.notes ?? null,
+        idempotency_key: payload.idempotencyKey,
+      }),
+    });
+  },
+
+  replaceVoucher: async (
+    voucherId: string,
+    payload: {
+      branchId?: string | null;
+      returnedQty: number;
+      replacementItems: {
+        productId: string;
+        quantity: number;
+        unitPrice?: number;
+        discount?: number;
+        specs?: string | null;
+      }[];
+      replacementDiscount?: number;
+      refundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT' | 'EXCHANGE_OFFSET' | null;
+      refundAccountId?: string | null;
+      payments?: { method: string; amount: number; referenceNumber?: string | null; notes?: string | null }[] | null;
+      reason?: string | null;
+      notes?: string | null;
+      idempotencyKey: string;
+    }
+  ): Promise<{
+    success: boolean;
+    order: MappedSaleOrder;
+    returnRecord: any;
+    voucher: any;
+    replacementSale: any;
+    exchangeDifference: number;
+    idempotentReplay: boolean;
+    message: string;
+  }> => {
+    const res = await httpFetch<any>(`/api/v1/pos/vouchers/${encodeURIComponent(voucherId)}/replace`, {
+      method: 'POST',
+      body: JSON.stringify({
+        branch_id: payload.branchId ?? null,
+        returned_qty: payload.returnedQty,
+        replacement_items: payload.replacementItems.map((i) => ({
+          product_id: i.productId,
+          quantity: i.quantity,
+          unit_price: i.unitPrice,
+          price: i.unitPrice,
+          discount: i.discount ?? 0,
+          specs: i.specs ?? null,
+        })),
+        replacement_discount: payload.replacementDiscount ?? 0,
+        refund_method: payload.refundMethod ?? null,
+        refund_account_id: payload.refundAccountId ?? null,
+        payments: payload.payments
+          ? payload.payments.map((p) => ({
+              method: p.method,
+              amount: p.amount,
+              reference_number: p.referenceNumber ?? null,
+              notes: p.notes ?? null,
+            }))
+          : null,
+        reason: payload.reason ?? null,
+        notes: payload.notes ?? null,
+        idempotency_key: payload.idempotencyKey,
+      }),
+    });
+
+    const order = mapSaleToOrder(
+      res.replacementSale.sale,
+      res.replacementSale.lines ?? [],
+      res.replacementSale.payments ?? []
+    );
+    order.creditAmount = res.replacementSale.credit_amount;
+    order.customerBalanceAfter = res.replacementSale.customer_balance_after;
+
+    return {
+      success: true,
+      order,
+      returnRecord: res.returnRecord,
+      voucher: res.voucher,
+      replacementSale: res.replacementSale,
+      exchangeDifference: Number(res.exchangeDifference ?? 0),
+      idempotentReplay: Boolean(res.idempotentReplay),
+      message: 'Voucher replacement completed atomically',
+    };
+  },
+
+  listPendingVoucherReturns: async (branchId?: string | null): Promise<any[]> => {
+    const qs = branchId ? `?branch_id=${encodeURIComponent(branchId)}&status=PENDING_ADMIN_REVIEW` : '?status=PENDING_ADMIN_REVIEW';
+    const res = await httpFetch<{ data: any[] }>(`/api/v1/pos/vouchers/returns/pending${qs}`);
+    return res?.data ?? [];
+  },
+
+  approveVoucherReturn: async (returnId: string, notes?: string): Promise<any> => {
+    return await httpFetch<any>(`/api/v1/pos/vouchers/returns/${encodeURIComponent(returnId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ notes: notes || null }),
+    });
+  },
+
+  rejectVoucherReturn: async (returnId: string, notes?: string): Promise<any> => {
+    return await httpFetch<any>(`/api/v1/pos/vouchers/returns/${encodeURIComponent(returnId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ notes: notes || null }),
+    });
   },
 };

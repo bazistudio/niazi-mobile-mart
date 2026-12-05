@@ -18,6 +18,12 @@ import {
   deliverVoucher,
   matchVoucherInventory,
   cancelVoucher,
+  processVoucherReturn,
+  replaceVoucher,
+  listVoucherReturnsForReview,
+  reviewVoucherReturn,
+  ReturnVoucherRequestDto,
+  ReplaceVoucherRequestDto,
   CreateVoucherRequestDto,
   RecordVoucherPaymentDto,
   DeliverVoucherDto,
@@ -100,6 +106,48 @@ export function createVoucherRouter(pool: Pool): Router {
         offset: req.query['offset'] ? Number(req.query['offset']) : undefined,
       });
       res.status(200).json(vouchers);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /returns/pending — List quarantined voucher returns for ADMIN review ─
+  router.get('/returns/pending', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const denied = authorizePermission(identity, 'inventory', null);
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+    try {
+      const branchId = (req.query['branch_id'] as string) || null;
+      const status = (req.query['status'] as any) || 'PENDING_ADMIN_REVIEW';
+      const items = await listVoucherReturnsForReview(pool, identity, branchId, status);
+      res.status(200).json({ data: items });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /returns/:id/approve — ADMIN approves quarantined stock into sellable stock ─
+  router.post('/returns/:id/approve', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    try {
+      const notes = (req.body as { notes?: string })?.notes ?? null;
+      const record = await reviewVoucherReturn(pool, identity, String(req.params['id']), 'APPROVE', notes);
+      res.status(200).json({ return_record: record });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /returns/:id/reject — ADMIN rejects quarantined stock ─
+  router.post('/returns/:id/reject', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    try {
+      const notes = (req.body as { notes?: string })?.notes ?? null;
+      const record = await reviewVoucherReturn(pool, identity, String(req.params['id']), 'REJECT', notes);
+      res.status(200).json({ return_record: record });
     } catch (err) {
       sendError(req, res, err);
     }
@@ -189,6 +237,40 @@ export function createVoucherRouter(pool: Pool): Router {
       const dto = req.body as CancelVoucherDto;
       const voucher = await cancelVoucher(pool, identity, String(req.params['id']), dto);
       res.status(200).json({ voucher });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /:id/return — Process voucher return or replacement ─────────────
+  router.post('/:id/return', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const denied = authorizePermission(identity, 'pos', 'pos:sale');
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+    try {
+      const dto = req.body as ReturnVoucherRequestDto;
+      const result = await processVoucherReturn(pool, identity, String(req.params['id']), dto);
+      res.status(result.idempotentReplay ? 200 : 201).json(result);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /:id/replace — Atomic single-transaction voucher replacement ────
+  router.post('/:id/replace', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const denied = authorizePermission(identity, 'pos', 'pos:sale');
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+    try {
+      const dto = req.body as ReplaceVoucherRequestDto;
+      const result = await replaceVoucher(pool, identity, String(req.params['id']), dto);
+      res.status(result.idempotentReplay ? 200 : 201).json(result);
     } catch (err) {
       sendError(req, res, err);
     }

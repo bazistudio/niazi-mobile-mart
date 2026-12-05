@@ -10,7 +10,7 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
-import { tauriClient } from '@/lib/tauri/tauriClient';
+import { tauriClient, httpFetch } from '@/lib/tauri/tauriClient';
 import { commandCenterApi } from '@/features/organization/services/commandCenter.api';
 import { repairApi } from '@/features/repairs/services/repair.api';
 import { mobileApi } from '@/features/mobiles/services/mobile.api';
@@ -72,6 +72,24 @@ export function useSalesAnalyticsData({ branchId, dateRange }: SalesAnalyticsFil
         end_date: dateRange.endIso,
         limit: 1000,
       }),
+    staleTime: 30_000,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
+
+  // ── 2b. POS Vouchers (for Recent Transactions merge; read-only) ──────────
+  const vouchersQuery = useQuery({
+    queryKey: ['sa-vouchers', branchId ?? 'ALL'],
+    queryFn: async () => {
+      const params = new URLSearchParams();
+      params.set('limit', '200');
+      if (branchId) params.set('branch_id', branchId);
+      const res = await httpFetch<any>(`/api/v1/pos/vouchers?${params.toString()}`);
+      if (Array.isArray(res)) return res;
+      if (res && Array.isArray(res.data)) return res.data;
+      if (res && Array.isArray(res.vouchers)) return res.vouchers;
+      return [];
+    },
     staleTime: 30_000,
     retry: 1,
     refetchOnWindowFocus: false,
@@ -516,6 +534,7 @@ export function useSalesAnalyticsData({ branchId, dateRange }: SalesAnalyticsFil
     expenseCategoryBreakdown,
     // Raw data for tables
     rawSales: salesQuery.data ?? [],
+    rawVouchers: vouchersQuery.data ?? [],
     rawReturns: returnsQuery.data ?? [],
     rawRepairs: repairsQuery.data?.data ?? [],
     rawMobileSales: mobileSalesQuery.data?.sales ?? [],

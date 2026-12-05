@@ -31,6 +31,7 @@ import {
   processAtomicExchange,
   ProcessExchangeDto,
 } from '../repositories/exchange.repo';
+import { findVoucherByInvoiceOrBarcode, VoucherRepoError } from '../repositories/voucher.repo';
 
 // ─── Error Response Helper ────────────────────────────────────────────────────
 
@@ -218,8 +219,88 @@ export function createSaleRouter(pool: Pool): Router {
       const invoiceNumber = req.params['number'] as string;
       const sale = await getSaleByInvoice(pool, invoiceNumber);
       if (!sale) {
-        res.status(404).json({ error: 'Sale not found' });
-        return;
+        try {
+          const voucherMatch = await findVoucherByInvoiceOrBarcode(
+            pool,
+            invoiceNumber,
+            isOrgAdmin(identity) ? null : identity.branch_id
+          );
+          if (!voucherMatch) {
+            res.status(404).json({ error: 'Sale not found' });
+            return;
+          }
+          const { voucher, payments: vPayments } = voucherMatch;
+          if (!canAccessBranch(identity, voucher.branch_id)) {
+            res.status(403).json({ error: 'Access denied: voucher belongs to a different branch' });
+            return;
+          }
+          const returnableQty = Math.max(0, voucher.delivered_qty - voucher.returned_qty);
+          const mappedSale = {
+            id: voucher.id,
+            invoice_number: voucher.voucher_number,
+            branch_id: voucher.branch_id,
+            customer_id: voucher.customer_id,
+            customer_name_snapshot: voucher.customer_name_snapshot,
+            subtotal: voucher.voucher_sale_price * voucher.voucher_qty,
+            discount: 0,
+            tax_amount: 0,
+            total_amount: voucher.voucher_sale_price * voucher.voucher_qty,
+            paid_amount: voucher.paid_amount,
+            change_amount: 0,
+            payment_status: voucher.payment_status,
+            sale_status: voucher.status,
+            performed_by: voucher.performed_by,
+            notes: voucher.notes,
+            created_at: voucher.created_at,
+            updated_at: voucher.updated_at,
+            source_type: 'VOUCHER' as const,
+            returnable_qty: returnableQty,
+          };
+          const mappedLines = [
+            {
+              id: voucher.id,
+              sale_id: voucher.id,
+              product_id: voucher.product_id || voucher.id,
+              product_name_snapshot: voucher.product_name,
+              sku_snapshot: '',
+              unit_price: voucher.voucher_sale_price,
+              cost_price_snapshot: voucher.locked_purchase_price,
+              quantity: returnableQty,
+              delivered_qty: voucher.delivered_qty,
+              returned_qty: voucher.returned_qty,
+              discount: 0,
+              line_total: voucher.voucher_sale_price * returnableQty,
+              created_at: voucher.created_at,
+              brand_name: voucher.spec_brand,
+              company_name: voucher.spec_company,
+              quality_name: voucher.spec_quality,
+              color_name: voucher.spec_color,
+              category_name: voucher.spec_category,
+            },
+          ];
+          const mappedPayments = vPayments.map((p) => ({
+            id: p.id,
+            sale_id: voucher.id,
+            payment_method: p.payment_method,
+            amount: p.amount,
+            reference_number: p.reference_number,
+            created_at: p.created_at,
+          }));
+          res.status(200).json({
+            source_type: 'VOUCHER',
+            sale: mappedSale,
+            lines: mappedLines,
+            payments: mappedPayments,
+            voucher,
+          });
+          return;
+        } catch (vErr) {
+          if (vErr instanceof VoucherRepoError) {
+            res.status(vErr.statusCode).json({ error: vErr.message });
+            return;
+          }
+          throw vErr;
+        }
       }
       if (!canAccessBranch(identity, sale.branch_id)) {
         res.status(403).json({ error: 'Access denied: sale belongs to a different branch' });
@@ -230,7 +311,7 @@ export function createSaleRouter(pool: Pool): Router {
         getSaleLines(pool, sale.id),
         getSalePayments(pool, sale.id),
       ]);
-      res.status(200).json({ sale, lines, payments });
+      res.status(200).json({ source_type: 'SALE', sale, lines, payments });
     } catch (err) {
       sendError(req, res, err);
     }

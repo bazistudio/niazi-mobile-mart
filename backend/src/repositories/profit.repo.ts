@@ -270,15 +270,43 @@ export async function getProfitSummary(
     ${voucherWhere}
   `;
 
+  // Voucher returns deduction (Migration 060: pos_voucher_returns)
+  let vrWhere = 'WHERE 1=1';
+  const vrParams: unknown[] = [];
+  let vrIdx = 1;
+  if (filter?.branch_id) {
+    vrWhere += ` AND branch_id = $${vrIdx++}`;
+    vrParams.push(filter.branch_id);
+  }
+  if (filter?.start_date) {
+    const sDate = filter.start_date.length === 10 ? parseLocalDateStart(filter.start_date) : filter.start_date;
+    vrWhere += ` AND created_at >= $${vrIdx++}`;
+    vrParams.push(sDate);
+  }
+  if (filter?.end_date) {
+    const eDate = filter.end_date.length === 10 ? parseLocalDateEnd(filter.end_date) : filter.end_date;
+    vrWhere += ` AND created_at <= $${vrIdx++}`;
+    vrParams.push(eDate);
+  }
+  const voucherReturnsQuery = `
+    SELECT
+      COALESCE(SUM(return_amount), 0)::BIGINT AS voucher_returned_revenue,
+      COALESCE(SUM(returned_qty * unit_cost_snapshot), 0)::BIGINT AS voucher_returned_cogs,
+      COUNT(*)::BIGINT AS voucher_returns_count
+    FROM pos_voucher_returns
+    ${vrWhere}
+  `;
+
   try {
-    // Run all six queries in parallel for minimal latency
-    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes, voucherRes] = await Promise.all([
+    // Run all seven queries in parallel for minimal latency
+    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes, voucherRes, voucherRetRes] = await Promise.all([
       pool.query(salesSummaryQuery, params),
       pool.query(linesSummaryQuery, lineParams),
       pool.query(mobileSummaryQuery, mobileParams),
       pool.query(returnsRevenueQuery, retRevParams),
       pool.query(returnsCogsQuery, retCogsParams),
       pool.query(voucherSummaryQuery, vParams).catch(() => ({ rows: [{}] })),
+      pool.query(voucherReturnsQuery, vrParams).catch(() => ({ rows: [{}] })),
     ]);
 
     const sRow = salesRes.rows[0] as Record<string, unknown>;
@@ -287,6 +315,7 @@ export async function getProfitSummary(
     const rrRow = retRevRes.rows[0] as Record<string, unknown>;
     const rcRow = retCogsRes.rows[0] as Record<string, unknown>;
     const vRow = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
+    const vrRow = (voucherRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
 
     // Gross figures from sales / sale_lines / mobile_sale_items / eligible vouchers
     const voucherGrossSales  = Number(vRow?.['voucher_gross_sales'] ?? 0);
@@ -306,10 +335,10 @@ export async function getProfitSummary(
     const grossCogs      = linesCogs + mobileCogs + voucherCogs;
     const totalItemsSold = linesItemsSold + mobileItemsSold + voucherItemsSold;
 
-    // DASHBOARD-KPI-PHASE3: Return deductions
-    const returnedRevenue = Number(rrRow?.['returned_revenue'] ?? 0);
-    const returnsCount    = Number(rrRow?.['returns_count']    ?? 0);
-    const returnedCogs    = Number(rcRow?.['returned_cogs']    ?? 0);
+    // DASHBOARD-KPI-PHASE3: Return deductions (sales_returns + pos_voucher_returns)
+    const returnedRevenue = Number(rrRow?.['returned_revenue'] ?? 0) + Number(vrRow?.['voucher_returned_revenue'] ?? 0);
+    const returnsCount    = Number(rrRow?.['returns_count']    ?? 0) + Number(vrRow?.['voucher_returns_count']    ?? 0);
+    const returnedCogs    = Number(rcRow?.['returned_cogs']    ?? 0) + Number(vrRow?.['voucher_returned_cogs']    ?? 0);
 
     // Phase 3B Critical Accounting: Do NOT clamp net sales or COGS to zero,
     // as returns on a day without sales are valid negative financial events.

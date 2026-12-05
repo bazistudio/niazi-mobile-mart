@@ -26,6 +26,26 @@ import type {
 } from './salesAnalytics.types';
 import type { SaFullReport, SaAnomaly, SaProductRow } from './salesAnalytics.api';
 
+export interface RawVoucherRecord {
+  id: string;
+  voucher_number: string;
+  voucher_type: string;
+  status: string;
+  branch_id: string;
+  customer_id?: string | null;
+  customer_name_snapshot?: string | null;
+  product_name?: string | null;
+  voucher_qty?: number;
+  delivered_qty?: number;
+  voucher_sale_price?: number;
+  locked_purchase_price?: number;
+  payment_status?: string | null;
+  payment_method?: string | null;
+  paid_amount?: number | null;
+  total_sale_amount?: number | null;
+  created_at?: string;
+}
+
 export interface BuildLiveAnalyticsParams {
   branchId: string;
   startDate: string;
@@ -34,6 +54,7 @@ export interface BuildLiveAnalyticsParams {
   fullReport: SaFullReport | null;
   productsReport?: SaProductRow[] | null;
   rawSales: any[];
+  rawVouchers?: RawVoucherRecord[];
   rawReturns: any[];
   rawRepairs: any[];
   rawMobiles: any[];
@@ -54,6 +75,7 @@ export function buildLiveAnalyticsViewData(params: BuildLiveAnalyticsParams): An
     dateLabel,
     fullReport,
     rawSales = [],
+    rawVouchers = [],
     rawReturns = [],
     rawRepairs = [],
     rawMobiles = [],
@@ -159,13 +181,46 @@ export function buildLiveAnalyticsViewData(params: BuildLiveAnalyticsParams): An
     color: '#006970',
   }));
 
-  // 5. Recent Transactions
-  const transactions: LiveTransaction[] = (rawSales || []).slice(0, 50).map((sale: any) => {
+  // 5. Recent Transactions (ordinary POS sales + eligible POS vouchers)
+  // Exact PKT (+05:00) date-boundary semantics matching backend sales_analytics.repo.ts
+  const parseDateStartMs = (d: string): number => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      const dt = new Date(`${d}T00:00:00.000+05:00`);
+      if (!isNaN(dt.getTime())) return dt.getTime();
+    }
+    const dt = new Date(d);
+    return isNaN(dt.getTime()) ? -Infinity : dt.getTime();
+  };
+  const parseDateEndMs = (d: string): number => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      const dt = new Date(`${d}T23:59:59.999+05:00`);
+      if (!isNaN(dt.getTime())) return dt.getTime();
+    }
+    const dt = new Date(d);
+    return isNaN(dt.getTime()) ? Infinity : dt.getTime();
+  };
+
+  const rangeStartMs = startDate ? parseDateStartMs(startDate) : -Infinity;
+  const rangeEndMs = endDate ? parseDateEndMs(endDate) : Infinity;
+
+  const branchNameMap = new Map<string, string>();
+  for (const b of branches || []) {
+    const bId = String(b.id || b._id || '');
+    if (bId) branchNameMap.set(bId, String(b.name || b.branch_name || bId));
+  }
+
+  type SortableLiveTransaction = LiveTransaction & { _sortTs: number };
+
+  const saleTransactions: SortableLiveTransaction[] = (rawSales || []).map((sale: any) => {
     const rev = Number(sale.total_amount ?? sale.grand_total ?? sale.net_amount ?? 0);
     const cost = Number(sale.total_cogs ?? sale.cogs ?? sale.cost_price ?? 0);
     const created = sale.created_at ? new Date(sale.created_at) : new Date();
-    const dateStr = created.toISOString().slice(0, 10);
-    const timeStr = created.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' });
+    const sortTs = isNaN(created.getTime()) ? 0 : created.getTime();
+    const dateStr = isNaN(created.getTime()) ? startDate : created.toISOString().slice(0, 10);
+    const timeStr = isNaN(created.getTime())
+      ? ''
+      : created.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' });
+    const saleBranchId = String(sale.branch_id || '');
 
     return {
       id: String(sale.id || sale._id),
@@ -173,15 +228,82 @@ export function buildLiveAnalyticsViewData(params: BuildLiveAnalyticsParams): An
       time: timeStr,
       type: 'product_sale',
       reference: String(sale.invoice_number || sale.invoice_no || sale.sale_number || sale.id || 'INV'),
-      branchId: String(sale.branch_id || ''),
-      branchName: String(sale.branch_name || 'Branch'),
+      branchId: saleBranchId,
+      branchName: String(sale.branch_name || branchNameMap.get(saleBranchId) || 'Branch'),
       party: String(sale.customer_name_snapshot || sale.customer_name || sale.customer?.name || sale.party || 'Walk-in Customer'),
       revenue: rev,
       cost,
       profit: rev - cost,
       status: String(sale.sale_status || sale.status || 'completed').toLowerCase(),
+      _sortTs: sortTs,
     };
   });
+
+  // Eligible vouchers matching backend sales_analytics.repo.ts & profit.repo.ts:
+  //   voucher_type != 'INSTANT_INVENTORY'
+  //   status != 'CANCELLED'
+  //   voucher_type = 'DIRECT_ADVANCE' OR (voucher_type = 'PRE_BOOKING' AND delivered_qty > 0)
+  //   created_at within [startDate, endDate] (PKT day boundaries)
+  const voucherTransactions: SortableLiveTransaction[] = (rawVouchers || [])
+    .filter((v) => {
+      const vType = String(v.voucher_type || '').toUpperCase();
+      const vStatus = String(v.status || '').toUpperCase();
+      const deliveredQty = Number(v.delivered_qty ?? 0);
+      if (vType === 'INSTANT_INVENTORY') return false;
+      if (vStatus === 'CANCELLED') return false;
+      if (!(vType === 'DIRECT_ADVANCE' || deliveredQty > 0)) return false;
+      if (branchId && branchId !== 'ALL' && String(v.branch_id || '') !== String(branchId)) {
+        return false;
+      }
+      if (v.created_at) {
+        const ts = new Date(v.created_at).getTime();
+        if (!isNaN(ts) && (ts < rangeStartMs || ts > rangeEndMs)) return false;
+      }
+      return true;
+    })
+    .map((v) => {
+      const deliveredQty = Number(v.delivered_qty ?? 0);
+      const rev = Number(v.voucher_sale_price ?? 0) * deliveredQty;
+      const cost = Number(v.locked_purchase_price ?? 0) * deliveredQty;
+      const created = v.created_at ? new Date(v.created_at) : new Date();
+      const sortTs = isNaN(created.getTime()) ? 0 : created.getTime();
+      const dateStr = isNaN(created.getTime()) ? startDate : created.toISOString().slice(0, 10);
+      const timeStr = isNaN(created.getTime())
+        ? ''
+        : created.toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' });
+      const vBranchId = String(v.branch_id || '');
+      const payStatus = String(v.payment_status || '').toUpperCase();
+      const payMethod = String(v.payment_method || '').toUpperCase();
+      let displayStatus = 'pending_payment';
+      if (payStatus === 'PAID') {
+        displayStatus = payMethod === 'CASH' ? 'cash_sale' : 'paid';
+      } else if (payStatus === 'PARTIALLY_PAID') {
+        displayStatus = 'partial_payment';
+      } else if (payStatus === 'ON_ACCOUNT' || payStatus === 'UNPAID') {
+        displayStatus = 'pending_payment';
+      }
+
+      return {
+        id: String(v.id),
+        date: dateStr,
+        time: timeStr,
+        type: 'voucher_sale',
+        reference: String(v.voucher_number || v.id),
+        branchId: vBranchId,
+        branchName: branchNameMap.get(vBranchId) || 'Branch',
+        party: String(v.customer_name_snapshot || 'Walk-in Customer'),
+        revenue: rev,
+        cost,
+        profit: rev - cost,
+        status: displayStatus,
+        _sortTs: sortTs,
+      };
+    });
+
+  const transactions: LiveTransaction[] = [...saleTransactions, ...voucherTransactions]
+    .sort((a, b) => b._sortTs - a._sortTs)
+    .slice(0, 50)
+    .map(({ _sortTs: _ignored, ...tx }) => tx);
 
   // 6. Products Tab Data
   const reportProducts =

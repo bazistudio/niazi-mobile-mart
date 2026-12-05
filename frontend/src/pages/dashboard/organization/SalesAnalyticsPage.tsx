@@ -108,6 +108,8 @@ function Delta({ delta }: { delta: number | null }) {
 function StatusPill({ status }: { status: string }) {
   const map: Record<string, string> = {
     completed: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
+    cash_sale: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
+    paid: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
     delivered: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
     matched: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
     recovered: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
@@ -119,6 +121,7 @@ function StatusPill({ status }: { status: string }) {
     transferred: 'bg-cyan-100 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-400',
     closed: 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300',
     partial: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400',
+    partial_payment: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400',
     pending: 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400',
     pending_payment: 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400',
     in_progress: 'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400',
@@ -411,7 +414,7 @@ function OverviewTab({ viewData }: { viewData: AnalyticsViewData }) {
             <tbody className="divide-y divide-border">
               {transactions.map(tx => {
                 const typeLabel: Record<string, string> = {
-                  product_sale: 'Product', repair: 'Repair',
+                  product_sale: 'Product', voucher_sale: 'Voucher', repair: 'Repair',
                   mobile_sale: 'Mobile', return: 'Return', advance: 'Advance',
                 };
                 return (
@@ -1752,6 +1755,7 @@ export function SalesAnalyticsPage({ mode = 'organization' }: SalesAnalyticsPage
       fullReport: saData.liveReport,
       productsReport: saData.productsReport,
       rawSales: saData.rawSales,
+      rawVouchers: saData.rawVouchers,
       rawReturns: saData.rawReturns,
       rawRepairs: saData.rawRepairs,
       rawMobiles: saData.rawMobileSales,
@@ -1769,6 +1773,7 @@ export function SalesAnalyticsPage({ mode = 'organization' }: SalesAnalyticsPage
     saData.liveReport,
     saData.productsReport,
     saData.rawSales,
+    saData.rawVouchers,
     saData.rawReturns,
     saData.rawRepairs,
     saData.rawMobileSales,

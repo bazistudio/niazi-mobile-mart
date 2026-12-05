@@ -96,6 +96,7 @@ describe('NMM-VOUCHER-ANALYTICS-PG-ACCEPTANCE-001 (niazi_mobile_mart_test)', () 
         await pool.query('DELETE FROM cash_sessions WHERE id = ANY($1::text[])', [createdSessionIds]);
       }
       if (createdProductIds.length > 0) {
+        await pool.query('DELETE FROM stock_movements WHERE product_id = ANY($1::text[])', [createdProductIds]);
         await pool.query('DELETE FROM stock WHERE product_id = ANY($1::text[])', [createdProductIds]);
         await pool.query('DELETE FROM products WHERE id = ANY($1::text[])', [createdProductIds]);
       }

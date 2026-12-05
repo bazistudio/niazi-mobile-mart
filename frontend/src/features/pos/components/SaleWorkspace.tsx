@@ -63,26 +63,34 @@ export const SaleWorkspace: React.FC = () => {
       const trimmed = scannedCode.trim();
       if (!trimmed || trimmed.length < 2) return;
 
-      // --- Route 1: Invoice barcode ---
+      // --- Route 1: Invoice / Voucher barcode ---
+      // Strip optional Code-39 barcode asterisks (* ... *) before matching
+      const cleanedScan = trimmed.replace(/^\*+\s*|\s*\*+$/g, '').trim();
       // Matches standard formats:
-      //  - ORD-..., RET-...
+      //  - ORD-..., RET-..., VCH-...
       //  - MAIN-U01-..., MAIN-POS-..., LHR-..., etc. (branch-user-date format)
       //  - INV-..., TP-...
-      //  - 4-to-8 digit numeric invoice suffixes (e.g. 001087, 002045, 000016)
+      //  - 4-to-8 digit numeric invoice/voucher suffixes (e.g. 001087, 002045, 000016)
       const isInvoiceCode =
-        /^(ORD|RET|INV|TP|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(trimmed) ||
-        /^\d{4,8}$/.test(trimmed);
+        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(cleanedScan) ||
+        /^\d{4,8}$/.test(cleanedScan);
 
       if (isInvoiceCode) {
-        const query = trimmed.toUpperCase();
+        const query = cleanedScan.toUpperCase();
         try {
-          // PERF-B: Single HTTP call returns sale header + lines + payments combined.
+          // PERF-B: Single HTTP call returns sale/voucher header + lines + payments combined.
           // Replaces the previous 3-call chain (getOrders → getOrderById → getSaleLines).
           const full = await tauriClient.saleGetInvoiceFull(query);
 
           if (full) {
             // Map to the Order shape loadInvoice() expects (same as salesApi.mapSaleToOrder)
             const { sale, lines, payments } = full;
+            const rawFull = full as any;
+            const rawSale = sale as any;
+            const isVoucher =
+              rawFull.source_type === 'VOUCHER' ||
+              rawSale.source_type === 'VOUCHER' ||
+              Boolean(rawFull.voucher);
             const orderLines = lines.map((l: any) => ({
               id: l.id,
               productId: l.product_id,
@@ -122,12 +130,20 @@ export const SaleWorkspace: React.FC = () => {
               items: orderLines,
               payments: orderPayments,
               createdAt: sale.created_at,
+              sourceType: isVoucher ? ('VOUCHER' as const) : ('SALE' as const),
+              returnableQty: rawSale.returnable_qty,
+              voucher: rawFull.voucher ?? undefined,
             };
             loadInvoice(fullOrder);
-            toast.success(`Invoice ${sale.invoice_number || query} loaded!`, {
-              icon: '🛒',
-              duration: 3500,
-            });
+            toast.success(
+              isVoucher
+                ? `Voucher ${sale.invoice_number || query} loaded!`
+                : `Invoice ${sale.invoice_number || query} loaded!`,
+              {
+                icon: isVoucher ? '🎟️' : '🛒',
+                duration: 3500,
+              }
+            );
             return;
           }
         } catch (err) {

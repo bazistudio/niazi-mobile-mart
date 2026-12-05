@@ -58,10 +58,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   // fires an immediate lookup without waiting for the debounce.
   const handleModalScan = useCallback(
     (scannedCode: string) => {
-      const trimmed = scannedCode.trim().toUpperCase();
+      const trimmed = scannedCode.trim().replace(/^\*+\s*|\s*\*+$/g, '').trim().toUpperCase();
       if (!trimmed || trimmed.length < 2) return;
-      // Only handle invoice-pattern scans inside the modal; ignore product barcodes
-      const isInvoiceCode = /^(ORD|RET|INV|TP|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(trimmed);
+      // Only handle invoice/voucher-pattern scans inside the modal; ignore product barcodes
+      const isInvoiceCode =
+        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(trimmed) ||
+        /^\d{4,8}$/.test(trimmed);
       if (!isInvoiceCode) return;
       setSearchTerm(trimmed);
       setDebouncedTerm(trimmed); // bypass 400ms debounce
@@ -162,7 +164,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Search by invoice number (e.g. ORD-10024) or scan receipt barcode..."
+              placeholder="Search by invoice / voucher # (e.g. ORD-10024, VCH-...) or scan barcode..."
               className="w-full pl-10 pr-10 py-2.5 text-sm bg-surface-hover/60 border border-border rounded-xl font-medium text-text-primary focus:outline-none focus:border-primary focus:ring-2 focus:ring-focus-ring"
             />
             {isLoading && (
@@ -207,8 +209,13 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   className="flex items-center justify-between p-3 rounded-xl border border-border bg-surface hover:border-primary/50 hover:bg-surface-hover cursor-pointer transition-all duration-fast group"
                 >
                   <div className="flex flex-col gap-1 min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-black font-mono text-primary">{orderNum}</span>
+                      {invoice.sourceType === 'VOUCHER' && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold uppercase tracking-wider">
+                          Voucher{typeof invoice.returnableQty === 'number' ? ` · Returnable: ${invoice.returnableQty}` : ''}
+                        </span>
+                      )}
                       <span className="text-[10px] text-text-muted flex items-center gap-1">
                         <Calendar className="w-3 h-3" />
                         {dateStr}

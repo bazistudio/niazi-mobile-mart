@@ -108,6 +108,33 @@ export interface SaleCustomer {
   creditLimit?: number;
 }
 
+export type VoucherRefundMethod =
+  | 'CASH'
+  | 'BANK'
+  | 'EASYPAISA'
+  | 'JAZZCASH'
+  | 'CUSTOMER_CREDIT'
+  | 'EXCHANGE_OFFSET';
+
+export interface LinkedVoucherMetadata {
+  id: string;
+  voucherNumber: string;
+  voucherType: string;
+  productId: string | null;
+  productName: string;
+  originalQty: number;
+  deliveredQty: number;
+  alreadyReturnedQty: number;
+  returnableQty: number;
+  unitSalePrice: number;
+  lockedPurchasePrice: number;
+  paidAmount: number;
+  status: string;
+  branchId: string;
+  customerId: string | null;
+  customerName: string | null;
+}
+
 export interface SaleSession {
   id: string;
   name: string;
@@ -129,6 +156,9 @@ export interface SaleSession {
   // Cleared by clearCart() when the user starts a new sale.
   checkoutIdempotencyKey?: string | null;
   linkedInvoiceId?: string;
+  linkedSourceType?: 'SALE' | 'VOUCHER';
+  linkedVoucher?: LinkedVoucherMetadata | null;
+  voucherReturnIdempotencyKey?: string | null;
   // Phase 1B: two-stage Cash Return state machine.
   // State A: isReturnMode === false (normal POS).
   // State B: isReturnMode === true  (return prepared, prices shown negative/red, no submit yet).
@@ -182,9 +212,15 @@ interface PosStore {
   setCheckoutIdempotencyKey: (key: string | null) => void;
   processCashReturn: () => Promise<any>;
   processInvoiceReturn: (skipOverflowCheck?: boolean, forceCashRefund?: boolean) => Promise<any>;
-  processReturn: () => Promise<any>;
+  processReturn: (voucherOptions?: {
+    refundMethod?: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'>;
+    refundAccountId?: string | null;
+    reason?: string | null;
+  }) => Promise<any>;
   processExchange: (options?: {
     refundMethod?: 'CASH' | 'CREDIT';
+    voucherRefundMethod?: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'>;
+    refundAccountId?: string | null;
     paymentBreakdown?: { method: string; amount: number }[];
   }) => Promise<any>;
   setLastInvoice: (invoice: InvoiceDocument | null) => void;
@@ -543,6 +579,9 @@ export const usePosStore = create<PosStore>()(
               // P0 fix: reset idempotency key so the next sale gets a fresh one
               checkoutIdempotencyKey: null,
               linkedInvoiceId: undefined,
+              linkedSourceType: undefined,
+              linkedVoucher: null,
+              voucherReturnIdempotencyKey: null,
               isReturnMode: false,
               invoiceDiscountType: 'fixed',
               invoiceDiscountValue: 0,
@@ -635,6 +674,59 @@ export const usePosStore = create<PosStore>()(
         }
 
         const targetTabId = activeTabId;
+        const isVoucher =
+          invoice.sourceType === 'VOUCHER' ||
+          invoice.source_type === 'VOUCHER' ||
+          Boolean(invoice.voucher);
+
+        let linkedVoucher: LinkedVoucherMetadata | null = null;
+        let initialReturnLines: ReturnLineItem[] = [];
+
+        if (isVoucher) {
+          const v = invoice.voucher ?? {};
+          const originalQty = Number(v.voucher_qty ?? mappedItems[0]?.quantity ?? 1);
+          const deliveredQty = Number(v.delivered_qty ?? originalQty);
+          const alreadyReturnedQty = Number(v.returned_qty ?? 0);
+          const returnableQty =
+            typeof invoice.returnableQty === 'number'
+              ? Math.max(0, invoice.returnableQty)
+              : Math.max(0, deliveredQty - alreadyReturnedQty);
+          const unitSalePrice = Number(v.voucher_sale_price ?? mappedItems[0]?.unitPrice ?? 0);
+
+          linkedVoucher = {
+            id: v.id || saleId,
+            voucherNumber: v.voucher_number || invoice.orderNumber || invoice.invoiceNumber || saleId,
+            voucherType: v.voucher_type || 'DIRECT_ADVANCE',
+            productId: v.product_id || mappedItems[0]?.productId || null,
+            productName: v.product_name || mappedItems[0]?.productName || 'Voucher Item',
+            originalQty,
+            deliveredQty,
+            alreadyReturnedQty,
+            returnableQty,
+            unitSalePrice,
+            lockedPurchasePrice: Number(v.locked_purchase_price ?? mappedItems[0]?.costPrice ?? 0),
+            paidAmount: Number(v.paid_amount ?? invoice.paidAmount ?? 0),
+            status: v.status || invoice.status || 'OPEN',
+            branchId: v.branch_id || invoice.branchId || '',
+            customerId: v.customer_id ?? extractedCustomerId,
+            customerName: v.customer_name_snapshot ?? extractedCustomerName,
+          };
+
+          initialReturnLines = [
+            {
+              saleLineId: linkedVoucher.id,
+              productId: linkedVoucher.productId || '',
+              productName: linkedVoucher.productName,
+              sku: mappedItems[0]?.sku || '',
+              originalUnitPrice: unitSalePrice,
+              originalSoldQty: deliveredQty,
+              alreadyReturnedQty,
+              returnableQty,
+              selectedForReturn: returnableQty > 0,
+              returnQty: returnableQty > 0 ? Math.min(1, returnableQty) : 0,
+            },
+          ];
+        }
 
         // Synchronous cart update (immediate UI response)
         set({
@@ -643,14 +735,23 @@ export const usePosStore = create<PosStore>()(
             return {
               ...tab,
               cart: mappedItems,
-              returnLines: [], // will be populated asynchronously below
+              returnLines: isVoucher ? initialReturnLines : [], // populated async below for ordinary sales
               linkedInvoiceId: saleId,
+              linkedSourceType: isVoucher ? 'VOUCHER' : 'SALE',
+              linkedVoucher,
+              voucherReturnIdempotencyKey: null,
               customer: initialCustomer,
             };
           }),
         });
 
-        toast.success(`Invoice ${invoice.orderNumber || invoice._id} loaded`);
+        if (isVoucher && linkedVoucher) {
+          toast.success(
+            `Voucher ${linkedVoucher.voucherNumber} loaded (${linkedVoucher.returnableQty} of ${linkedVoucher.deliveredQty} returnable)`
+          );
+        } else {
+          toast.success(`Invoice ${invoice.orderNumber || invoice._id} loaded`);
+        }
 
         // Asynchronous: enrich customer details and live balance from customerApi
         if (extractedCustomerId) {
@@ -688,8 +789,8 @@ export const usePosStore = create<PosStore>()(
           });
         }
 
-        // Asynchronous: fetch returnable info and populate returnLines
-        if (saleId) {
+        // Asynchronous: fetch returnable info and populate returnLines (ordinary sales ONLY; vouchers already populated above)
+        if (saleId && !isVoucher) {
           returnsApi.getSaleReturnableInfo(saleId).then((info) => {
             const returnLines: ReturnLineItem[] = info.lines.map((line: SaleReturnableLineDto) => {
               const returnableQty = Number(line.returnable_quantity ?? line.remaining_quantity ?? 0);
@@ -930,7 +1031,7 @@ export const usePosStore = create<PosStore>()(
       //   Registered + credit sale   → CREDIT (reverses receivable, no cash out)
       //   Registered + return > outstanding → ReturnOverflowModal (advance or cash)
       //   Registered + fully paid    → ReturnOverflowModal (advance or cash)
-      processReturn: async () => {
+      processReturn: async (voucherOptions) => {
         const session = get().getActiveSession();
         if (!session) return;
 
@@ -942,6 +1043,105 @@ export const usePosStore = create<PosStore>()(
         if (session.cart.length === 0) {
           toast.error('No items in cart to return.');
           return;
+        }
+
+        // ── VOUCHER RETURN PATH (strictly isolated from ordinary sales returns) ──
+        if (session.linkedSourceType === 'VOUCHER' && session.linkedVoucher) {
+          const v = session.linkedVoucher;
+          if (v.returnableQty <= 0) {
+            toast.error(`Voucher ${v.voucherNumber} has 0 returnable units remaining.`);
+            return;
+          }
+
+          if (!session.isReturnMode) {
+            get().enterCashReturnMode();
+            toast('Voucher return prepared. Select refund method and click Return again to confirm.', {
+              icon: '🎟️',
+              duration: 5000,
+            });
+            return;
+          }
+
+          const selectedVoucherLine = (session.returnLines ?? []).find((l) => l.selectedForReturn);
+          const returnedQty = selectedVoucherLine
+            ? Number(selectedVoucherLine.returnQty)
+            : Number(session.cart[0]?.quantity ?? 0);
+
+          if (!Number.isInteger(returnedQty) || returnedQty <= 0) {
+            toast.error('Return quantity must be at least 1.');
+            return;
+          }
+          if (returnedQty > v.returnableQty) {
+            toast.error(`Cannot return ${returnedQty} unit(s): only ${v.returnableQty} returnable unit(s) remaining on voucher ${v.voucherNumber}.`);
+            return;
+          }
+
+          const isWalkIn = !session.customer?.id || session.customer.id === 'walk-in';
+          const refundMethod = voucherOptions?.refundMethod ?? 'CASH';
+          if (refundMethod === 'CUSTOMER_CREDIT' && isWalkIn) {
+            toast.error('Customer Credit refund requires a registered customer on the voucher.');
+            return;
+          }
+          const isDigital =
+            refundMethod === 'BANK' || refundMethod === 'EASYPAISA' || refundMethod === 'JAZZCASH';
+          if (isDigital && !voucherOptions?.refundAccountId) {
+            toast.error(`Please select a ${refundMethod} account for digital voucher refund.`);
+            return;
+          }
+
+          // Durable idempotency key: reuse across retries of the same logical voucher return
+          let idempKey = session.voucherReturnIdempotencyKey;
+          if (!idempKey) {
+            idempKey = `vch_ret_${v.id}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+            set((state) => ({
+              saleTabs: state.saleTabs.map((t) =>
+                t.id === state.activeTabId ? { ...t, voucherReturnIdempotencyKey: idempKey } : t
+              ),
+            }));
+          }
+
+          try {
+            const result = await salesApi.returnVoucher(v.id, {
+              branchId: v.branchId || null,
+              returnType: 'RETURN',
+              returnedQty,
+              refundMethod,
+              refundAccountId: isDigital ? (voucherOptions?.refundAccountId ?? null) : null,
+              reason: voucherOptions?.reason || 'POS Voucher Return',
+              idempotencyKey: idempKey,
+            });
+
+            get().clearCart();
+            platformAdapter.emitEvent('inventory-updated');
+            try {
+              const qc = getQueryClient();
+              qc.invalidateQueries({ queryKey: queryKeys.dashboard.all });
+              qc.invalidateQueries({ queryKey: ['sales'] });
+              qc.invalidateQueries({ queryKey: ['products'] });
+              qc.invalidateQueries({ queryKey: queryKeys.customers.all });
+              qc.invalidateQueries({ queryKey: ['cash'] });
+              qc.invalidateQueries({ queryKey: ['returns'] });
+              qc.invalidateQueries({ queryKey: ['ledger'] });
+            } catch (qcErr) {
+              console.warn('[processReturn/voucher] cache invalidation failed (non-fatal):', qcErr);
+            }
+            try {
+              await useCashStore.getState().fetchCurrentState();
+            } catch (cashErr) {
+              console.warn('[processReturn/voucher] fetchCurrentState failed (non-fatal):', cashErr);
+            }
+            toast.success(
+              result?.idempotentReplay
+                ? `Voucher return already recorded (${result?.returnRecord?.return_number || ''}).`
+                : `Voucher return recorded (${result?.returnRecord?.return_number || ''}). Returned stock quarantined for ADMIN approval.`
+            );
+            return result;
+          } catch (error: any) {
+            const message = error?.message || error?.toString() || 'Unknown error';
+            console.error('[processReturn/voucher] submit failed', error);
+            toast.error('Voucher return failed: ' + message);
+            throw error;
+          }
         }
 
         // ── State A -> State B: first click prepares, shows negative totals ────
@@ -1342,6 +1542,121 @@ export const usePosStore = create<PosStore>()(
         if (session.cart.length === 0) {
           toast.error("No replacement items in cart for this exchange.");
           return;
+        }
+
+        // ── VOUCHER REPLACEMENT PATH (strictly isolated from ordinary sales exchange) ──
+        if (session.linkedSourceType === 'VOUCHER' && session.linkedVoucher) {
+          const v = session.linkedVoucher;
+          const returnedQty = returnedItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+          if (!Number.isInteger(returnedQty) || returnedQty <= 0) {
+            toast.error('Returned voucher quantity must be at least 1.');
+            return;
+          }
+          if (returnedQty > v.returnableQty) {
+            toast.error(`Cannot replace ${returnedQty} unit(s): only ${v.returnableQty} returnable unit(s) remaining on voucher ${v.voucherNumber}.`);
+            return;
+          }
+
+          const returnedValue = v.unitSalePrice * returnedQty;
+          const replacementSubtotal = session.cart.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
+          const replacementDiscount = session.invoiceDiscountValue || 0;
+          const replacementValue = Math.max(0, replacementSubtotal - replacementDiscount);
+          const diff = replacementValue - returnedValue;
+
+          const isWalkIn = !session.customer?.id || session.customer.id === 'walk-in';
+          const resolvedRefundMethod: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'> =
+            options?.voucherRefundMethod ??
+            (options?.refundMethod === 'CREDIT' ? 'CUSTOMER_CREDIT' : 'CASH');
+
+          if (diff < 0) {
+            if (resolvedRefundMethod === 'CUSTOMER_CREDIT' && isWalkIn) {
+              toast.error('Customer Credit refund requires a registered customer.');
+              return;
+            }
+            const isDigital =
+              resolvedRefundMethod === 'BANK' ||
+              resolvedRefundMethod === 'EASYPAISA' ||
+              resolvedRefundMethod === 'JAZZCASH';
+            if (isDigital && !options?.refundAccountId) {
+              toast.error(`Please select a ${resolvedRefundMethod} account for lower-value replacement refund.`);
+              return;
+            }
+          }
+
+          // Durable single idempotency key reused across retries of the atomic voucher replacement
+          let baseKey = session.checkoutIdempotencyKey;
+          if (!baseKey) {
+            baseKey = `pos_vch_repl_${v.id}_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+            get().setCheckoutIdempotencyKey(baseKey);
+          }
+
+          try {
+            const activeShopId = useOrganizationStore.getState().activeShopId || v.branchId || undefined;
+            const isDigitalRefund =
+              resolvedRefundMethod === 'BANK' ||
+              resolvedRefundMethod === 'EASYPAISA' ||
+              resolvedRefundMethod === 'JAZZCASH';
+
+            // Single atomic backend transaction: POST /api/v1/pos/vouchers/:id/replace
+            const replRes = await salesApi.replaceVoucher(v.id, {
+              branchId: v.branchId || activeShopId || null,
+              returnedQty,
+              replacementItems: session.cart.map((item) => ({
+                productId: item.productId,
+                quantity: item.quantity,
+                unitPrice: item.unitPrice,
+                discount: 0,
+                specs: item.specs ?? null,
+              })),
+              replacementDiscount,
+              refundMethod: diff < 0 ? resolvedRefundMethod : 'EXCHANGE_OFFSET',
+              refundAccountId: diff < 0 && isDigitalRefund ? (options?.refundAccountId ?? null) : null,
+              payments:
+                diff > 0 && options?.paymentBreakdown && options.paymentBreakdown.length > 0
+                  ? options.paymentBreakdown.map((p) => ({
+                      method: p.method.toUpperCase(),
+                      amount: p.amount,
+                    }))
+                  : null,
+              reason: 'POS Voucher Replacement',
+              idempotencyKey: baseKey,
+            });
+
+            set((state) => ({
+              transactions: [...state.transactions, replRes.order as any],
+            }));
+
+            get().clearCart();
+            platformAdapter.emitEvent('inventory-updated');
+            try {
+              const qc = getQueryClient();
+              qc.invalidateQueries({ queryKey: queryKeys.dashboard.all });
+              qc.invalidateQueries({ queryKey: ['sales'] });
+              qc.invalidateQueries({ queryKey: ['products'] });
+              qc.invalidateQueries({ queryKey: queryKeys.customers.all });
+              qc.invalidateQueries({ queryKey: ['cash'] });
+              qc.invalidateQueries({ queryKey: ['returns'] });
+              qc.invalidateQueries({ queryKey: ['ledger'] });
+            } catch (qcErr) {
+              console.warn('Query cache invalidation failed (voucher replacement):', qcErr);
+            }
+            try {
+              await useCashStore.getState().fetchCurrentState();
+            } catch (cashErr) {
+              console.warn('fetchCurrentState failed (voucher replacement):', cashErr);
+            }
+
+            return {
+              success: true,
+              order: replRes.order,
+              voucherReturn: replRes.returnRecord,
+              idempotentReplay: replRes.idempotentReplay,
+              message: 'Voucher replacement completed atomically',
+            };
+          } catch (error: any) {
+            console.error('Voucher replacement execution failed:', error);
+            throw error;
+          }
         }
 
         // Fetch authoritative returnable lines for the original sale
