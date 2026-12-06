@@ -3,7 +3,8 @@ import toast from 'react-hot-toast';
 import { X, CreditCard, Banknote, Smartphone } from 'lucide-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ledgerApi } from '@/services/ledger.api';
-import { httpFetch } from '@/lib/tauri/tauriClient';
+import { accountsApi, SelectableAccount } from '@/services/accounts.api';
+import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { usePrintStore } from '@/lib/printer';
@@ -20,24 +21,22 @@ interface MakeSupplierPaymentModalProps {
 export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentSuccess }: MakeSupplierPaymentModalProps) => {
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState('Cash');
-  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; account_type: string; current_balance: number; is_active?: boolean }>>([]);
+  const [accounts, setAccounts] = useState<SelectableAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
 
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
+  const activeShopId = useOrganizationStore(
+    (s) => s.activeShopId || s.activeShop?._id || s.activeShop?.id || null
+  );
   const { openPreview } = usePrintStore();
   const { settings, shopHeader } = usePrinterStore();
 
   useEffect(() => {
     if (!isOpen) return;
-    httpFetch<any[]>('/api/accounts')
-      .then((list) => {
-        const active = (Array.isArray(list) ? list : []).filter((a) => a.is_active !== false);
-        setAccounts(active);
-      })
-      .catch(() => {
-        setAccounts([]);
-      });
+    accountsApi.listSelectableAccounts()
+      .then((list) => setAccounts(list))
+      .catch(() => setAccounts([]));
   }, [isOpen]);
 
   const paymentMutation = useMutation({
@@ -93,6 +92,7 @@ export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentS
       partyType: 'SUPPLIER',
       amount: Number(amount),
       method: method.toLowerCase() === 'bank transfer' ? 'bank' : method.toLowerCase() as any,
+      branchId: activeShopId || null,
       accountId: isNonCash ? (selectedAccountId || null) : null,
     });
   };
@@ -208,7 +208,7 @@ export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentS
                 <option value="">-- Select Business Account --</option>
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
-                    {acc.name} ({acc.account_type}) — Bal: Rs {Number(acc.current_balance || 0).toLocaleString()}
+                    {acc.name} ({acc.account_type}) — {acc.account_number_masked}
                   </option>
                 ))}
               </select>

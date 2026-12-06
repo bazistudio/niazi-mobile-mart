@@ -59,10 +59,25 @@ export interface CreateAccountPayload {
   opening_balance_note?: string | null;
 }
 
+export interface SelectableAccount {
+  id: string;
+  name: string;
+  account_type: AccountType;
+  account_holder_name: string;
+  account_number_masked: string;
+  bank_name: string | null;
+  currency: string;
+}
+
 export const accountsApi = {
   async listAccounts(): Promise<BusinessAccount[]> {
     const data = await httpClient.get<{ accounts: BusinessAccount[] }>('/api/accounts');
     return data.accounts;
+  },
+
+  async listSelectableAccounts(): Promise<SelectableAccount[]> {
+    const data = await httpClient.get<{ accounts: SelectableAccount[] }>('/api/accounts/selectable');
+    return Array.isArray(data?.accounts) ? data.accounts : [];
   },
 
   async createAccount(payload: CreateAccountPayload): Promise<BusinessAccount> {

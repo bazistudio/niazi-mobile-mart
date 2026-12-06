@@ -4,6 +4,7 @@ import { X, CreditCard, Banknote, Smartphone } from 'lucide-react';
 import { DBCustomer } from '@/types/db.types';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ledgerApi } from '@/services/ledger.api';
+import { accountsApi, SelectableAccount } from '@/services/accounts.api';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { usePrintStore } from '@/lib/printer';
@@ -21,6 +22,8 @@ interface ReceivePaymentModalProps {
 export const ReceivePaymentModal = ({ isOpen, onClose, customer, onPaymentSuccess }: ReceivePaymentModalProps) => {
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState('Cash');
+  const [accounts, setAccounts] = useState<SelectableAccount[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
 
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
@@ -34,12 +37,22 @@ export const ReceivePaymentModal = ({ isOpen, onClose, customer, onPaymentSucces
     fetchSettings();
   }, [fetchSettings]);
 
+  React.useEffect(() => {
+    if (!isOpen) return;
+    accountsApi.listSelectableAccounts()
+      .then((list) => setAccounts(list))
+      .catch(() => setAccounts([]));
+  }, [isOpen]);
+
   const paymentMutation = useMutation({
     mutationFn: ledgerApi.recordPayment,
     onSuccess: (data: any) => {
       invalidateQueries.customers(queryClient, user);
       invalidateQueries.ledger(queryClient, user, 'CUSTOMER', customer?.id);
+      queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      queryClient.invalidateQueries({ queryKey: ['history'] });
       setAmount('');
+      setSelectedAccountId('');
       // Attempt to Print Receipt automatically
       if (isHydrated && settings && shopHeader && data?.data?.paymentId) {
         // Construct a mock ledger object since the backend just returns IDs right now
@@ -84,12 +97,17 @@ export const ReceivePaymentModal = ({ isOpen, onClose, customer, onPaymentSucces
 
   if (!isOpen || !customer) return null;
 
+  const isCash = method.toLowerCase() === 'cash';
+
   const handleSave = async () => {
     if (!amount || isNaN(Number(amount))) return;
 
-    const isCash = method.toLowerCase() === 'cash';
-    if (isCash && !activeShopId) {
-      toast.error('No branch selected. Please select a branch before recording a cash payment.');
+    if (!activeShopId) {
+      toast.error('No branch selected. Please select a branch before recording a payment.');
+      return;
+    }
+    if (!isCash && !selectedAccountId) {
+      toast.error(`Please select a business account for ${method} receipt.`);
       return;
     }
     paymentMutation.mutate({
@@ -98,6 +116,7 @@ export const ReceivePaymentModal = ({ isOpen, onClose, customer, onPaymentSucces
       amount: Number(amount),
       method: method.toLowerCase() === 'bank transfer' ? 'bank' : method.toLowerCase() as any,
       branchId: activeShopId || null,
+      accountId: isCash ? null : selectedAccountId,
     });
   };
 
@@ -187,6 +206,27 @@ export const ReceivePaymentModal = ({ isOpen, onClose, customer, onPaymentSucces
               })}
             </div>
           </div>
+
+          {/* Business Account Selector for Bank / EasyPaisa / JazzCash */}
+          {!isCash && (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                Credit To Business Account ({method})
+              </label>
+              <select
+                value={selectedAccountId}
+                onChange={(e) => setSelectedAccountId(e.target.value)}
+                className="block w-full px-3 py-2.5 border border-gray-300 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#006970]"
+              >
+                <option value="">-- Select Business Account --</option>
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name} ({acc.account_type}) — {acc.account_number_masked}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
