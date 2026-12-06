@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import toast from 'react-hot-toast';
 import { X, CreditCard, Banknote, Smartphone } from 'lucide-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ledgerApi } from '@/services/ledger.api';
+import { httpFetch } from '@/lib/tauri/tauriClient';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
 import { usePrintStore } from '@/lib/printer';
@@ -19,18 +20,35 @@ interface MakeSupplierPaymentModalProps {
 export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentSuccess }: MakeSupplierPaymentModalProps) => {
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState('Cash');
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; account_type: string; current_balance: number; is_active?: boolean }>>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
 
   const queryClient = useQueryClient();
   const { user } = useAuthStore();
   const { openPreview } = usePrintStore();
   const { settings, shopHeader } = usePrinterStore();
 
+  useEffect(() => {
+    if (!isOpen) return;
+    httpFetch<any[]>('/api/accounts')
+      .then((list) => {
+        const active = (Array.isArray(list) ? list : []).filter((a) => a.is_active !== false);
+        setAccounts(active);
+      })
+      .catch(() => {
+        setAccounts([]);
+      });
+  }, [isOpen]);
+
   const paymentMutation = useMutation({
     mutationFn: ledgerApi.recordPayment,
     onSuccess: (data: any) => {
       invalidateQueries.suppliers(queryClient, user);
       invalidateQueries.ledger(queryClient, user, 'SUPPLIER', supplier.id);
+      queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      queryClient.invalidateQueries({ queryKey: ['history'] });
       setAmount('');
+      setSelectedAccountId('');
       
       // Attempt to Print Receipt automatically
       if (settings && shopHeader && data?.data?.paymentId) {
@@ -61,14 +79,21 @@ export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentS
 
   if (!isOpen || !supplier) return null;
 
+  const isNonCash = method !== 'Cash';
+
   const handleSave = async () => {
     if (!amount || isNaN(Number(amount))) return;
-    
+    if (isNonCash && accounts.length > 0 && !selectedAccountId) {
+      toast.error(`Please select a business account for ${method} payment.`);
+      return;
+    }
+
     paymentMutation.mutate({
       partyId: supplier.id || supplier._id,
       partyType: 'SUPPLIER',
       amount: Number(amount),
       method: method.toLowerCase() === 'bank transfer' ? 'bank' : method.toLowerCase() as any,
+      accountId: isNonCash ? (selectedAccountId || null) : null,
     });
   };
 
@@ -168,6 +193,27 @@ export const MakeSupplierPaymentModal = ({ isOpen, onClose, supplier, onPaymentS
               })}
             </div>
           </div>
+
+          {/* Business Account Selector for Bank / EasyPaisa / JazzCash */}
+          {isNonCash && (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
+                Deduct From Account ({method})
+              </label>
+              <select
+                value={selectedAccountId}
+                onChange={(e) => setSelectedAccountId(e.target.value)}
+                className="block w-full px-3 py-2.5 border border-gray-300 dark:border-gray-700 rounded-xl bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#006970]"
+              >
+                <option value="">-- Select Business Account --</option>
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name} ({acc.account_type}) — Bal: Rs {Number(acc.current_balance || 0).toLocaleString()}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

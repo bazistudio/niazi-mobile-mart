@@ -1,8 +1,8 @@
-import { HistoryItem, HistoryStats, HistoryFilterParams, LedgerTraceItem } from '../types/history.types';
+import { HistoryItem, HistoryStats, HistoryFilterParams, LedgerTraceItem, HistoryUserCount } from '../types/history.types';
 import { httpFetch } from '@/lib/tauri/tauriClient';
 
 export const historyApi = {
-  getHistory: async (filters?: HistoryFilterParams): Promise<{ data: HistoryItem[]; total: number }> => {
+  getHistory: async (filters?: HistoryFilterParams): Promise<{ data: HistoryItem[]; total: number; userCounts?: HistoryUserCount[] }> => {
     const params = new URLSearchParams();
     if (filters?.page) params.set('page', String(filters.page));
     if (filters?.limit) params.set('limit', String(filters.limit));
@@ -16,7 +16,7 @@ export const historyApi = {
     if (filters?.branch_id) params.set('branch_id', filters.branch_id);
 
     const qs = params.toString();
-    return await httpFetch<{ data: HistoryItem[]; total: number }>(`/api/history${qs ? '?' + qs : ''}`);
+    return await httpFetch<{ data: HistoryItem[]; total: number; userCounts?: HistoryUserCount[] }>(`/api/history${qs ? '?' + qs : ''}`);
   },
 
   getStats: async (branchId?: string | null): Promise<HistoryStats> => {

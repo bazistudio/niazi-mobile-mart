@@ -1,10 +1,11 @@
 import { create } from 'zustand';
-import { HistoryItem, HistoryStats, HistoryFilterParams } from '../types/history.types';
+import { HistoryItem, HistoryStats, HistoryFilterParams, HistoryUserCount } from '../types/history.types';
 import { historyApi } from '../services/history.api';
 
 interface HistoryState {
   items: HistoryItem[];
   total: number;
+  userCounts: HistoryUserCount[];
   stats: HistoryStats | null;
   isLoading: boolean;
   isStatsLoading: boolean;
@@ -20,6 +21,7 @@ interface HistoryState {
 export const useHistoryStore = create<HistoryState>((set, get) => ({
   items: [],
   total: 0,
+  userCounts: [],
   stats: null,
   isLoading: false,
   isStatsLoading: false,
@@ -50,8 +52,8 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
     try {
       set({ isLoading: true, error: null });
       // filters.branch_id is included when set; the API layer forwards it as a query param.
-      const { data, total } = await historyApi.getHistory(get().filters);
-      set({ items: data, total, isLoading: false });
+      const { data, total, userCounts } = await historyApi.getHistory(get().filters);
+      set({ items: data, total, userCounts: userCounts ?? [], isLoading: false });
     } catch (error: any) {
       set({ error: error.message || 'Failed to fetch history', isLoading: false });
     }

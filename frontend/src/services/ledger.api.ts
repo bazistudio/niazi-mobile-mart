@@ -110,6 +110,7 @@ export interface RecordPaymentPayload {
   notes?: string;
   idempotencyKey?: string;
   branchId?: string | null;
+  accountId?: string | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -253,6 +254,7 @@ export const ledgerApi = {
       notes: payload.notes || null,
       reference_number: payload.idempotencyKey || null,
       branch_id: payload.branchId ?? null,
+      account_id: payload.accountId ?? null,
     };
 
     if (payload.partyType === 'CUSTOMER') {
@@ -306,6 +308,16 @@ export const ledgerApi = {
         notes:            payload.notes,
         reference_number: payload.reference_number ?? null,
       }
+    );
+  },
+
+  setSupplierOpeningBalance: async (
+    supplierId: string,
+    payload: { amount: number; balance_type: 'PAYABLE' | 'ADVANCE'; notes?: string | null; as_of_date?: string | null }
+  ): Promise<{ entry_id: string; supplier_id: string; opening_balance: number; new_balance: number }> => {
+    return httpClient.post(
+      `/api/v1/suppliers/${encodeURIComponent(supplierId)}/opening-balance`,
+      payload
     );
   },
 };

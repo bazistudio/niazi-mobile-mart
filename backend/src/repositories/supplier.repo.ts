@@ -37,11 +37,27 @@ export interface RecordSupplierPaymentDto {
   payment_method: string;      // CASH | BANK | EASYPAISA | JAZZCASH | …
   notes?: string | null;
   reference_number?: string | null;
+  account_id?: string | null;  // business_accounts.id for BANK/EASYPAISA/JAZZCASH
+  organization_id?: string | null;
 }
 
 export interface SupplierPaymentResult {
   payment_id: string;
   reference_number: string;
+  new_balance: number;
+}
+
+export interface SetSupplierOpeningBalanceDto {
+  amount: number;                          // positive whole PKR rupees
+  balance_type: 'PAYABLE' | 'ADVANCE';     // PAYABLE = shop owes supplier (debit); ADVANCE = supplier owes shop (credit)
+  notes?: string | null;
+  as_of_date?: string | null;
+}
+
+export interface SetSupplierOpeningBalanceResult {
+  entry_id: string;
+  supplier_id: string;
+  opening_balance: number;
   new_balance: number;
 }
 
@@ -157,7 +173,7 @@ export interface SupplierFilter {
   offset?: number | null;
 }
 
-export type SupplierLedgerEntryType = 'PURCHASE' | 'PAYMENT' | 'ADJUSTMENT';
+export type SupplierLedgerEntryType = 'PURCHASE' | 'PAYMENT' | 'ADJUSTMENT' | 'OPENING_BALANCE';
 
 export interface SupplierLedgerEntry {
   id: string;
@@ -823,6 +839,44 @@ export class SupplierRepo {
             now,
           ]
         );
+      } else if (dto.account_id && dto.account_id.trim() !== '') {
+        // Non-cash payment (BANK / EASYPAISA / JAZZCASH) — deduct from selected business_account
+        const acctRes = await client.query(
+          `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+          [dto.account_id.trim()]
+        );
+        if (!acctRes.rowCount || acctRes.rowCount === 0) {
+          throw new SupplierRepoError('Selected business account not found', 404);
+        }
+        const acct = acctRes.rows[0] as { id: string; organization_id: string; is_active: boolean };
+        if (!acct.is_active) {
+          throw new SupplierRepoError('Selected business account is inactive', 400);
+        }
+        if (dto.organization_id && acct.organization_id !== dto.organization_id) {
+          throw new SupplierRepoError('Selected business account belongs to a different organization', 403);
+        }
+        const acctBalRes = await client.query(
+          `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+           FROM account_ledger_entries WHERE account_id = $1`,
+          [acct.id]
+        );
+        const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) - dto.amount;
+        await client.query(
+          `INSERT INTO account_ledger_entries
+             (organization_id, account_id, branch_id, entry_type, direction,
+              amount, balance_after, reference_type, reference_number, description, performed_by)
+           VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'SUPPLIER_PAYMENT', $6, $7, $8)`,
+          [
+            acct.organization_id,
+            acct.id,
+            branchId ?? null,
+            dto.amount,
+            acctBalAfter,
+            receiptNumber,
+            description,
+            performedBy ?? null,
+          ]
+        );
       }
 
       await client.query('COMMIT');
@@ -843,8 +897,96 @@ export class SupplierRepo {
     }
   }
 
+  async setSupplierOpeningBalance(
+    supplierId: string,
+    dto: SetSupplierOpeningBalanceDto,
+    performedBy?: string | null
+  ): Promise<SetSupplierOpeningBalanceResult> {
+    const amount = Math.round(Number(dto.amount));
+    if (!amount || amount <= 0) {
+      throw new SupplierRepoError('Opening balance amount must be greater than zero', 400);
+    }
+    const balanceType = dto.balance_type === 'ADVANCE' ? 'ADVANCE' : 'PAYABLE';
+
+    const client: PoolClient = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const supplierRes = await client.query(
+        'SELECT id, name FROM suppliers WHERE id = $1 FOR UPDATE',
+        [supplierId]
+      );
+      if (supplierRes.rowCount === 0) {
+        throw new SupplierRepoError(`Supplier '${supplierId}' not found`, 404);
+      }
+
+      const existingOb = await client.query(
+        `SELECT id FROM supplier_ledger_entries WHERE supplier_id = $1 AND entry_type = 'OPENING_BALANCE' LIMIT 1`,
+        [supplierId]
+      );
+      if (existingOb.rowCount && existingOb.rowCount > 0) {
+        throw new SupplierRepoError('Opening balance has already been set for this supplier', 409);
+      }
+
+      const balResult = await client.query(
+        `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance
+         FROM supplier_ledger_entries WHERE supplier_id = $1`,
+        [supplierId]
+      );
+      const currentBalance = Number(balResult.rows[0]?.balance ?? 0);
+      const debit = balanceType === 'PAYABLE' ? amount : 0;
+      const credit = balanceType === 'ADVANCE' ? amount : 0;
+      const balanceAfter = currentBalance + debit - credit;
+
+      const entryId = uuidv4();
+      const createdAt = dto.as_of_date?.trim() ? new Date(dto.as_of_date).toISOString() : new Date().toISOString();
+      const description = dto.notes?.trim()
+        ? `Opening Balance (${balanceType}) — ${dto.notes.trim()}`
+        : `Opening Balance (${balanceType})`;
+
+      await client.query(
+        `INSERT INTO supplier_ledger_entries
+           (id, supplier_id, reference_id, reference_number, entry_type,
+            debit, credit, balance_after, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'OPENING_BALANCE', $5, $6, $7, $8, $9, $10)`,
+        [
+          entryId,
+          supplierId,
+          entryId,
+          'OPENING-BAL',
+          debit,
+          credit,
+          balanceAfter,
+          description,
+          performedBy ?? null,
+          createdAt,
+        ]
+      );
+
+      await client.query('COMMIT');
+
+      return {
+        entry_id: entryId,
+        supplier_id: supplierId,
+        opening_balance: balanceType === 'PAYABLE' ? amount : -amount,
+        new_balance: balanceAfter,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      if (err instanceof SupplierRepoError) throw err;
+      const pgCode = (err as { code?: string })?.code;
+      if (pgCode === '23505') {
+        throw new SupplierRepoError('Opening balance has already been set for this supplier', 409);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new SupplierRepoError(`Failed to set supplier opening balance: ${msg}`, 500);
+    } finally {
+      client.release();
+    }
+  }
+
   private validateEntryType(s: string): SupplierLedgerEntryType {
-    if (s === 'PURCHASE' || s === 'PAYMENT' || s === 'ADJUSTMENT') {
+    if (s === 'PURCHASE' || s === 'PAYMENT' || s === 'ADJUSTMENT' || s === 'OPENING_BALANCE') {
       return s;
     }
     return 'PURCHASE';
