@@ -1584,6 +1584,7 @@ export interface VoucherReturnRecord {
   organization_id: string;
   branch_id: string;
   voucher_id: string;
+  voucher_number?: string | null;
   return_type: VoucherReturnType;
   replacement_sale_id: string | null;
   replacement_voucher_id: string | null;
@@ -1621,6 +1622,7 @@ function mapVoucherReturnRow(row: Record<string, unknown>): VoucherReturnRecord 
     organization_id: String(row['organization_id']),
     branch_id: String(row['branch_id']),
     voucher_id: String(row['voucher_id']),
+    voucher_number: row['voucher_number'] ? String(row['voucher_number']) : null,
     return_type: String(row['return_type']) as VoucherReturnType,
     replacement_sale_id: row['replacement_sale_id'] ? String(row['replacement_sale_id']) : null,
     replacement_voucher_id: row['replacement_voucher_id'] ? String(row['replacement_voucher_id']) : null,
@@ -1713,6 +1715,7 @@ export interface ReturnVoucherParams {
   organization_id: string;
   branch_id: string;
   voucher_id: string;
+  voucher_number?: string | null;
   return_type: VoucherReturnType;
   returned_qty: number;
   refund_method: VoucherRefundMethod;
@@ -1937,17 +1940,33 @@ export async function listVoucherReturns(
 ): Promise<VoucherReturnRecord[]> {
   const params: unknown[] = [filter.organization_id];
   let idx = 2;
-  let where = 'WHERE organization_id = $1';
+  let where = 'WHERE vr.organization_id = $1';
   if (filter.branch_id) {
-    where += ` AND branch_id = $${idx++}`;
+    where += ` AND vr.branch_id = $${idx++}`;
     params.push(filter.branch_id);
   }
   if (filter.status) {
-    where += ` AND inventory_review_status = $${idx++}`;
+    where += ` AND vr.inventory_review_status = $${idx++}`;
     params.push(filter.status);
   }
   const res = await pool.query<Record<string, unknown>>(
-    `SELECT * FROM pos_voucher_returns ${where} ORDER BY created_at DESC LIMIT 200`,
+    `SELECT vr.*,
+            v.voucher_number,
+            COALESCE(pt.name, vr.spec_category) AS spec_category,
+            COALESCE(br.name, vr.spec_brand)    AS spec_brand,
+            COALESCE(co.name, vr.spec_company)  AS spec_company,
+            COALESCE(qu.name, vr.spec_quality)  AS spec_quality,
+            COALESCE(cl.name, vr.spec_color)    AS spec_color
+     FROM pos_voucher_returns vr
+     LEFT JOIN pos_direct_vouchers v ON v.id = vr.voucher_id
+     LEFT JOIN product_types pt ON pt.id = vr.spec_category
+     LEFT JOIN brands br        ON br.id = vr.spec_brand
+     LEFT JOIN companies co     ON co.id = vr.spec_company
+     LEFT JOIN qualities qu     ON qu.id = vr.spec_quality
+     LEFT JOIN colors cl        ON cl.id = vr.spec_color
+     ${where}
+     ORDER BY vr.created_at DESC
+     LIMIT 200`,
     params
   );
   return res.rows.map(mapVoucherReturnRow);
