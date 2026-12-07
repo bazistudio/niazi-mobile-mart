@@ -132,9 +132,9 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
   // Current product draft form (with 5 inventory specs)
   const catalogProducts = useInventoryStore((s) => s.products);
-  const catalogInventory = useInventoryStore((s) => s.inventory);
+  const catalogInventory = catalogProducts;
   const fetchProducts = useInventoryStore((s) => s.fetchProducts);
-  const fetchInventory = useInventoryStore((s) => s.fetchInventory);
+  const fetchInventory = fetchProducts;
   const [showProductSuggestions, setShowProductSuggestions] = useState(false);
 
   useEffect(() => {
@@ -544,7 +544,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
       upsertLocalSupplierInvoice({ ...localRecord, id: String(persistedId) });
       invalidateQueries.suppliers(queryClient, user);
       if (stage === 'RECEIVED_INVENTORY') {
-        invalidateQueries.inventory(queryClient, user);
+        queryClient.invalidateQueries({ queryKey: ['inventory'] });
       }
       queryClient.invalidateQueries({ queryKey: ['supplier-purchase-invoices'] });
       toast.success(
@@ -708,29 +708,28 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                   {showProductSuggestions && productSuggestions.length > 0 && (
                     <div className="absolute z-30 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg">
                       {productSuggestions.map((p) => {
-                        const catId = p.category_id || (p as any).type_id || '';
-                        const specParts = [
-                          resolveName(categoryOptions, catId),
-                          resolveName(brandOptions, p.brand_id || ''),
-                          resolveName(companyOptions, p.company_id || ''),
-                          resolveName(colorOptions, p.color_id || ''),
-                          resolveName(qualityOptions, p.quality_id || ''),
-                        ].filter(Boolean);
+                        const catId = p.categoryId || '';
+                        const bId = p.brandId || '';
+                        const coId = p.companyId || '';
+                        const clId = p.colorId || '';
+                        const qId = p.qualityId || '';
+                        const catName = resolveName(categoryOptions, catId);
+                        const bName = resolveName(brandOptions, bId);
+                        const coName = resolveName(companyOptions, coId);
+                        const clName = resolveName(colorOptions, clId);
+                        const qName = resolveName(qualityOptions, qId);
+                        const specParts = [catName, bName, coName, clName, qName].filter(Boolean);
                         const stockQty = stockByProductId.has(p.id)
                           ? stockByProductId.get(p.id)!
-                          : Number((p as any).stock_quantity ?? (p as any).current_stock ?? (p as any).quantity ?? 0);
+                          : Number(p.stock ?? 0);
                         return (
                           <button
                             key={p.id}
                             type="button"
                             onMouseDown={(e) => {
                               e.preventDefault();
-                              const pur = Number(p.purchase_price ?? 0);
-                              const sal = Number(p.sale_price ?? 0);
-                              const bId = p.brand_id || '';
-                              const coId = p.company_id || '';
-                              const clId = p.color_id || '';
-                              const qId = p.quality_id || '';
+                              const pur = Number(p.purchasePrice ?? 0);
+                              const sal = Number(p.price ?? 0);
                               // Auto-apply specs to form
                               setPurchasePrice(String(pur));
                               setSalePrice(String(sal));
@@ -749,10 +748,15 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                                   purchasePrice: pur,
                                   salePrice: sal,
                                   categoryId: catId,
+                                  categoryName: catName,
                                   brandId: bId,
+                                  brandName: bName,
                                   companyId: coId,
+                                  companyName: coName,
                                   colorId: clId,
+                                  colorName: clName,
                                   qualityId: qId,
+                                  qualityName: qName,
                                 },
                               ]);
                               setProductName('');

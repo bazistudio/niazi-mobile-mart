@@ -337,17 +337,19 @@ export const CartSummary: React.FC = () => {
         phone1: shopHeader?.phone || (activeShop as any)?.phone || '',
       };
       const authUser = useAuthStore.getState().user;
-      const creditDue = orderData.creditAmount ?? Math.max((orderData.totalAmount || 0) - (orderData.paidAmount ?? orderData.totalPaid ?? (orderData.totalAmount || 0)), 0);
-      const isCreditSale = creditDue > 0 || (orderData.paymentMethod || '').toUpperCase().includes('CREDIT');
+      const paidAmt = orderData.paidAmount ?? orderData.totalPaid ?? (orderData.totalAmount || 0);
+      const netLedgerDelta = (orderData.totalAmount || 0) - paidAmt;
       let prevBal: number | undefined = undefined;
       let currBal: number | undefined = undefined;
       if (targetCustomer && (typeof (targetCustomer as any).currentBalance === 'number' || orderData.customerBalanceAfter !== undefined)) {
         if (typeof orderData.customerBalanceAfter === 'number') {
-          currBal = orderData.customerBalanceAfter;
-          prevBal = currBal - (isCreditSale ? creditDue : 0);
+          const after = orderData.customerBalanceAfter;
+          currBal = after;
+          prevBal = after - netLedgerDelta;
         } else if (typeof (targetCustomer as any).currentBalance === 'number') {
-          prevBal = Number((targetCustomer as any).currentBalance);
-          currBal = prevBal + (isCreditSale ? creditDue : 0);
+          const before = Number((targetCustomer as any).currentBalance);
+          prevBal = before;
+          currBal = before + netLedgerDelta;
         }
       }
       const invoiceExtras = {
@@ -442,10 +444,11 @@ export const CartSummary: React.FC = () => {
         customerBalanceAfter: exchangeRes.customer_balance_after !== null && exchangeRes.customer_balance_after !== undefined ? Number(exchangeRes.customer_balance_after) : undefined,
       };
 
+      if (!settings) return;
       const html = formatExchangeReceipt(exchangeData, settings);
       openPreview({
         html,
-        documentType: 'ExchangeReceipt',
+        documentType: 'SaleInvoice',
         referenceId: exchangeData.invoiceNo,
         title: `Exchange Receipt - ${exchangeData.invoiceNo}`,
       });
@@ -454,7 +457,7 @@ export const CartSummary: React.FC = () => {
       console.error('Failed to trigger exchange receipt print:', printErr);
       // Fallback to order receipt if exchange print fails
       if (exchangeRes?.order) {
-        await triggerReceiptPrint(exchangeRes.order, targetCustomer);
+        await triggerReceiptPrint(exchangeRes.order, targetCustomer ?? null);
       }
     }
   };
@@ -650,17 +653,18 @@ export const CartSummary: React.FC = () => {
         if (shouldPrint) {
           // DEF-SALE-06: pass real customer and cashier to receipt
           const authUser = useAuthStore.getState().user;
-          const creditDue = mappedTransaction.remainingDue || 0;
-          const isCreditSale = creditDue > 0 || (orderData.paymentMethod || '').toUpperCase().includes('CREDIT');
+          const netLedgerDelta = (mappedTransaction.grandTotal || 0) - (mappedTransaction.totalPaid || 0);
           let prevBal: number | undefined = undefined;
           let currBal: number | undefined = undefined;
           if (targetCustomer && (typeof (targetCustomer as any).currentBalance === 'number' || orderData.customerBalanceAfter !== undefined)) {
             if (typeof orderData.customerBalanceAfter === 'number') {
-              currBal = orderData.customerBalanceAfter;
-              prevBal = currBal - (isCreditSale ? creditDue : 0);
+              const after = orderData.customerBalanceAfter;
+              currBal = after;
+              prevBal = after - netLedgerDelta;
             } else if (typeof (targetCustomer as any).currentBalance === 'number') {
-              prevBal = Number((targetCustomer as any).currentBalance);
-              currBal = prevBal + (isCreditSale ? creditDue : 0);
+              const before = Number((targetCustomer as any).currentBalance);
+              prevBal = before;
+              currBal = before + netLedgerDelta;
             }
           }
           const invoiceExtras = {

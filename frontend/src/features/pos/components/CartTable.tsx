@@ -163,13 +163,12 @@ export const CartTable = () => {
     return (
       <div
         key={key}
-        className={`flex items-center px-3 py-1.5 border-b last:border-b-0 transition-colors group ${
-          isReturnMode && isExhausted
-            ? 'border-border/30 bg-surface/50 opacity-50'
-            : isReturn
+        className={`flex items-center px-3 py-1.5 border-b last:border-b-0 transition-colors group ${isReturnMode && isExhausted
+          ? 'border-border/30 bg-surface/50 opacity-50'
+          : isReturn
             ? 'border-warning/20 bg-warning/5'
             : 'border-border hover:bg-surface-hover'
-        }`}
+          }`}
       >
         {/* 1. S.No / Checkbox in return mode */}
         <div className="w-12 text-xs font-bold text-text-muted flex items-center justify-start">
@@ -189,9 +188,8 @@ export const CartTable = () => {
         {/* 2. Product Name & Specifications */}
         <div className="flex-1 min-w-[140px] pr-2 flex flex-col justify-center">
           <p
-            className={`text-sm font-bold truncate flex items-center gap-1.5 ${
-              isReturn ? 'text-warning' : 'text-text-primary'
-            }`}
+            className={`text-sm font-bold truncate flex items-center gap-1.5 ${isReturn ? 'text-warning' : 'text-text-primary'
+              }`}
             title={item.productName}
           >
             {isReturn && <ArrowDownToLine className="h-3.5 w-3.5 shrink-0" />}
@@ -343,72 +341,71 @@ export const CartTable = () => {
             </div>
           ) : (
             <>
-              <div className={`flex items-center px-1.5 py-0.5 rounded border transition-all ${
-            !isReturn && item.costPrice > 0 && (localPrices[key] !== undefined ? (parseFloat(localPrices[key]) < item.costPrice) : (item.unitPrice < item.costPrice))
-              ? "bg-rose-50 dark:bg-rose-950/40 border-rose-500 ring-1 ring-rose-500/50"
-              : "bg-surface-hover border-border focus-within:border-primary focus-within:ring-1 focus-within:ring-primary/20"
-          }`}>
-            <span className="text-[10px] text-text-muted mr-1 font-bold">Rs</span>
-            <input
-              ref={(el) => { priceRefs.current[key] = el; }}
-              type="number"
-              value={localPrices[key] !== undefined ? localPrices[key] : item.unitPrice}
-              onChange={(e) => handlePriceChange(item.productId, e.target.value, isReturn)}
-              onBlur={() => handlePriceBlur(item.productId, isReturn)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  updateUnitPrice(item.productId, item.unitPrice + 50, isReturn);
-                } else if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  const targetPrice = item.unitPrice - 50;
-                  if (!isReturn && item.costPrice > 0 && targetPrice < item.costPrice) {
-                    import('react-hot-toast').then(m =>
-                      m.default.error(
-                        `Cannot decrease price below cost (Rs. ${item.costPrice.toLocaleString()}). Minimum allowed price is Rs. ${item.costPrice.toLocaleString()}.`,
-                        { duration: 3000, id: `min-price-${item.productId}` }
-                      )
-                    );
-                    return;
-                  }
-                  if (targetPrice >= 0) {
-                    updateUnitPrice(item.productId, targetPrice, isReturn);
-                  }
-                } else if (e.key === 'Tab' && !e.shiftKey) {
-                  e.preventDefault();
-                  // Focus back on POS Product Search
-                  const searchInput = document.getElementById('pos-product-search-input') as HTMLInputElement | null;
-                  if (searchInput) {
-                    searchInput.focus();
-                    searchInput.select();
-                  }
-                } else if (e.key === 'Tab' && e.shiftKey) {
-                  e.preventDefault();
-                  const qtyInput = qtyRefs.current[key];
-                  if (qtyInput) {
-                    qtyInput.focus();
-                    qtyInput.select();
-                  }
-                }
-              }}
-              aria-label={`Unit price for ${item.productName}`}
-              className="text-xs font-black w-16 text-right tabular-nums bg-transparent text-text-primary focus:outline-none no-spinners"
-              min="0"
-              step="1"
-            />
-          </div>
-          {/* Immediate Below-Cost Warning while typing/focused */}
-          {!isReturn && item.costPrice > 0 && (() => {
-            const effectiveVal = localPrices[key] !== undefined ? parseFloat(localPrices[key]) : item.unitPrice;
-            const isBelow = !isNaN(effectiveVal) && effectiveVal < item.costPrice;
-            if (!isBelow) return null;
-            const minAllowed = item.costPrice;
-            return (
-              <div className="text-[9px] text-rose-600 dark:text-rose-400 font-bold whitespace-nowrap mt-0.5 leading-tight flex items-center gap-0.5" title={`Product Cost: Rs. ${item.costPrice.toLocaleString()} | Minimum Sale Price: Rs. ${minAllowed.toLocaleString()}`}>
-                <span>Min Rs.{item.costPrice.toLocaleString()}</span>
+              <div className={`flex items-center px-1.5 py-0.5 rounded border transition-all ${!isReturn && item.costPrice > 0 && (localPrices[key] !== undefined ? (parseFloat(localPrices[key]) < item.costPrice) : (item.unitPrice < item.costPrice))
+                ? "bg-rose-50 dark:bg-rose-950/40 border-rose-500 ring-1 ring-rose-500/50"
+                : "bg-surface-hover border-border focus-within:border-primary focus-within:ring-1 focus-within:ring-primary/20"
+                }`}>
+                <span className="text-[10px] text-text-muted mr-1 font-bold">Rs</span>
+                <input
+                  ref={(el) => { priceRefs.current[key] = el; }}
+                  type="number"
+                  value={localPrices[key] !== undefined ? localPrices[key] : item.unitPrice}
+                  onChange={(e) => handlePriceChange(item.productId, e.target.value, isReturn)}
+                  onBlur={() => handlePriceBlur(item.productId, isReturn)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      updateUnitPrice(item.productId, item.unitPrice + 50, isReturn);
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      const targetPrice = item.unitPrice - 50;
+                      if (!isReturn && item.costPrice > 0 && targetPrice < item.costPrice) {
+                        import('react-hot-toast').then(m =>
+                          m.default.error(
+                            `Cannot decrease price below cost (Rs. ${item.costPrice.toLocaleString()}). Minimum allowed price is Rs. ${item.costPrice.toLocaleString()}.`,
+                            { duration: 3000, id: `min-price-${item.productId}` }
+                          )
+                        );
+                        return;
+                      }
+                      if (targetPrice >= 0) {
+                        updateUnitPrice(item.productId, targetPrice, isReturn);
+                      }
+                    } else if (e.key === 'Tab' && !e.shiftKey) {
+                      e.preventDefault();
+                      // Focus back on POS Product Search
+                      const searchInput = document.getElementById('pos-product-search-input') as HTMLInputElement | null;
+                      if (searchInput) {
+                        searchInput.focus();
+                        searchInput.select();
+                      }
+                    } else if (e.key === 'Tab' && e.shiftKey) {
+                      e.preventDefault();
+                      const qtyInput = qtyRefs.current[key];
+                      if (qtyInput) {
+                        qtyInput.focus();
+                        qtyInput.select();
+                      }
+                    }
+                  }}
+                  aria-label={`Unit price for ${item.productName}`}
+                  className="text-xs font-black w-16 text-right tabular-nums bg-transparent text-text-primary focus:outline-none no-spinners"
+                  min="0"
+                  step="1"
+                />
               </div>
-            );
-          })()}
+              {/* Immediate Below-Cost Warning while typing/focused */}
+              {!isReturn && item.costPrice > 0 && (() => {
+                const effectiveVal = localPrices[key] !== undefined ? parseFloat(localPrices[key]) : item.unitPrice;
+                const isBelow = !isNaN(effectiveVal) && effectiveVal < item.costPrice;
+                if (!isBelow) return null;
+                const minAllowed = item.costPrice;
+                return (
+                  <div className="text-[9px] text-rose-600 dark:text-rose-400 font-bold whitespace-nowrap mt-0.5 leading-tight flex items-center gap-0.5" title={`Product Cost: Rs. ${item.costPrice.toLocaleString()} | Minimum Sale Price: Rs. ${minAllowed.toLocaleString()}`}>
+                    <span>Min Rs.{item.costPrice.toLocaleString()}</span>
+                  </div>
+                );
+              })()}
             </>
           )}
         </div>
@@ -424,8 +421,8 @@ export const CartTable = () => {
             {isExhausted
               ? <span className="text-text-muted text-[10px] font-medium">Fully Returned</span>
               : !isSelected
-              ? <span>-Rs 0</span>
-              : <>-Rs {(item.unitPrice * (returnLine?.returnQty ?? item.quantity)).toLocaleString()}</>}
+                ? <span>-Rs 0</span>
+                : <>-Rs {(item.unitPrice * (returnLine?.returnQty ?? item.quantity)).toLocaleString()}</>}
           </div>
         ) : (
           <div className="w-28 text-right text-xs font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
@@ -542,7 +539,8 @@ export const CartTable = () => {
         </div>
       )}
 
-      <style dangerouslySetInnerHTML={{__html: `
+      <style dangerouslySetInnerHTML={{
+        __html: `
         .no-spinners::-webkit-inner-spin-button,
         .no-spinners::-webkit-outer-spin-button {
           -webkit-appearance: none;
