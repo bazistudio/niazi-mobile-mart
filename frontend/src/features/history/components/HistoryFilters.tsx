@@ -1,7 +1,7 @@
 import React, { useState, useRef, useCallback } from 'react';
 import { useHistoryStore } from '../store/history.store';
 import { Search, Filter, Calendar, X, RotateCcw } from 'lucide-react';
-import { startOfWeek, startOfMonth } from 'date-fns';
+import { subDays, startOfMonth } from 'date-fns';
 
 type DatePreset = 'today' | 'week' | 'month' | 'all' | 'custom';
 
@@ -45,7 +45,7 @@ export const HistoryFilters: React.FC = () => {
       setFilters(localDayToUtcBounds(now));
     } else if (preset === 'week') {
       setCustomDate('');
-      const start = startOfWeek(now, { weekStartsOn: 1 });
+      const start = subDays(now, 6);
       const { startDate } = localDayToUtcBounds(start);
       const { endDate }   = localDayToUtcBounds(now);
       setFilters({ startDate, endDate });

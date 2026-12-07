@@ -83,11 +83,11 @@ export const HistoryTable: React.FC = () => {
             <thead className="bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400">
               <tr>
                 <th className="px-4 py-4 font-semibold">Date</th>
-                <th className="px-4 py-4 font-semibold">Type</th>
+                <th className="px-4 py-4 font-semibold">User</th>
                 <th className="px-4 py-4 font-semibold">Reference</th>
                 <th className="px-4 py-4 font-semibold">Party</th>
+                <th className="px-4 py-4 font-semibold">Type</th>
                 <th className="px-4 py-4 font-semibold">Product</th>
-                <th className="px-4 py-4 font-semibold">User</th>
                 <th className="px-4 py-4 font-semibold text-right">Amount</th>
                 <th className="px-4 py-4 font-semibold text-center">Status</th>
                 <th className="px-4 py-4 font-semibold text-center">Source</th>
@@ -103,7 +103,11 @@ export const HistoryTable: React.FC = () => {
                       {new Date(item.createdAt).toLocaleDateString()}
                       <div className="text-xs text-gray-400">{new Date(item.createdAt).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</div>
                     </td>
-                    <td className="px-4 py-4 whitespace-nowrap">{getTypeBadge(item.type)}</td>
+                    <td className="px-4 py-4 whitespace-nowrap">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
+                        {item.createdBy?.name || 'System'}
+                      </span>
+                    </td>
                     <td className="px-4 py-4 whitespace-nowrap font-medium text-gray-900 dark:text-white">{item.referenceId}</td>
                     <td className="px-4 py-4 whitespace-nowrap">
                       {item.party.id && (item.party.type === 'customer' || item.party.type === 'supplier') ? (
@@ -118,6 +122,7 @@ export const HistoryTable: React.FC = () => {
                       )}
                       {item.party.type && <div className="text-xs text-gray-500 capitalize">{item.party.type}</div>}
                     </td>
+                    <td className="px-4 py-4 whitespace-nowrap">{getTypeBadge(item.type)}</td>
                     <td className="px-4 py-4 whitespace-nowrap">
                       {isMultiProduct ? (
                         <span
@@ -133,11 +138,6 @@ export const HistoryTable: React.FC = () => {
                       ) : (
                         <span className="text-gray-400">—</span>
                       )}
-                    </td>
-                    <td className="px-4 py-4 whitespace-nowrap">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
-                        {item.createdBy?.name || 'System'}
-                      </span>
                     </td>
                     <td className="px-4 py-4 whitespace-nowrap text-right font-bold text-gray-900 dark:text-white">
                       Rs {item.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
