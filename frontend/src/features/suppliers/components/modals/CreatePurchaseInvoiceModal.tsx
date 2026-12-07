@@ -132,9 +132,9 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
   // Current product draft form (with 5 inventory specs)
   const catalogProducts = useInventoryStore((s) => s.products);
-  const catalogInventory = useInventoryStore((s) => s.inventory);
+  const catalogInventory = catalogProducts;
   const fetchProducts = useInventoryStore((s) => s.fetchProducts);
-  const fetchInventory = useInventoryStore((s) => s.fetchInventory);
+  const fetchInventory = fetchProducts;
   const [showProductSuggestions, setShowProductSuggestions] = useState(false);
 
   useEffect(() => {
@@ -190,7 +190,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   useEffect(() => {
     if (isOpen) {
       if (editingInvoice) {
-        setSupplierId(editingInvoice.supplier_id || defaultSupplierId || (suppliers[0]?.id ?? ''));
+        setSupplierId(editingInvoice.supplier_id || defaultSupplierId || '');
         setInvoiceNumber(editingInvoice.supplier_invoice_number || '');
         setInvoiceDate(editingInvoice.invoice_date || new Date().toISOString().slice(0, 10));
         setPaymentMethod(editingInvoice.payment_method || 'CREDIT');
@@ -199,7 +199,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         setItems(Array.isArray(editingInvoice.items) ? editingInvoice.items : []);
         resetProductDraft();
       } else {
-        setSupplierId(defaultSupplierId || (suppliers[0]?.id ?? ''));
+        setSupplierId(defaultSupplierId || '');
         setInvoiceNumber('');
         setInvoiceDate(new Date().toISOString().slice(0, 10));
         setPaymentMethod('CREDIT');
@@ -480,10 +480,6 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   };
 
   const handleSaveWithStage = async (stage: SupplierInvoiceStage) => {
-    if (!supplierId) {
-      toast.error('Please select a supplier.');
-      return;
-    }
     if (items.length === 0) {
       toast.error('Please add at least one product to the invoice list on the right.');
       return;
@@ -492,8 +488,8 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     setIsSubmitting(true);
     const localRecord: SupplierPurchaseInvoiceRecord = {
       id: editingInvoice?.id || `pinv-${Date.now()}`,
-      supplier_id: supplierId,
-      supplier_name: selectedSupplier?.name || '',
+      supplier_id: supplierId || '',
+      supplier_name: selectedSupplier?.name || 'Direct / No Supplier',
       supplier_invoice_number: invoiceNumber.trim() || `INV-${Date.now().toString().slice(-6)}`,
       invoice_date: invoiceDate,
       invoice_stage: stage,
@@ -509,7 +505,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     try {
       const payload = {
         id: editingInvoice?.id || undefined,
-        supplier_id: supplierId,
+        supplier_id: supplierId || null,
         supplier_invoice_number: localRecord.supplier_invoice_number,
         invoice_date: invoiceDate,
         invoice_stage: stage,
@@ -544,7 +540,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
       upsertLocalSupplierInvoice({ ...localRecord, id: String(persistedId) });
       invalidateQueries.suppliers(queryClient, user);
       if (stage === 'RECEIVED_INVENTORY') {
-        invalidateQueries.inventory(queryClient, user);
+        queryClient.invalidateQueries({ queryKey: ['inventory'] });
       }
       queryClient.invalidateQueries({ queryKey: ['supplier-purchase-invoices'] });
       toast.success(
@@ -618,11 +614,10 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
               <select
                 value={supplierId}
                 onChange={(e) => setSupplierId(e.target.value)}
-                required
                 aria-label="Supplier"
                 className="block w-full pl-8 pr-2.5 py-1.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#006970]"
               >
-                <option value="">Select Supplier *</option>
+                <option value="">Select Supplier (Optional)</option>
                 {suppliers.map((s: any) => (
                   <option key={s.id} value={s.id}>
                     {s.name}{s.companyName ? ` — ${s.companyName}` : ''}
@@ -708,29 +703,28 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                   {showProductSuggestions && productSuggestions.length > 0 && (
                     <div className="absolute z-30 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg">
                       {productSuggestions.map((p) => {
-                        const catId = p.category_id || (p as any).type_id || '';
-                        const specParts = [
-                          resolveName(categoryOptions, catId),
-                          resolveName(brandOptions, p.brand_id || ''),
-                          resolveName(companyOptions, p.company_id || ''),
-                          resolveName(colorOptions, p.color_id || ''),
-                          resolveName(qualityOptions, p.quality_id || ''),
-                        ].filter(Boolean);
+                        const catId = p.categoryId || '';
+                        const bId = p.brandId || '';
+                        const coId = p.companyId || '';
+                        const clId = p.colorId || '';
+                        const qId = p.qualityId || '';
+                        const catName = resolveName(categoryOptions, catId);
+                        const bName = resolveName(brandOptions, bId);
+                        const coName = resolveName(companyOptions, coId);
+                        const clName = resolveName(colorOptions, clId);
+                        const qName = resolveName(qualityOptions, qId);
+                        const specParts = [catName, bName, coName, clName, qName].filter(Boolean);
                         const stockQty = stockByProductId.has(p.id)
                           ? stockByProductId.get(p.id)!
-                          : Number((p as any).stock_quantity ?? (p as any).current_stock ?? (p as any).quantity ?? 0);
+                          : Number(p.stock ?? 0);
                         return (
                           <button
                             key={p.id}
                             type="button"
                             onMouseDown={(e) => {
                               e.preventDefault();
-                              const pur = Number(p.purchase_price ?? 0);
-                              const sal = Number(p.sale_price ?? 0);
-                              const bId = p.brand_id || '';
-                              const coId = p.company_id || '';
-                              const clId = p.color_id || '';
-                              const qId = p.quality_id || '';
+                              const pur = Number(p.purchasePrice ?? 0);
+                              const sal = Number(p.price ?? 0);
                               // Auto-apply specs to form
                               setPurchasePrice(String(pur));
                               setSalePrice(String(sal));
@@ -749,10 +743,15 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                                   purchasePrice: pur,
                                   salePrice: sal,
                                   categoryId: catId,
+                                  categoryName: catName,
                                   brandId: bId,
+                                  brandName: bName,
                                   companyId: coId,
+                                  companyName: coName,
                                   colorId: clId,
+                                  colorName: clName,
                                   qualityId: qId,
+                                  qualityName: qName,
                                 },
                               ]);
                               setProductName('');

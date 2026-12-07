@@ -226,20 +226,30 @@ export function buildSupplierRouter(pool: Pool): Router {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amount must be a positive number' });
       return;
     }
-    if (!body['payment_method'] || typeof body['payment_method'] !== 'string') {
+    const rawPm = typeof body['payment_method'] === 'string' ? String(body['payment_method']).trim().toUpperCase() : '';
+    const rawMethod = typeof body['method'] === 'string' ? String(body['method']).trim().toUpperCase() : '';
+    if (rawPm && rawMethod && rawPm !== rawMethod) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Conflicting payment_method and method values' });
+      return;
+    }
+    const resolvedPaymentMethod = rawPm || rawMethod;
+    if (!resolvedPaymentMethod) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'payment_method is required' });
       return;
     }
+    body['payment_method'] = resolvedPaymentMethod;
+
+    const identity = req.identity;
+    const performedBy = identity?.user_id ?? null;
 
     const dto: RecordSupplierPaymentDto = {
       amount: Math.round(Number(body['amount'])),
       payment_method: String(body['payment_method']).toUpperCase(),
       notes: body['notes'] !== undefined ? (body['notes'] as string | null) : null,
       reference_number: body['reference_number'] !== undefined ? (body['reference_number'] as string | null) : null,
+      account_id: typeof body['account_id'] === 'string' && body['account_id'].trim() ? body['account_id'].trim() : null,
+      organization_id: identity?.organization_id ?? null,
     };
-
-    const identity = req.identity;
-    const performedBy = identity?.user_id ?? null;
 
     // Resolve branch: Org Admin can target a specified branch (validated with canAccessBranch);
     // Non-org-admin is locked to identity.branch_id.
@@ -268,6 +278,44 @@ export function buildSupplierRouter(pool: Pool): Router {
       res.status(201).json(result);
     } catch (err: unknown) {
       handleError(res, err, 'record_supplier_payment');
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // POST /:id/opening-balance — Set supplier opening balance (Org Admin only)
+  // -------------------------------------------------------------------------
+  router.post('/:id/opening-balance', async (req: Request, res: Response): Promise<void> => {
+    if (!requireSuppliersPermission(req, res)) return;
+    const identity = req.identity;
+    if (!identity || !isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only organization administrators can set supplier opening balances' });
+      return;
+    }
+
+    const { id } = req.params as { id: string };
+    const body = req.body as Record<string, unknown>;
+    const amount = Math.round(Number(body['amount']));
+    if (!amount || amount <= 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amount must be a positive number' });
+      return;
+    }
+    const rawType = String(body['balance_type'] || 'PAYABLE').toUpperCase();
+    const balance_type: 'PAYABLE' | 'ADVANCE' = rawType === 'ADVANCE' ? 'ADVANCE' : 'PAYABLE';
+
+    try {
+      const result = await service.setOpeningBalance(
+        id,
+        {
+          amount,
+          balance_type,
+          notes: typeof body['notes'] === 'string' ? body['notes'] : null,
+          as_of_date: typeof body['as_of_date'] === 'string' ? body['as_of_date'] : null,
+        },
+        identity.user_id
+      );
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      handleError(res, err, 'set_supplier_opening_balance');
     }
   });
 

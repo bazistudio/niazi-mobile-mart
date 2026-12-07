@@ -99,7 +99,7 @@ export function buildLiveAnalyticsViewData(params: BuildLiveAnalyticsParams): An
   const returnedRev = Number(ov?.returned_revenue ?? profitSummary?.returns ?? rawReturnsFromReturns);
   const rawNetFromSales = Math.max(0, rawGrossFromSales - returnedRev);
   const netSales = Number(ov?.net_sales ?? profitSummary?.netSales ?? rawNetFromSales);
-  const grossSales = Number(ov?.gross_sales ?? (netSales + returnedRev) ?? rawGrossFromSales);
+  const grossSales = Number(ov?.gross_sales ?? (netSales + returnedRev));
   const cogs = Number(ov?.total_cogs ?? profitSummary?.cogs ?? 0);
   const grossProfit = Number(ov?.gross_profit ?? profitSummary?.grossProfit ?? (netSales - cogs));
   const totalExpenses = Number(expenseSummary?.total_amount ?? 0);

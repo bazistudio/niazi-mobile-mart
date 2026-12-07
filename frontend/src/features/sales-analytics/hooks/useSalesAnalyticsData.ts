@@ -18,7 +18,7 @@ import { purchaseApi } from '@/services/purchase.api';
 import { expensesApi } from '@/services/expenses.api';
 import { accountsApi } from '@/services/accounts.api';
 import { salesAnalyticsApi } from '@/features/sales-analytics/services/salesAnalytics.api';
-import type { SaFullReport } from '@/features/sales-analytics/services/salesAnalytics.api';
+import type { SaFullReport, SaProductRow } from '@/features/sales-analytics/services/salesAnalytics.api';
 import type { DashboardDateRange } from '@/features/organization/utils/dashboardDates';
 
 // ── Types ─────────────────────────────────────────────────────────────────────

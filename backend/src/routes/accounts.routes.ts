@@ -12,6 +12,7 @@ import { Pool } from 'pg';
 
 import {
   buildAuthMiddleware,
+  authorizePermission,
   isOrgAdmin,
   RequestIdentity,
   NIAZI_ORGANIZATION_ID,
@@ -54,6 +55,50 @@ export function buildAccountsRouter(pool: Pool): Router {
   const router = express.Router();
 
   router.use(buildAuthMiddleware(pool));
+
+  // ── GET /api/accounts/selectable ──────────────────────────────────────────
+  // Read-only active business accounts list for authorized branch/payment staff.
+  // Masks account numbers and omits balances/IBANs; enforces org ownership from JWT.
+  router.get('/selectable', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const canPay =
+      !authorizePermission(identity, 'pos', null) ||
+      !authorizePermission(identity, 'customers', null) ||
+      !authorizePermission(identity, 'suppliers', null);
+
+    if (!canPay) {
+      res.status(403).json({
+        error: 'Access denied: Payment permission is required to view selectable accounts.',
+      });
+      return;
+    }
+
+    if (!isOrgAdmin(identity) && !identity.branch_id) {
+      res.status(403).json({
+        error: 'Access denied: No branch assigned to your account.',
+      });
+      return;
+    }
+
+    try {
+      const orgId = identity.organization_id || NIAZI_ORGANIZATION_ID;
+      const allAccounts = await listAccounts(pool, orgId);
+      const selectable = allAccounts
+        .filter((a) => a.is_active)
+        .map((a) => ({
+          id: a.id,
+          name: a.name,
+          account_type: a.account_type,
+          account_holder_name: a.account_holder_name,
+          account_number_masked: a.account_number_masked,
+          bank_name: a.bank_name,
+          currency: a.currency,
+        }));
+      res.status(200).json({ accounts: selectable });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
 
   // ── GET /api/accounts ──────────────────────────────────────────────────────
   // List all organization business accounts.

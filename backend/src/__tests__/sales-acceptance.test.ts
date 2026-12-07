@@ -312,7 +312,7 @@ describe('Sales Acceptance Suite — Niazi Mobile Mart v1.3.36', () => {
   // -------------------------------------------------------------------------
   // S03 — Partial payment
   // -------------------------------------------------------------------------
-  test('S03 — Partial payment: PARTIALLY_PAID, net credit only debited to ledger', async () => {
+  test('S03 — Partial payment: PARTIALLY_PAID, gross SALE debit + PAYMENT credit posted to ledger', async () => {
     await withRollback(async (client) => {
       await ensureFixtures(client);
 
@@ -326,14 +326,22 @@ describe('Sales Acceptance Suite — Niazi Mobile Mart v1.3.36', () => {
       assertNear(Number(result.sale.paid_amount), 500,  'paid_amount');
       assertNear(result.credit_amount,           1500,  'credit outstanding');
 
-      // Net credit convention: ledger debit = outstanding only (not gross total)
-      const { rows: ledger } = await client.query<{ debit: string }>(
-        `SELECT debit FROM customer_ledger_entries
-         WHERE customer_id=$1 AND reference_id=$2`,
+      // Gross double-entry convention: SALE debit = gross total (2000), PAYMENT credit = paid (500), net = +1500
+      const { rows: ledger } = await client.query<{ entry_type: string; debit: string; credit: string }>(
+        `SELECT entry_type, debit, credit FROM customer_ledger_entries
+         WHERE customer_id=$1 AND reference_id=$2
+         ORDER BY created_at ASC, id ASC`,
         [CUST_1, result.sale.id],
       );
-      assert.equal(ledger.length, 1, 'one ledger entry');
-      assertNear(Number(ledger[0]!.debit), 1500, 'ledger debit = net outstanding');
+      assert.equal(ledger.length, 2, 'two ledger entries (SALE + PAYMENT)');
+      const saleRow = ledger.find((r) => r.entry_type === 'SALE');
+      const paymentRow = ledger.find((r) => r.entry_type === 'PAYMENT');
+      assert.ok(saleRow, 'SALE ledger entry present');
+      assert.ok(paymentRow, 'PAYMENT ledger entry present');
+      assertNear(Number(saleRow!.debit), 2000, 'SALE ledger debit = gross total');
+      assertNear(Number(paymentRow!.credit), 500, 'PAYMENT ledger credit = paid amount');
+      const netDelta = ledger.reduce((sum, r) => sum + Number(r.debit) - Number(r.credit), 0);
+      assertNear(netDelta, 1500, 'net ledger delta = unpaid outstanding');
     });
   });
 
@@ -808,9 +816,17 @@ describe('Sales Acceptance Suite — Niazi Mobile Mart v1.3.36', () => {
     await withRollback(async (client) => {
       await ensureFixtures(client);
 
+      const epAcctRes = await client.query<{ id: string }>(
+        `INSERT INTO business_accounts (organization_id, name, account_type, account_holder_name, account_number, opening_balance, currency, is_active, created_by)
+         VALUES ($1, 'S15 EasyPaisa', 'EASYPAISA', 'NMM Test', '0345-S15-0001', 0, 'PKR', true, $2)
+         RETURNING id`,
+        [ORG_ID, USER_A],
+      );
+      const epAccountId = epAcctRes.rows[0]!.id;
+
       const result = await saleTx(client, {
         items:    [{ product_id: PROD_Y, quantity: 1 }],
-        payments: [{ method: 'EASYPAISA', amount: 100 }],
+        payments: [{ method: 'EASYPAISA', amount: 100, account_id: epAccountId }],
       });
 
       assert.equal(result.sale.payment_status, 'PAID', 'payment_status');

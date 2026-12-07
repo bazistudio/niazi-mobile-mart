@@ -28,6 +28,8 @@ export interface LedgerStatementEntry {
   branch_id?: string | null;
   branch_name?: string | null;
   branch_code?: string | null;
+  product_summary?: string | null;
+  sale_total?: number | null;
 }
 
 export interface CustomerStatementDto {
@@ -69,6 +71,8 @@ export interface LedgerTimelineEntry {
   branch_id?: string | null;
   branch_name?: string | null;
   branch_code?: string | null;
+  product_summary?: string | null;
+  sale_total?: number | null;
 }
 
 export interface PartyLedgerResponse {
@@ -110,6 +114,7 @@ export interface RecordPaymentPayload {
   notes?: string;
   idempotencyKey?: string;
   branchId?: string | null;
+  accountId?: string | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -159,24 +164,50 @@ function mapCustomerEntry(entry: LedgerStatementEntry): LedgerTimelineEntry {
     branch_id: entry.branch_id ?? null,
     branch_name: entry.branch_name ?? null,
     branch_code: entry.branch_code ?? null,
+    product_summary: entry.product_summary ?? null,
+    sale_total: entry.sale_total ?? null,
   };
 }
 
 function mapSupplierEntry(entry: LedgerStatementEntry): LedgerTimelineEntry {
   const isPayment = entry.entry_type === 'PAYMENT';
+  const isOpeningBalance = entry.entry_type === 'OPENING_BALANCE';
+
+  let type: LedgerTimelineEntry['type'];
+  let amount: number;
+  let debitAccount: string;
+  let creditAccount: string;
+
+  if (isOpeningBalance) {
+    type = 'opening_balance';
+    amount = entry.debit || entry.credit;
+    debitAccount = entry.debit > 0 ? 'payable' : 'advance';
+    creditAccount = entry.debit > 0 ? 'opening_equity' : 'payable';
+  } else if (isPayment) {
+    type = 'payment';
+    amount = entry.credit || entry.debit;
+    debitAccount = 'payable';
+    creditAccount = 'cash';
+  } else {
+    type = 'supplier_invoice';
+    amount = entry.debit || entry.credit;
+    debitAccount = 'purchases';
+    creditAccount = 'payable';
+  }
+
   return {
     id: entry.id,
     transactionId: entry.reference_number || entry.id,
-    type: isPayment ? 'payment' : 'supplier_invoice',
-    amount: isPayment ? entry.debit : entry.credit,
+    type,
+    amount,
     runningBalance: entry.balance,
     timestamp: new Date(entry.date).getTime() || Date.now(),
     description: entry.description,
     entry_type: entry.entry_type,
     debit: entry.debit,
     credit: entry.credit,
-    debitAccount: isPayment ? 'payable' : 'purchases',
-    creditAccount: isPayment ? 'cash' : 'payable',
+    debitAccount,
+    creditAccount,
   };
 }
 
@@ -253,6 +284,7 @@ export const ledgerApi = {
       notes: payload.notes || null,
       reference_number: payload.idempotencyKey || null,
       branch_id: payload.branchId ?? null,
+      account_id: payload.accountId ?? null,
     };
 
     if (payload.partyType === 'CUSTOMER') {
@@ -306,6 +338,16 @@ export const ledgerApi = {
         notes:            payload.notes,
         reference_number: payload.reference_number ?? null,
       }
+    );
+  },
+
+  setSupplierOpeningBalance: async (
+    supplierId: string,
+    payload: { amount: number; balance_type: 'PAYABLE' | 'ADVANCE'; notes?: string | null; as_of_date?: string | null }
+  ): Promise<{ entry_id: string; supplier_id: string; opening_balance: number; new_balance: number }> => {
+    return httpClient.post(
+      `/api/v1/suppliers/${encodeURIComponent(supplierId)}/opening-balance`,
+      payload
     );
   },
 };

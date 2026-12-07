@@ -175,6 +175,8 @@ export interface CustomerStatementRowDto {
   branch_id?: string | null;
   branch_name?: string | null;
   branch_code?: string | null;
+  product_summary?: string | null;
+  sale_total?: number | null;
 }
 
 export interface CustomerStatementDto {
@@ -816,24 +818,35 @@ export async function getCustomerStatement(
   let branchFilterSql = '';
   if (branchId && branchId.trim()) {
     queryParams.push(branchId.trim());
-    // GAP-01: include sr.branch_id in branch filter so RETURN entries are correctly scoped
-    branchFilterSql = ` AND COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id) = $2`;
+    // GAP-01: include v.branch_id (vouchers), sr.branch_id (returns), and always include OPENING_BALANCE
+    branchFilterSql = ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id) = $2)`;
   }
 
   const result = await pool.query(
     `SELECT cle.id, cle.created_at AS date, cle.reference_id, cle.reference_number, cle.description, cle.entry_type,
             cle.debit, cle.credit, cle.balance_after AS balance,
-            COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id) AS branch_id,
+            COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id) AS branch_id,
             b.name AS branch_name,
-            b.code AS branch_code
+            b.code AS branch_code,
+            COALESCE(si_agg.product_summary, v.product_name) AS product_summary,
+            COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total
      FROM customer_ledger_entries cle
      LEFT JOIN sales s ON s.id = cle.reference_id OR s.invoice_number = cle.reference_number
+     LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR v.voucher_number = cle.reference_number
+     LEFT JOIN LATERAL (
+       SELECT CASE
+                WHEN COUNT(*) > 1 THEN 'Multi Product'
+                ELSE MIN(sl.product_name_snapshot)
+              END AS product_summary
+       FROM sale_lines sl
+       WHERE sl.sale_id = s.id
+     ) si_agg ON s.id IS NOT NULL
      LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id OR cm.reference_number = cle.reference_number
      LEFT JOIN sales_returns sr ON sr.id = cle.reference_id
      LEFT JOIN users u ON u.id = cle.performed_by
-     LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id)
+     LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id)
      WHERE cle.customer_id = $1${branchFilterSql}
-     ORDER BY cle.created_at ASC, cle.id ASC`,
+     ORDER BY CASE WHEN cle.entry_type = 'OPENING_BALANCE' THEN 0 ELSE 1 END ASC, cle.created_at ASC, cle.id ASC`,
     queryParams
   );
 
@@ -851,6 +864,8 @@ export async function getCustomerStatement(
       branch_id: (row['branch_id'] as string | null) ?? null,
       branch_name: (row['branch_name'] as string | null) ?? null,
       branch_code: (row['branch_code'] as string | null) ?? null,
+      product_summary: (row['product_summary'] as string | null) ?? null,
+      sale_total: row['sale_total'] != null ? Number(row['sale_total']) : null,
     })
   );
 
@@ -971,6 +986,8 @@ export interface RecordCustomerPaymentDto {
   payment_method: string;      // CASH | BANK | EASYPAISA | JAZZCASH | …
   notes?: string | null;
   reference_number?: string | null; // external / idempotency key
+  account_id?: string | null;  // business_accounts.id required for BANK/EASYPAISA/JAZZCASH
+  organization_id?: string | null;
 }
 
 export interface CustomerPaymentResult {
@@ -1109,6 +1126,56 @@ export async function recordCustomerPayment(
           `Customer payment: ${customerName} - ${receiptNumber}`,
           performedBy ?? null,
           now,
+        ]
+      );
+    } else if (
+      paymentMethod === 'BANK' ||
+      paymentMethod === 'BANK_TRANSFER' ||
+      paymentMethod === 'EASYPAISA' ||
+      paymentMethod === 'JAZZCASH'
+    ) {
+      // Digital receipt — require valid active business_account and credit account_ledger_entries atomically
+      const acctId = dto.account_id?.trim();
+      if (!acctId) {
+        throw new CustomerRepoError(
+          `A valid business account (account_id) is required for ${paymentMethod} customer receipts.`,
+          400
+        );
+      }
+      const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+        `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+        [acctId]
+      );
+      if (!acctRes.rowCount || acctRes.rowCount === 0) {
+        throw new CustomerRepoError('Selected business account not found', 404);
+      }
+      const acct = acctRes.rows[0];
+      if (!acct.is_active) {
+        throw new CustomerRepoError('Selected business account is inactive', 400);
+      }
+      if (dto.organization_id && acct.organization_id !== dto.organization_id) {
+        throw new CustomerRepoError('Selected business account belongs to a different organization', 403);
+      }
+      const acctBalRes = await client.query<{ balance: string }>(
+        `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+         FROM account_ledger_entries WHERE account_id = $1`,
+        [acct.id]
+      );
+      const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) + dto.amount;
+      await client.query(
+        `INSERT INTO account_ledger_entries
+           (organization_id, account_id, branch_id, entry_type, direction,
+            amount, balance_after, reference_type, reference_number, description, performed_by)
+         VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'CUSTOMER_PAYMENT', $6, $7, $8)`,
+        [
+          acct.organization_id,
+          acct.id,
+          branchId ?? null,
+          dto.amount,
+          acctBalAfter,
+          receiptNumber,
+          `Customer receipt: ${customerName} (${paymentMethod}) - ${receiptNumber}`,
+          performedBy ?? null,
         ]
       );
     }

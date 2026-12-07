@@ -128,14 +128,104 @@ export const HistoryRowActions: React.FC<Props> = ({ item }) => {
         toast.error('Failed to load sale details for printing. Please try again.');
         return;
       }
-      const hasMobileLines = orderSource.items && orderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
+
+      // Enrich with customer identity and ledger balance snapshot so History reprint matches Customer Ledger reprint
+      let prevBal: number | undefined = typeof item.previousBalance === 'number' ? item.previousBalance : orderSource.previousBalance;
+      let currBal: number | undefined = typeof item.currentBalance === 'number' ? item.currentBalance : orderSource.currentBalance;
+      const customerId = item.party?.id || orderSource.customerId || orderSource.customer?.id;
+      if (customerId && typeof prevBal !== 'number') {
+        try {
+          const ledgerRes = await ledgerApi.getPartyLedger(customerId, 'CUSTOMER');
+          if (ledgerRes?.data?.timeline) {
+            const refMatches = ledgerRes.data.timeline.filter((t: any) =>
+              t.id === item.id ||
+              t.transactionId === item.referenceId ||
+              t.reference_id === item.id
+            );
+            if (refMatches.length > 0) {
+              const latest = refMatches[0];
+              currBal = Number(latest.runningBalance ?? 0);
+              const netDelta = refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0);
+              prevBal = currBal - netDelta;
+            }
+          }
+        } catch {
+          // non-fatal: still print with customer name
+        }
+      }
+
+      const resolvedCustomerName =
+        (item.party?.name && !/^walk-in/i.test(item.party.name.trim()) ? item.party.name.trim() : null) ||
+        (orderSource.customer?.name && !/^walk-in/i.test(String(orderSource.customer.name).trim()) ? orderSource.customer.name : null) ||
+        (orderSource.customerName && !/^walk-in/i.test(String(orderSource.customerName).trim()) ? orderSource.customerName : null) ||
+        'Walk-in Customer';
+      const customerObj = {
+        ...(orderSource.customer || {}),
+        id: item.party?.id || orderSource.customer?.id || orderSource.customerId,
+        name: resolvedCustomerName,
+      };
+      const enrichedOrderSource = {
+        ...orderSource,
+        customer: customerObj,
+        customerName: resolvedCustomerName,
+        previousBalance: prevBal,
+        currentBalance: currBal,
+      };
+
+      const hasMobileLines = enrichedOrderSource.items && enrichedOrderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
       if (hasMobileLines) {
-        html = printFormatter.formatMobileSaleInvoice(orderSource, settings, shopHeader);
+        html = printFormatter.formatMobileSaleInvoice(enrichedOrderSource, settings, shopHeader);
         docType = 'MobileSaleInvoice';
       } else {
-        html = printFormatter.formatSaleInvoice(orderSource, settings, shopHeader);
+        html = printFormatter.formatSaleInvoice(enrichedOrderSource, settings, shopHeader);
         docType = 'SaleInvoice';
       }
+    } else if (item.type === 'voucher') {
+      let prevBal: number | undefined = typeof item.previousBalance === 'number' ? item.previousBalance : undefined;
+      let currBal: number | undefined = typeof item.currentBalance === 'number' ? item.currentBalance : undefined;
+      if (item.party?.id && typeof prevBal !== 'number') {
+        try {
+          const ledgerRes = await ledgerApi.getPartyLedger(item.party.id, 'CUSTOMER');
+          if (ledgerRes?.data?.timeline) {
+            const refMatches = ledgerRes.data.timeline.filter((t: any) =>
+              t.id === item.id ||
+              t.transactionId === item.referenceId ||
+              t.reference_id === item.id
+            );
+            if (refMatches.length > 0) {
+              const latest = refMatches[0];
+              currBal = Number(latest.runningBalance ?? 0);
+              const netDelta = refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0);
+              prevBal = currBal - netDelta;
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+      const voucherOrder = {
+        id: item.id,
+        invoiceNumber: item.referenceId,
+        totalAmount: item.amount,
+        subtotal: item.amount,
+        discount: 0,
+        paymentMethod: item.status === 'pending' ? 'CREDIT' : 'CASH',
+        createdAt: item.createdAt,
+        customer: item.party?.name ? { id: item.party.id, name: item.party.name } : undefined,
+        customerName: item.party?.name || 'Walk-in Customer',
+        previousBalance: prevBal,
+        currentBalance: currBal,
+        items: [{
+          name: item.productSummary || 'Voucher',
+          productName: item.productSummary || 'Voucher',
+          quantity: 1,
+          price: item.amount,
+          salePrice: item.amount,
+          subtotal: item.amount,
+        }],
+      };
+      html = printFormatter.formatSaleInvoice(voucherOrder, settings, shopHeader);
+      docType = 'SaleInvoice';
     } else if (item.type === 'purchase') {
       // FINDING-06-A: Fail-closed purchase reprint.
       // Fetch authoritative purchase record and line items. If either request fails,

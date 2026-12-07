@@ -887,10 +887,18 @@ export function createCustomerV1Router(pool: Pool): Router {
         res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amount must be a positive number' });
         return;
       }
-      if (!body.payment_method || typeof body.payment_method !== 'string') {
+      const rawPm = typeof body.payment_method === 'string' ? body.payment_method.trim().toUpperCase() : '';
+      const rawMethod = typeof (body as any).method === 'string' ? String((body as any).method).trim().toUpperCase() : '';
+      if (rawPm && rawMethod && rawPm !== rawMethod) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Conflicting payment_method and method values' });
+        return;
+      }
+      const resolvedPaymentMethod = rawPm || rawMethod;
+      if (!resolvedPaymentMethod) {
         res.status(400).json({ error: 'VALIDATION_ERROR', message: 'payment_method is required' });
         return;
       }
+      body.payment_method = resolvedPaymentMethod;
 
       // Resolve branch: Org Admin can target a specified branch (validated with canAccessBranch);
       // Non-org-admin is locked to identity.branch_id.
@@ -922,6 +930,10 @@ export function createCustomerV1Router(pool: Pool): Router {
           payment_method: body.payment_method.toUpperCase(),
           notes: body.notes ?? null,
           reference_number: body.reference_number ?? null,
+          account_id: typeof (body as any)?.account_id === 'string' && (body as any).account_id.trim()
+            ? (body as any).account_id.trim()
+            : null,
+          organization_id: identity.organization_id ?? null,
         },
         identity.user_id ?? null,
         effectiveBranchId
@@ -929,8 +941,8 @@ export function createCustomerV1Router(pool: Pool): Router {
 
       res.status(201).json(result);
     } catch (err) {
-      if (err instanceof CustomerRepoError && err.statusCode === 404) {
-        res.status(404).json({ error: 'NOT_FOUND', message: err.message });
+      if (err instanceof CustomerRepoError) {
+        res.status(err.statusCode).json({ error: err.statusCode === 404 ? 'NOT_FOUND' : 'PAYMENT_ERROR', message: err.message });
         return;
       }
       sendError(req, res, err);

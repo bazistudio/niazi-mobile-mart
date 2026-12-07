@@ -31,9 +31,16 @@ import {
   type SupplierFilter,
   type RecordSupplierPaymentDto,
   type SupplierPaymentResult,
+  type SetSupplierOpeningBalanceDto,
+  type SetSupplierOpeningBalanceResult,
 } from '../repositories/supplier.repo';
 
-export type { RecordSupplierPaymentDto, SupplierPaymentResult };
+export type {
+  RecordSupplierPaymentDto,
+  SupplierPaymentResult,
+  SetSupplierOpeningBalanceDto,
+  SetSupplierOpeningBalanceResult,
+};
 
 // ─── Service Error ─────────────────────────────────────────────────────────────
 
@@ -267,6 +274,24 @@ export class SupplierService {
       return await this.repo.recordSupplierPayment(supplierId, dto, performedBy, branchId);
     } catch (err: unknown) {
       throw this.translateError(err, 'record_supplier_payment');
+    }
+  }
+
+  async setOpeningBalance(
+    supplierId: string,
+    dto: SetSupplierOpeningBalanceDto,
+    performedBy?: string | null
+  ): Promise<SetSupplierOpeningBalanceResult> {
+    if (!supplierId?.trim()) {
+      throw new SupplierServiceError('Supplier ID is required', 400, 'VALIDATION');
+    }
+    if (!dto.amount || dto.amount <= 0) {
+      throw new SupplierServiceError('Opening balance amount must be greater than zero', 400, 'VALIDATION');
+    }
+    try {
+      return await this.repo.setSupplierOpeningBalance(supplierId, dto, performedBy);
+    } catch (err: unknown) {
+      throw this.translateError(err, 'set_supplier_opening_balance');
     }
   }
 

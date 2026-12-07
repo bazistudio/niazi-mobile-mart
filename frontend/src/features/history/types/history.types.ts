@@ -15,9 +15,27 @@ export type HistoryItem = {
   source: "pos" | "manual" | "import" | "whatsapp";
 
   createdAt: string;
+  createdBy?: {
+    id: string;
+    name: string;
+  };
+  productSummary?: string | null;
+  productCount?: number;
   previousBalance?: number;
   currentBalance?: number;
   paymentMethod?: string;
+};
+
+export type HistoryUserCount = {
+  userId: string;
+  userName: string;
+  salesCount: number;
+  vouchersCount: number;
+  returnsCount: number;
+  purchasesCount: number;
+  paymentsCount: number;
+  expensesCount: number;
+  totalCount: number;
 };
 
 export type HistoryStats = {

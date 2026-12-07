@@ -22,6 +22,24 @@ export interface HistoryItem {
   status: 'paid' | 'pending' | 'partial';
   source: 'pos' | 'manual' | 'import' | 'whatsapp';
   createdAt: string;
+  createdBy?: {
+    id: string;
+    name: string;
+  };
+  productSummary?: string | null;
+  productCount?: number;
+}
+
+export interface HistoryUserCount {
+  userId: string;
+  userName: string;
+  salesCount: number;
+  vouchersCount: number;
+  returnsCount: number;
+  purchasesCount: number;
+  paymentsCount: number;
+  expensesCount: number;
+  totalCount: number;
 }
 
 export interface HistoryStats {
@@ -115,7 +133,7 @@ function buildWhereFragments(
 export async function listHistoryItems(
   pool: Pool,
   filter?: HistoryFilterParams
-): Promise<{ data: HistoryItem[]; total: number }> {
+): Promise<{ data: HistoryItem[]; total: number; userCounts: HistoryUserCount[] }> {
   const limit = Math.min(filter?.limit ?? 50, 500);
   const page = Math.max(filter?.page ?? 1, 1);
   const offset = (page - 1) * limit;
@@ -152,31 +170,44 @@ export async function listHistoryItems(
   // ── 1. SALES ──────────────────────────────────────────────────────────────
   if (include.sale) {
     const { clause, params, nextIdx } = buildWhereFragments(filter, paramIdx, {
-      branchCol: 'branch_id',
-      dateCol: 'created_at',
-      searchCols: ['invoice_number', 'customer_name_snapshot'],
-      statusExpr: `CASE WHEN payment_status = 'PAID' THEN 'paid' WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
+      branchCol: 's.branch_id',
+      dateCol: 's.created_at',
+      searchCols: ['s.invoice_number', 's.customer_name_snapshot'],
+      statusExpr: `CASE WHEN s.payment_status = 'PAID' THEN 'paid' WHEN s.payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
     });
     paramIdx = nextIdx;
     allParams.push(...params);
 
     unionArms.push(`
       SELECT
-        id,
+        s.id,
         'sale'                                         AS type,
-        invoice_number                                 AS "referenceId",
-        COALESCE(customer_id, '')                      AS party_id,
-        COALESCE(customer_name_snapshot, 'Walk-in Customer') AS party_name,
+        s.invoice_number                               AS "referenceId",
+        COALESCE(s.customer_id, '')                    AS party_id,
+        COALESCE(s.customer_name_snapshot, 'Walk-in Customer') AS party_name,
         'customer'                                     AS party_type,
-        total_amount                                   AS amount,
+        s.total_amount                                 AS amount,
         CASE
-          WHEN payment_status = 'PAID'         THEN 'paid'
-          WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial'
+          WHEN s.payment_status = 'PAID'         THEN 'paid'
+          WHEN s.payment_status = 'PARTIALLY_PAID' THEN 'partial'
           ELSE 'pending'
         END                                            AS status,
         'pos'                                          AS source,
-        created_at                                     AS "createdAt"
-      FROM sales
+        s.created_at                                   AS "createdAt",
+        COALESCE(s.performed_by, '')                   AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        CASE
+          WHEN COALESCE(sl.cnt, 0) > 1 THEN 'Multi Product'
+          ELSE sl.first_name
+        END                                            AS product_summary,
+        COALESCE(sl.cnt, 0)::INT                       AS product_count
+      FROM sales s
+      LEFT JOIN users u ON u.id = s.performed_by
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::INT AS cnt, MIN(product_name_snapshot) AS first_name
+        FROM sale_lines
+        WHERE sale_id = s.id
+      ) sl ON TRUE
       WHERE 1=1 ${clause}
     `);
   }
@@ -185,34 +216,39 @@ export async function listHistoryItems(
   // Strictly excludes INSTANT_INVENTORY (represented by POS sales) and CANCELLED.
   if (include.voucher) {
     const vWhere = buildWhereFragments(filter, paramIdx, {
-      branchCol: 'branch_id',
-      dateCol: 'created_at',
-      searchCols: ['voucher_number', 'customer_name_snapshot', 'product_name'],
-      statusExpr: `CASE WHEN payment_status = 'PAID' THEN 'paid' WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
+      branchCol: 'v.branch_id',
+      dateCol: 'v.created_at',
+      searchCols: ['v.voucher_number', 'v.customer_name_snapshot', 'v.product_name'],
+      statusExpr: `CASE WHEN v.payment_status = 'PAID' THEN 'paid' WHEN v.payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
     });
     paramIdx = vWhere.nextIdx;
     allParams.push(...vWhere.params);
 
     unionArms.push(`
       SELECT
-        id,
+        v.id,
         'voucher'                                      AS type,
-        voucher_number                                 AS "referenceId",
-        COALESCE(customer_id, '')                      AS party_id,
-        COALESCE(customer_name_snapshot, 'Walk-In Customer') AS party_name,
+        v.voucher_number                               AS "referenceId",
+        COALESCE(v.customer_id, '')                    AS party_id,
+        COALESCE(v.customer_name_snapshot, 'Walk-In Customer') AS party_name,
         'customer'                                     AS party_type,
-        (voucher_sale_price * delivered_qty)           AS amount,
+        (v.voucher_sale_price * v.delivered_qty)       AS amount,
         CASE
-          WHEN payment_status = 'PAID'           THEN 'paid'
-          WHEN payment_status = 'PARTIALLY_PAID' THEN 'partial'
+          WHEN v.payment_status = 'PAID'           THEN 'paid'
+          WHEN v.payment_status = 'PARTIALLY_PAID' THEN 'partial'
           ELSE 'pending'
         END                                            AS status,
         'pos'                                          AS source,
-        created_at                                     AS "createdAt"
-      FROM pos_direct_vouchers
-      WHERE voucher_type != 'INSTANT_INVENTORY'
-        AND status != 'CANCELLED'
-        AND (voucher_type = 'DIRECT_ADVANCE' OR (voucher_type = 'PRE_BOOKING' AND delivered_qty > 0))
+        v.created_at                                   AS "createdAt",
+        COALESCE(v.performed_by, '')                   AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        v.product_name                                 AS product_summary,
+        1::INT                                         AS product_count
+      FROM pos_direct_vouchers v
+      LEFT JOIN users u ON u.id = v.performed_by
+      WHERE v.voucher_type != 'INSTANT_INVENTORY'
+        AND v.status != 'CANCELLED'
+        AND (v.voucher_type = 'DIRECT_ADVANCE' OR (v.voucher_type = 'PRE_BOOKING' AND v.delivered_qty > 0))
         ${vWhere.clause}
     `);
   }
@@ -220,9 +256,9 @@ export async function listHistoryItems(
   // ── 2. PURCHASES ──────────────────────────────────────────────────────────
   if (include.purchase) {
     const { clause, params, nextIdx } = buildWhereFragments(filter, paramIdx, {
-      branchCol: 'branch_id',
+      branchCol: 'p.branch_id',
       dateCol: 'p.created_at',
-      searchCols: ['purchase_number'],
+      searchCols: ['p.purchase_number'],
       statusExpr: `CASE WHEN p.payment_status = 'PAID' THEN 'paid' WHEN p.payment_status = 'PARTIALLY_PAID' THEN 'partial' ELSE 'pending' END`,
     });
     paramIdx = nextIdx;
@@ -244,9 +280,22 @@ export async function listHistoryItems(
           ELSE 'pending'
         END                                            AS status,
         'manual'                                       AS source,
-        p.created_at                                   AS "createdAt"
+        p.created_at                                   AS "createdAt",
+        COALESCE(p.performed_by, '')                   AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        CASE
+          WHEN COALESCE(pl.cnt, 0) > 1 THEN 'Multi Product'
+          ELSE pl.first_name
+        END                                            AS product_summary,
+        COALESCE(pl.cnt, 0)::INT                       AS product_count
       FROM purchases p
       LEFT JOIN suppliers s ON s.id = p.supplier_id
+      LEFT JOIN users u ON u.id = p.performed_by
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::INT AS cnt, MIN(product_name_snapshot) AS first_name
+        FROM purchase_lines
+        WHERE purchase_id = p.id
+      ) pl ON TRUE
       WHERE 1=1 ${clause}
     `);
   }
@@ -294,19 +343,25 @@ export async function listHistoryItems(
           cle.credit                                     AS amount,
           'paid'                                         AS status,
           'manual'                                       AS source,
-          cle.created_at                                 AS "createdAt"
+          cle.created_at                                 AS "createdAt",
+          COALESCE(cle.performed_by, '')                 AS created_by_id,
+          COALESCE(u.name, u.username, 'System')    AS created_by_name,
+          NULL::TEXT                                     AS product_summary,
+          0::INT                                         AS product_count
         FROM customer_ledger_entries cle
         LEFT JOIN customers c ON c.id = cle.customer_id
         LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id AND cm.movement_type = 'CUSTOMER_PAYMENT'
         LEFT JOIN users u ON u.id = cle.performed_by
         WHERE cle.entry_type = 'PAYMENT'
           AND cle.credit > 0
+          AND NOT EXISTS (SELECT 1 FROM sales s_chk WHERE s_chk.id = cle.reference_id)
           ${custClause}
       `);
     }
 
-    // Supplier payments: supplier_ledger_entries entry_type = 'PAYMENT', debit > 0
-    // Same attribution strategy: COALESCE(cm.branch_id, u.branch_id)
+    // Supplier payments: supplier_ledger_entries entry_type = 'PAYMENT'
+    // Note: recordSupplierPayment posts credit > 0 (reducing payable SUM(debit) - SUM(credit)).
+    // GREATEST(sle.credit, sle.debit) safely covers both current credit-side and any legacy debit-side rows.
     {
       let suppClause = '';
       if (filter?.branch_id) {
@@ -335,16 +390,20 @@ export async function listHistoryItems(
           COALESCE(sle.supplier_id, '')                  AS party_id,
           COALESCE(sup.name, 'Unknown Supplier')         AS party_name,
           'supplier'                                     AS party_type,
-          sle.debit                                      AS amount,
+          GREATEST(sle.credit, sle.debit)                AS amount,
           'paid'                                         AS status,
           'manual'                                       AS source,
-          sle.created_at                                 AS "createdAt"
+          sle.created_at                                 AS "createdAt",
+          COALESCE(sle.performed_by, '')                 AS created_by_id,
+          COALESCE(u.name, u.username, 'System')    AS created_by_name,
+          NULL::TEXT                                     AS product_summary,
+          0::INT                                         AS product_count
         FROM supplier_ledger_entries sle
         LEFT JOIN suppliers sup ON sup.id = sle.supplier_id
         LEFT JOIN cash_movements cm ON cm.reference_id = sle.reference_id AND cm.movement_type = 'SUPPLIER_PAYMENT'
         LEFT JOIN users u ON u.id = sle.performed_by
         WHERE sle.entry_type = 'PAYMENT'
-          AND sle.debit > 0
+          AND (sle.credit > 0 OR sle.debit > 0)
           ${suppClause}
       `);
     }
@@ -353,7 +412,7 @@ export async function listHistoryItems(
   // ── 4. EXPENSES ───────────────────────────────────────────────────────────
   if (include.expense) {
     const { clause, params, nextIdx } = buildWhereFragments(filter, paramIdx, {
-      branchCol: 'branch_id',
+      branchCol: 'e.branch_id',
       dateCol: 'e.created_at',
       searchCols: ['e.expense_number', 'e.description'],
     });
@@ -371,9 +430,14 @@ export async function listHistoryItems(
         e.amount                                       AS amount,
         'paid'                                         AS status,
         'manual'                                       AS source,
-        e.created_at                                   AS "createdAt"
+        e.created_at                                   AS "createdAt",
+        COALESCE(e.performed_by, '')                   AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        NULL::TEXT                                     AS product_summary,
+        0::INT                                         AS product_count
       FROM expenses e
       LEFT JOIN expense_categories ec ON ec.id = e.category_id
+      LEFT JOIN users u ON u.id = e.performed_by
       WHERE e.status != 'CANCELLED' ${clause}
     `);
   }
@@ -386,27 +450,40 @@ export async function listHistoryItems(
   // type entries, so adding this arm introduces no double-counting.
   if (include.return) {
     const { clause, params, nextIdx } = buildWhereFragments(filter, paramIdx, {
-      branchCol: 'branch_id',
-      dateCol: 'created_at',
-      searchCols: ['return_number', 'customer_name_snapshot'],
+      branchCol: 'sr.branch_id',
+      dateCol: 'sr.created_at',
+      searchCols: ['sr.return_number', 'sr.customer_name_snapshot'],
     });
     paramIdx = nextIdx;
     allParams.push(...params);
 
     unionArms.push(`
       SELECT
-        id,
+        sr.id,
         'return'                                       AS type,
-        return_number                                  AS "referenceId",
-        COALESCE(customer_id, '')                      AS party_id,
-        COALESCE(customer_name_snapshot, 'Walk-in Customer') AS party_name,
+        sr.return_number                               AS "referenceId",
+        COALESCE(sr.customer_id, '')                   AS party_id,
+        COALESCE(sr.customer_name_snapshot, 'Walk-in Customer') AS party_name,
         'customer'                                     AS party_type,
-        total_amount                                   AS amount,
+        sr.total_amount                                AS amount,
         'paid'                                         AS status,
         'pos'                                          AS source,
-        created_at                                     AS "createdAt"
-      FROM sales_returns
-      WHERE status = 'COMPLETED' ${clause}
+        sr.created_at                                  AS "createdAt",
+        COALESCE(sr.performed_by, '')                  AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        CASE
+          WHEN COALESCE(srl.cnt, 0) > 1 THEN 'Multi Product'
+          ELSE srl.first_name
+        END                                            AS product_summary,
+        COALESCE(srl.cnt, 0)::INT                      AS product_count
+      FROM sales_returns sr
+      LEFT JOIN users u ON u.id = sr.performed_by
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::INT AS cnt, MIN(product_name_snapshot) AS first_name
+        FROM sales_return_lines
+        WHERE return_id = sr.id
+      ) srl ON TRUE
+      WHERE sr.status = 'COMPLETED' ${clause}
     `);
 
     const vRetFrag = buildWhereFragments(filter, paramIdx, {
@@ -433,15 +510,20 @@ export async function listHistoryItems(
         vr.return_amount                               AS amount,
         'paid'                                         AS status,
         'pos'                                          AS source,
-        vr.created_at                                  AS "createdAt"
+        vr.created_at                                  AS "createdAt",
+        COALESCE(vr.performed_by, '')                  AS created_by_id,
+        COALESCE(u.name, u.username, 'System')    AS created_by_name,
+        vr.product_name_snapshot                       AS product_summary,
+        1::INT                                         AS product_count
       FROM pos_voucher_returns vr
       LEFT JOIN pos_direct_vouchers v ON v.id = vr.voucher_id
+      LEFT JOIN users u ON u.id = vr.performed_by
       WHERE 1=1 ${vRetFrag.clause}
     `);
   }
 
   if (unionArms.length === 0) {
-    return { data: [], total: 0 };
+    return { data: [], total: 0, userCounts: [] };
   }
 
   const unionSql = unionArms.join('\nUNION ALL\n');
@@ -460,10 +542,29 @@ export async function listHistoryItems(
     ) combined
   `;
 
+  const userCountsQuery = `
+    SELECT
+      created_by_id,
+      created_by_name,
+      COUNT(*) FILTER (WHERE type = 'sale')::INT     AS sales_count,
+      COUNT(*) FILTER (WHERE type = 'voucher')::INT  AS vouchers_count,
+      COUNT(*) FILTER (WHERE type = 'return')::INT   AS returns_count,
+      COUNT(*) FILTER (WHERE type = 'purchase')::INT AS purchases_count,
+      COUNT(*) FILTER (WHERE type = 'payment')::INT  AS payments_count,
+      COUNT(*) FILTER (WHERE type = 'expense')::INT  AS expenses_count,
+      COUNT(*)::INT                                  AS total_count
+    FROM (
+      ${unionSql}
+    ) combined
+    GROUP BY created_by_id, created_by_name
+    ORDER BY total_count DESC, created_by_name ASC
+  `;
+
   try {
-    const [rowsRes, countRes] = await Promise.all([
+    const [rowsRes, countRes, userCountsRes] = await Promise.all([
       pool.query(dataQuery, allParams),
       pool.query(countQuery, allParams),
+      pool.query(userCountsQuery, allParams),
     ]);
 
     const total = Number(countRes.rows[0]?.total ?? 0);
@@ -480,9 +581,27 @@ export async function listHistoryItems(
       status: r.status as 'paid' | 'pending' | 'partial',
       source: r.source as 'pos' | 'manual' | 'import' | 'whatsapp',
       createdAt: r.createdAt as string,
+      createdBy: {
+        id: (r.created_by_id as string) || '',
+        name: (r.created_by_name as string) || 'System',
+      },
+      productSummary: (r.product_summary as string | null) ?? null,
+      productCount: Number(r.product_count ?? 0),
     }));
 
-    return { data, total };
+    const userCounts: HistoryUserCount[] = (userCountsRes?.rows ?? []).map((r) => ({
+      userId: (r.created_by_id as string) || '',
+      userName: (r.created_by_name as string) || 'System',
+      salesCount: Number(r.sales_count ?? 0),
+      vouchersCount: Number(r.vouchers_count ?? 0),
+      returnsCount: Number(r.returns_count ?? 0),
+      purchasesCount: Number(r.purchases_count ?? 0),
+      paymentsCount: Number(r.payments_count ?? 0),
+      expensesCount: Number(r.expenses_count ?? 0),
+      totalCount: Number(r.total_count ?? 0),
+    }));
+
+    return { data, total, userCounts };
   } catch (err) {
     console.error('[history.repo] Error fetching history:', err);
     throw new HistoryRepoError('Failed to fetch history records', 500);

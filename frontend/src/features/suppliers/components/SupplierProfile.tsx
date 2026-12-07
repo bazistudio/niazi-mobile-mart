@@ -13,6 +13,8 @@ import { printFormatter } from '@/features/settings/printer/utils/printFormatter
 import { useLedger } from '@/features/ledger/hooks/useLedger';
 import { MakeSupplierPaymentModal } from './modals/MakeSupplierPaymentModal';
 import { SupplierFormDrawer } from './modals/AddSupplierDrawer';
+import { SetSupplierOpeningBalanceModal } from './modals/SetSupplierOpeningBalanceModal';
+import { usePermissions } from '@/lib/auth/usePermissions';
 
 interface SupplierProfileProps {
   id: string;
@@ -20,6 +22,8 @@ interface SupplierProfileProps {
 
 export const SupplierProfile: React.FC<SupplierProfileProps> = ({ id }) => {
   const navigate = useNavigate();
+  const { role } = usePermissions();
+  const isOrgAdmin = role === 'SUPER_ADMIN' || role === 'MULTI_ADMIN' || role === 'OWNER' || role === 'ADMIN';
   const [detail, setDetail] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const { openPreview } = usePrintStore();
@@ -29,6 +33,7 @@ export const SupplierProfile: React.FC<SupplierProfileProps> = ({ id }) => {
   const [expandedDemands, setExpandedDemands] = useState<Record<string, boolean>>({});
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isOpeningBalanceModalOpen, setIsOpeningBalanceModalOpen] = useState(false);
 
   // Load demands for this supplier (persistent demand history)
   const { data: supplierDemands = [], isFetching: isFetchingDemands } = useQuery({
@@ -214,6 +219,14 @@ export const SupplierProfile: React.FC<SupplierProfileProps> = ({ id }) => {
             >
               <CreditCard className="w-5 h-5" /> Make Payment
             </button>
+            {isOrgAdmin && (
+              <button
+                onClick={() => setIsOpeningBalanceModalOpen(true)}
+                className="flex items-center justify-center gap-2 px-4 py-3 bg-white/15 hover:bg-white/25 active:scale-95 transition-all font-bold rounded-xl text-white border border-white/25 shadow-sm text-sm"
+              >
+                <DollarSign className="w-4 h-4" /> Opening Balance
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -454,6 +467,16 @@ export const SupplierProfile: React.FC<SupplierProfileProps> = ({ id }) => {
         onClose={() => setIsEditModalOpen(false)}
         suppliers={[]} // Pass empty or fetched if needed, only used for phone dupe check
         editingSupplier={supplier}
+      />
+
+      <SetSupplierOpeningBalanceModal
+        isOpen={isOpeningBalanceModalOpen}
+        onClose={() => setIsOpeningBalanceModalOpen(false)}
+        supplier={{ id: supplier.id, name: supplier.name }}
+        onSuccess={() => {
+          fetchDetail();
+          refetchLedger();
+        }}
       />
     </div>
   );
