@@ -304,6 +304,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                   <th className="px-3 py-2.5">Date</th>
                   <th className="px-3 py-2.5">Reference</th>
                   <th className="px-2.5 py-2.5">Type</th>
+                  {isCustomer && <th className="px-3 py-2.5">Product</th>}
                   <th className="px-3 py-2.5 hidden md:table-cell">Description</th>
                   <th className="px-3 py-2.5 text-right">
                     {isCustomer ? 'Debit (Dr)' : 'Debit (Dr)'}
@@ -373,6 +374,32 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         <td className="px-2.5 py-2.5">
                           <EntryTypeBadge entryType={entryType} />
                         </td>
+
+                        {/* Product (Customer Ledger — mirrors History page) */}
+                        {isCustomer && (
+                          <td className="px-3 py-2.5">
+                            {entry.product_summary ? (
+                              <div className="flex flex-col gap-0.5">
+                                {entry.product_summary === 'Multi Product' ? (
+                                  <span className="inline-flex w-fit items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                    Multi Product
+                                  </span>
+                                ) : (
+                                  <span className="text-xs font-bold text-gray-800 dark:text-gray-200 max-w-[140px] truncate" title={entry.product_summary}>
+                                    {highlightText(entry.product_summary, searchQuery)}
+                                  </span>
+                                )}
+                                {typeof entry.sale_total === 'number' && entry.sale_total > 0 && (
+                                  <span className="text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                                    Sale: Rs {entry.sale_total.toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-gray-400">—</span>
+                            )}
+                          </td>
+                        )}
 
                         {/* Description */}
                         <td className="px-3 py-2.5 hidden md:table-cell text-gray-600 dark:text-gray-300 max-w-[200px] truncate text-xs">

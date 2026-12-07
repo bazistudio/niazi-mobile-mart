@@ -67,6 +67,40 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
               lineTotal: Number(i.subtotal ?? i.lineTotal ?? (Number(i.quantity ?? 1) * Number(i.salePrice ?? i.price ?? 0))),
             }));
             setLines(mappedLines);
+
+            // Also resolve customer balance snapshot for reprint parity
+            if (typeof item.previousBalance === 'number') {
+              setPaymentBalance({
+                previousBalance: item.previousBalance,
+                currentBalance: item.currentBalance,
+                paymentMethod: item.paymentMethod || res.order.paymentMethod,
+              });
+            } else if (item.party?.id) {
+              try {
+                const partyType = (item.party.type || 'CUSTOMER').toUpperCase() as 'CUSTOMER' | 'SUPPLIER';
+                const ledgerRes = await ledgerApi.getPartyLedger(item.party.id, partyType);
+                if (!isCancelled && ledgerRes?.data?.timeline) {
+                  const refMatches = ledgerRes.data.timeline.filter((t: any) =>
+                    t.id === item.id ||
+                    t.transactionId === item.referenceId ||
+                    t.reference_id === item.id
+                  );
+                  if (refMatches.length > 0) {
+                    const latest = refMatches[0];
+                    const currentBal = Number(latest.runningBalance ?? 0);
+                    const netDelta = refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0);
+                    const prevBal = currentBal - netDelta;
+                    setPaymentBalance({
+                      previousBalance: prevBal,
+                      currentBalance: currentBal,
+                      paymentMethod: res.order.paymentMethod || item.paymentMethod || 'CASH',
+                    });
+                  }
+                }
+              } catch {
+                // non-fatal: sale lines still render
+              }
+            }
           } else {
             setLoadError('Failed to load itemized sale lines.');
           }
@@ -78,29 +112,63 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
           if (!isCancelled) setIsLoadingLines(false);
         }
       } else if (item.type === 'payment') {
-        if (typeof item.previousBalance === 'number') {
-          setPaymentBalance({
-            previousBalance: item.previousBalance,
-            currentBalance: item.currentBalance,
-            paymentMethod: item.paymentMethod,
-          });
-        } else if (item.party?.id) {
-          setIsLoadingLines(true);
-          try {
+        setIsLoadingLines(true);
+        try {
+          // 1. Check if this payment row is linked to a POS sale invoice (so reprint shows actual products)
+          let linkedOrder: any = null;
+          if (item.referenceId) {
+            try {
+              const byInv = await salesApi.getOrders({ orderNumber: item.referenceId });
+              if (!isCancelled && byInv?.success && byInv.data && byInv.data.length > 0) {
+                const orderRes = await salesApi.getOrderById(byInv.data[0].id);
+                if (!isCancelled && orderRes?.success && orderRes.order) {
+                  linkedOrder = orderRes.order;
+                  setFetchedOrderSource(orderRes.order);
+                  const rawItems = orderRes.order.items || [];
+                  const mappedLines: DocumentLineItem[] = rawItems.map((i: any, idx: number) => ({
+                    id: i.id || String(idx),
+                    name: i.productName || i.name || 'Mobile Device / Item',
+                    specs: i.specs,
+                    imei: i.imei,
+                    quantity: Number(i.quantity ?? 1),
+                    unitPrice: Number(i.salePrice ?? i.price ?? i.unitPrice ?? 0),
+                    lineTotal: Number(i.subtotal ?? i.lineTotal ?? (Number(i.quantity ?? 1) * Number(i.salePrice ?? i.price ?? 0))),
+                  }));
+                  setLines(mappedLines);
+                }
+              }
+            } catch {
+              // standalone payment receipt (no linked sale)
+            }
+          }
+
+          // 2. Resolve customer/supplier balance snapshot
+          if (typeof item.previousBalance === 'number') {
+            setPaymentBalance({
+              previousBalance: item.previousBalance,
+              currentBalance: item.currentBalance,
+              paymentMethod: item.paymentMethod || linkedOrder?.paymentMethod,
+            });
+          } else if (item.party?.id) {
             const partyType = (item.party.type || 'CUSTOMER').toUpperCase() as 'CUSTOMER' | 'SUPPLIER';
             const res = await ledgerApi.getPartyLedger(item.party.id, partyType);
             if (isCancelled) return;
             if (res?.data?.timeline) {
-              const match = res.data.timeline.find((t: any) => 
-                t.id === item.id || 
-                t.transactionId === item.referenceId || 
-                t.reference_id === item.id ||
-                (t.amount === item.amount && Math.abs(t.timestamp - new Date(item.createdAt).getTime()) < 3600000)
+              const refMatches = res.data.timeline.filter((t: any) =>
+                t.id === item.id ||
+                t.transactionId === item.referenceId ||
+                t.reference_id === item.id
+              );
+              const match = refMatches[0] || res.data.timeline.find((t: any) =>
+                t.amount === item.amount && Math.abs(t.timestamp - new Date(item.createdAt).getTime()) < 3600000
               );
               if (match) {
-                const currentBal = match.runningBalance ?? 0;
-                const prevBal = currentBal + (match.credit || match.amount || item.amount);
-                let method = 'CASH';
+                const currentBal = Number(match.runningBalance ?? 0);
+                const netDelta = refMatches.length > 0
+                  ? refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0)
+                  : -(Number(match.credit || match.amount || item.amount));
+                const prevBal = currentBal - netDelta;
+                let method = linkedOrder?.paymentMethod || 'CASH';
                 if (match.description) {
                   const m = match.description.match(/\(([^)]+)\)/);
                   if (m) method = m[1];
@@ -112,11 +180,11 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
                 });
               }
             }
-          } catch (err: any) {
-            console.error('Failed to load ledger payment balance breakdown in History:', err);
-          } finally {
-            if (!isCancelled) setIsLoadingLines(false);
           }
+        } catch (err: any) {
+          console.error('Failed to load ledger payment balance breakdown in History:', err);
+        } finally {
+          if (!isCancelled) setIsLoadingLines(false);
         }
       } else if (item.type === 'purchase') {
         setIsLoadingLines(true);
@@ -204,12 +272,26 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
         return;
       }
 
-      const hasMobileLines = orderSource.items && orderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
+      const prevBal = paymentBalance?.previousBalance ?? item.previousBalance;
+      const currBal = paymentBalance?.currentBalance ?? item.currentBalance;
+      const invoiceTotal = Number(orderSource.totalAmount ?? orderSource.grandTotal ?? computedSubtotal ?? item.amount);
+      const paymentReceived = (typeof prevBal === 'number' && typeof currBal === 'number')
+        ? Math.max(0, prevBal + invoiceTotal - currBal)
+        : Number(orderSource.paidAmount ?? orderSource.amountPaid ?? 0);
+      const enrichedOrderSource = {
+        ...orderSource,
+        previousBalance: typeof prevBal === 'number' ? prevBal : orderSource.previousBalance,
+        currentBalance: typeof currBal === 'number' ? currBal : orderSource.currentBalance,
+        paidAmount: paymentReceived,
+        paymentMethod: paymentBalance?.paymentMethod || orderSource.paymentMethod,
+      };
+
+      const hasMobileLines = enrichedOrderSource.items && enrichedOrderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
       if (hasMobileLines) {
-        html = printFormatter.formatMobileSaleInvoice(orderSource, settings, shopHeader);
+        html = printFormatter.formatMobileSaleInvoice(enrichedOrderSource, settings, shopHeader);
         docType = 'MobileSaleInvoice';
       } else {
-        html = printFormatter.formatSaleInvoice(orderSource, settings, shopHeader);
+        html = printFormatter.formatSaleInvoice(enrichedOrderSource, settings, shopHeader);
         docType = 'SaleInvoice';
       }
     } else if (item.type === 'purchase') {
@@ -256,17 +338,41 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
       const prevBal = paymentBalance?.previousBalance ?? item.previousBalance;
       const currBal = paymentBalance?.currentBalance ?? item.currentBalance;
       const method = paymentBalance?.paymentMethod ?? item.paymentMethod ?? 'cash';
-      html = printFormatter.formatPaymentReceipt({
-        ...item,
-        transactionId: item.referenceId,
-        amount: item.amount,
-        debitAccount: method,
-        customerName: item.party?.name,
-        customer: item.party,
-        previousBalance: prevBal,
-        currentBalance: currBal,
-      }, settings, shopHeader);
-      docType = 'PaymentReceipt';
+
+      // If this payment row is linked to a POS sale invoice, reprint the full sale invoice with products + totals
+      if (fetchedOrderSource) {
+        const invoiceTotal = Number(fetchedOrderSource.totalAmount ?? fetchedOrderSource.grandTotal ?? computedSubtotal);
+        const paymentReceived = (typeof prevBal === 'number' && typeof currBal === 'number')
+          ? Math.max(0, prevBal + invoiceTotal - currBal)
+          : item.amount;
+        const enrichedOrderSource = {
+          ...fetchedOrderSource,
+          previousBalance: typeof prevBal === 'number' ? prevBal : fetchedOrderSource.previousBalance,
+          currentBalance: typeof currBal === 'number' ? currBal : fetchedOrderSource.currentBalance,
+          paidAmount: paymentReceived,
+          paymentMethod: method,
+        };
+        const hasMobileLines = enrichedOrderSource.items && enrichedOrderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
+        if (hasMobileLines) {
+          html = printFormatter.formatMobileSaleInvoice(enrichedOrderSource, settings, shopHeader);
+          docType = 'MobileSaleInvoice';
+        } else {
+          html = printFormatter.formatSaleInvoice(enrichedOrderSource, settings, shopHeader);
+          docType = 'SaleInvoice';
+        }
+      } else {
+        html = printFormatter.formatPaymentReceipt({
+          ...item,
+          transactionId: item.referenceId,
+          amount: item.amount,
+          debitAccount: method,
+          customerName: item.party?.name,
+          customer: item.party,
+          previousBalance: prevBal,
+          currentBalance: currBal,
+        }, settings, shopHeader);
+        docType = 'PaymentReceipt';
+      }
     }
 
     if (html) {
@@ -440,42 +546,82 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
             {/* Invoice Totals Summary */}
             <div className="flex justify-end mt-6 border-t border-gray-100 dark:border-gray-700 pt-6">
               <div className="w-80 space-y-3">
-                <div className="flex justify-between text-sm text-gray-600 dark:text-gray-400">
-                  <span>Subtotal</span>
-                  <span>Rs {computedSubtotal.toLocaleString()}</span>
-                </div>
-                <div className="flex justify-between text-sm text-gray-600 dark:text-gray-400">
-                  <span>Tax (0%)</span>
-                  <span>Rs 0.00</span>
-                </div>
-                <div className="flex justify-between text-lg font-bold text-gray-900 dark:text-white pt-2 border-t border-gray-200 dark:border-gray-700">
-                  <span>Total {item.type === 'payment' ? 'Received' : ''}</span>
-                  <span>Rs {(hasLines ? computedSubtotal : item.amount).toLocaleString()}</span>
-                </div>
-
-                {item.type === 'payment' && (typeof (paymentBalance?.previousBalance ?? item.previousBalance) === 'number') && (
+                {fetchedOrderSource && (typeof (paymentBalance?.previousBalance ?? item.previousBalance) === 'number') ? (
                   (() => {
+                    const currentInvoiceTotal = hasLines ? computedSubtotal : Number(fetchedOrderSource.totalAmount ?? item.amount);
                     const prev = paymentBalance?.previousBalance ?? item.previousBalance!;
                     const curr = typeof (paymentBalance?.currentBalance ?? item.currentBalance) === 'number'
                       ? (paymentBalance?.currentBalance ?? item.currentBalance!)
-                      : (prev - item.amount);
+                      : (prev + currentInvoiceTotal);
+                    const totalPayable = prev + currentInvoiceTotal;
+                    const paymentReceived = Math.max(0, totalPayable - curr);
                     return (
-                      <div className="mt-4 pt-4 border-t-2 border-dashed border-gray-200 dark:border-gray-700 space-y-2">
-                        <div className="flex justify-between text-xs font-bold text-red-600 dark:text-red-400">
+                      <div className="space-y-2.5">
+                        <div className="flex justify-between text-sm font-semibold text-gray-800 dark:text-gray-200">
+                          <span>Current Invoice Total:</span>
+                          <span>Rs {currentInvoiceTotal.toLocaleString()}</span>
+                        </div>
+                        <div className="flex justify-between text-sm font-semibold text-red-600 dark:text-red-400">
                           <span>Previous Remaining Balance:</span>
                           <span>Rs {Math.abs(prev).toLocaleString()} {prev < 0 ? 'CR' : 'DR'}</span>
                         </div>
-                        <div className="flex justify-between text-xs font-bold text-green-600 dark:text-green-400">
-                          <span>Payment Received:</span>
-                          <span>- Rs {item.amount.toLocaleString()}</span>
+                        <div className="flex justify-between text-base font-bold text-gray-900 dark:text-white pt-2 border-t border-gray-200 dark:border-gray-700">
+                          <span>Total Payable:</span>
+                          <span>Rs {Math.abs(totalPayable).toLocaleString()}</span>
                         </div>
-                        <div className="flex justify-between text-sm font-black text-blue-600 dark:text-blue-400 pt-2 border-t border-gray-200 dark:border-gray-700">
+                        {paymentReceived > 0 && (
+                          <div className="flex justify-between text-sm font-bold text-green-600 dark:text-green-400">
+                            <span>Payment Received:</span>
+                            <span>- Rs {paymentReceived.toLocaleString()}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between text-base font-black text-blue-600 dark:text-blue-400 pt-2 border-t-2 border-dashed border-gray-200 dark:border-gray-700">
                           <span>Current Remaining Balance:</span>
                           <span>Rs {Math.abs(curr).toLocaleString()} {curr < 0 ? 'CR' : 'DR'}</span>
                         </div>
                       </div>
                     );
                   })()
+                ) : (
+                  <>
+                    <div className="flex justify-between text-sm text-gray-600 dark:text-gray-400">
+                      <span>Subtotal</span>
+                      <span>Rs {computedSubtotal.toLocaleString()}</span>
+                    </div>
+                    <div className="flex justify-between text-sm text-gray-600 dark:text-gray-400">
+                      <span>Tax (0%)</span>
+                      <span>Rs 0.00</span>
+                    </div>
+                    <div className="flex justify-between text-lg font-bold text-gray-900 dark:text-white pt-2 border-t border-gray-200 dark:border-gray-700">
+                      <span>Total {item.type === 'payment' ? 'Received' : ''}</span>
+                      <span>Rs {(hasLines ? computedSubtotal : item.amount).toLocaleString()}</span>
+                    </div>
+
+                    {item.type === 'payment' && (typeof (paymentBalance?.previousBalance ?? item.previousBalance) === 'number') && (
+                      (() => {
+                        const prev = paymentBalance?.previousBalance ?? item.previousBalance!;
+                        const curr = typeof (paymentBalance?.currentBalance ?? item.currentBalance) === 'number'
+                          ? (paymentBalance?.currentBalance ?? item.currentBalance!)
+                          : (prev - item.amount);
+                        return (
+                          <div className="mt-4 pt-4 border-t-2 border-dashed border-gray-200 dark:border-gray-700 space-y-2">
+                            <div className="flex justify-between text-xs font-bold text-red-600 dark:text-red-400">
+                              <span>Previous Remaining Balance:</span>
+                              <span>Rs {Math.abs(prev).toLocaleString()} {prev < 0 ? 'CR' : 'DR'}</span>
+                            </div>
+                            <div className="flex justify-between text-xs font-bold text-green-600 dark:text-green-400">
+                              <span>Payment Received:</span>
+                              <span>- Rs {item.amount.toLocaleString()}</span>
+                            </div>
+                            <div className="flex justify-between text-sm font-black text-blue-600 dark:text-blue-400 pt-2 border-t border-gray-200 dark:border-gray-700">
+                              <span>Current Remaining Balance:</span>
+                              <span>Rs {Math.abs(curr).toLocaleString()} {curr < 0 ? 'CR' : 'DR'}</span>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    )}
+                  </>
                 )}
               </div>
             </div>

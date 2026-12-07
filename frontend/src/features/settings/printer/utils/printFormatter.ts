@@ -521,7 +521,7 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
           <span>+ Rs ${invoice.tax.toLocaleString()}</span>
         </div>` : ''}
         <div style="display: flex; justify-content: space-between; margin-top: 8px; border-top: 2px solid #000; padding-top: 6px; font-weight: bold; font-size: 14px;">
-          <span>Grand Total:</span>
+          <span>${typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:'}</span>
           <span>Rs ${invoice.total.toLocaleString()}</span>
         </div>
         <div style="display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: #444;">
@@ -530,31 +530,53 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
         </div>
         ${typeof invoice.previousBalance === 'number' ? (() => {
           const isReturn = (invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0);
-          const isCredit = (invoice.due ?? 0) > 0 || (invoice.paymentMethod || '').toUpperCase().includes('CREDIT');
-          const midLabel = isReturn ? 'Return / Refund:' : (isCredit ? 'New Invoice (Credit):' : 'Payment Received:');
-          const midSign = isReturn ? '-' : (isCredit ? '+' : '-');
+          const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance
             : (isReturn
-                ? (invoice.previousBalance - Math.abs(invoice.total || 0))
-                : (invoice.previousBalance + (invoice.due ?? invoice.total ?? 0)));
-          return `
+                ? (invoice.previousBalance - Math.abs(currentInvoiceTotal))
+                : (invoice.previousBalance + (invoice.due ?? currentInvoiceTotal)));
+          if (isReturn) {
+            return `
         <div style="margin-top: 10px; border-top: 1px dashed #444; padding-top: 6px;">
           <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #c0392b;">
             <span>Previous Remaining Balance:</span>
             <span style="font-weight: bold;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
           </div>
           <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #27ae60;">
-            <span>${midLabel}</span>
-            <span style="font-weight: bold;">${midSign} Rs ${Math.abs(invoice.due ?? invoice.total ?? 0).toLocaleString()}</span>
+            <span>Return / Refund:</span>
+            <span style="font-weight: bold;">- Rs ${Math.abs(currentInvoiceTotal).toLocaleString()}</span>
           </div>
           <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 900; color: #2980b9; border-top: 1px solid #000; padding-top: 4px;">
             <span>Current Remaining Balance:</span>
             <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>
           </div>
         </div>`;
+          }
+          const totalPayable = invoice.previousBalance + currentInvoiceTotal;
+          const paymentReceived = Math.max(0, totalPayable - calculatedBal);
+          return `
+        <div style="margin-top: 10px; border-top: 1px dashed #444; padding-top: 6px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #c0392b;">
+            <span>Previous Remaining Balance:</span>
+            <span style="font-weight: bold;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; font-weight: bold; color: #111;">
+            <span>Total Payable:</span>
+            <span>Rs ${Math.abs(totalPayable).toLocaleString()}</span>
+          </div>
+          ${paymentReceived > 0 ? `
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #27ae60;">
+            <span>Payment Received:</span>
+            <span style="font-weight: bold;">- Rs ${paymentReceived.toLocaleString()}</span>
+          </div>` : ''}
+          <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 900; color: #2980b9; border-top: 1px solid #000; padding-top: 4px;">
+            <span>Current Remaining Balance:</span>
+            <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>
+          </div>
+        </div>`;
         })() : ''}
-        ${invoice.due && invoice.due > 0 ? `
+        ${typeof invoice.previousBalance !== 'number' && invoice.due && invoice.due > 0 ? `
         <div style="display: flex; justify-content: space-between; margin-top: 6px; font-weight: bold; color: #c0392b; font-size: 13px; border-top: 1px dashed #000; padding-top: 4px;">
           <span>Balance Due:</span>
           <span>Rs ${invoice.due.toLocaleString()}</span>
@@ -712,7 +734,7 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
         </div>` : ''}
         
         <div style="display: flex; justify-content: space-between; font-weight: 900; font-size: 13.5px; border-top: 1px solid #000; border-bottom: 1px solid #000; margin: 4px 0; padding: 4px 0;">
-          <span>Grand Total:</span>
+          <span>${typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:'}</span>
           <span>Rs ${invoice.total.toLocaleString()}</span>
         </div>
         
@@ -723,14 +745,31 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
         </div>
         ${typeof invoice.previousBalance === 'number' ? (() => {
           const isReturn = (invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0);
-          const isCredit = (invoice.due ?? 0) > 0 || (invoice.paymentMethod || '').toUpperCase().includes('CREDIT');
-          const midLabel = isReturn ? 'Return / Refund:' : (isCredit ? 'New Invoice (Credit):' : 'Payment Received:');
-          const midSign = isReturn ? '-' : (isCredit ? '+' : '');
+          const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance
             : (isReturn
-                ? (invoice.previousBalance - Math.abs(invoice.total || 0))
-                : (invoice.previousBalance + (invoice.due ?? invoice.total ?? 0)));
+                ? (invoice.previousBalance - Math.abs(currentInvoiceTotal))
+                : (invoice.previousBalance + (invoice.due ?? currentInvoiceTotal)));
+          if (isReturn) {
+            return `
+        <div style="border-top: 1px dashed #000; margin-top: 5px; padding-top: 4px; font-size: 10.5px;">
+          <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
+            <span>Previous Remaining Balance:</span>
+            <span style="font-weight: 900;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
+            <span>Return / Refund:</span>
+            <span style="font-weight: 900;">- Rs ${Math.abs(currentInvoiceTotal).toLocaleString()}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 900; border-top: 1px solid #000; margin-top: 2px; padding-top: 2px;">
+            <span>Current Remaining Balance:</span>
+            <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>
+          </div>
+        </div>`;
+          }
+          const totalPayable = invoice.previousBalance + currentInvoiceTotal;
+          const paymentReceived = Math.max(0, totalPayable - calculatedBal);
           return `
         <div style="border-top: 1px dashed #000; margin-top: 5px; padding-top: 4px; font-size: 10.5px;">
           <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
@@ -738,9 +777,14 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
             <span style="font-weight: 900;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
           </div>
           <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
-            <span>${midLabel}</span>
-            <span style="font-weight: 900;">${midSign} Rs ${Math.abs(invoice.due ?? invoice.total ?? 0).toLocaleString()}</span>
+            <span>Total Payable:</span>
+            <span style="font-weight: 900;">Rs ${Math.abs(totalPayable).toLocaleString()}</span>
           </div>
+          ${paymentReceived > 0 ? `
+          <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
+            <span>Payment Received:</span>
+            <span style="font-weight: 900;">- Rs ${paymentReceived.toLocaleString()}</span>
+          </div>` : ''}
           <div style="display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 900; border-top: 1px solid #000; margin-top: 2px; padding-top: 2px;">
             <span>Current Remaining Balance:</span>
             <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>

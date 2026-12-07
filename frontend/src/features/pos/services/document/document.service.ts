@@ -53,7 +53,12 @@ export class DocumentService {
   static buildInvoice(
     transaction: DBTransaction,
     shopProfile: ShopProfile,
-    extras?: { customer?: { id: string; name: string; phone?: string } | null; cashier?: string | null }
+    extras?: {
+      customer?: { id: string; name: string; phone?: string } | null;
+      cashier?: string | null;
+      previousBalance?: number;
+      currentBalance?: number;
+    }
   ): InvoiceDocument {
     return {
       invoiceId: transaction.transactionId,
@@ -83,8 +88,8 @@ export class DocumentService {
         paid: transaction.totalPaid,
         due: transaction.remainingDue,
         change: transaction.changeReturned,
-        previousBalance: extras?.previousBalance ?? transaction.previousBalance,
-        currentBalance: extras?.currentBalance ?? transaction.currentBalance,
+        previousBalance: extras?.previousBalance,
+        currentBalance: extras?.currentBalance,
       },
 
       paymentBreakdown: transaction.paymentBreakdown || [],
