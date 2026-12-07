@@ -175,6 +175,8 @@ export interface CustomerStatementRowDto {
   branch_id?: string | null;
   branch_name?: string | null;
   branch_code?: string | null;
+  product_summary?: string | null;
+  sale_total?: number | null;
 }
 
 export interface CustomerStatementDto {
@@ -816,8 +818,8 @@ export async function getCustomerStatement(
   let branchFilterSql = '';
   if (branchId && branchId.trim()) {
     queryParams.push(branchId.trim());
-    // GAP-01: include sr.branch_id in branch filter so RETURN entries are correctly scoped
-    branchFilterSql = ` AND COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id) = $2`;
+    // GAP-01: include sr.branch_id for RETURN entries and always include OPENING_BALANCE (org-level base entry)
+    branchFilterSql = ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id) = $2)`;
   }
 
   const result = await pool.query(
@@ -825,15 +827,25 @@ export async function getCustomerStatement(
             cle.debit, cle.credit, cle.balance_after AS balance,
             COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id) AS branch_id,
             b.name AS branch_name,
-            b.code AS branch_code
+            b.code AS branch_code,
+            si_agg.product_summary,
+            s.total_amount AS sale_total
      FROM customer_ledger_entries cle
      LEFT JOIN sales s ON s.id = cle.reference_id OR s.invoice_number = cle.reference_number
+     LEFT JOIN LATERAL (
+       SELECT CASE
+                WHEN COUNT(*) > 1 THEN 'Multi Product'
+                ELSE MIN(sl.product_name_snapshot)
+              END AS product_summary
+       FROM sale_lines sl
+       WHERE sl.sale_id = s.id
+     ) si_agg ON s.id IS NOT NULL
      LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id OR cm.reference_number = cle.reference_number
      LEFT JOIN sales_returns sr ON sr.id = cle.reference_id
      LEFT JOIN users u ON u.id = cle.performed_by
      LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, cm.branch_id, sr.branch_id, u.branch_id)
      WHERE cle.customer_id = $1${branchFilterSql}
-     ORDER BY cle.created_at ASC, cle.id ASC`,
+     ORDER BY CASE WHEN cle.entry_type = 'OPENING_BALANCE' THEN 0 ELSE 1 END ASC, cle.created_at ASC, cle.id ASC`,
     queryParams
   );
 
@@ -851,6 +863,8 @@ export async function getCustomerStatement(
       branch_id: (row['branch_id'] as string | null) ?? null,
       branch_name: (row['branch_name'] as string | null) ?? null,
       branch_code: (row['branch_code'] as string | null) ?? null,
+      product_summary: (row['product_summary'] as string | null) ?? null,
+      sale_total: row['sale_total'] != null ? Number(row['sale_total']) : null,
     })
   );
 

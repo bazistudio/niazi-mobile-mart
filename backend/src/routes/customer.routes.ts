@@ -887,10 +887,18 @@ export function createCustomerV1Router(pool: Pool): Router {
         res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amount must be a positive number' });
         return;
       }
-      if (!body.payment_method || typeof body.payment_method !== 'string') {
+      const rawPm = typeof body.payment_method === 'string' ? body.payment_method.trim().toUpperCase() : '';
+      const rawMethod = typeof (body as any).method === 'string' ? String((body as any).method).trim().toUpperCase() : '';
+      if (rawPm && rawMethod && rawPm !== rawMethod) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Conflicting payment_method and method values' });
+        return;
+      }
+      const resolvedPaymentMethod = rawPm || rawMethod;
+      if (!resolvedPaymentMethod) {
         res.status(400).json({ error: 'VALIDATION_ERROR', message: 'payment_method is required' });
         return;
       }
+      body.payment_method = resolvedPaymentMethod;
 
       // Resolve branch: Org Admin can target a specified branch (validated with canAccessBranch);
       // Non-org-admin is locked to identity.branch_id.

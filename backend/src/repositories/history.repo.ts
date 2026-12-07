@@ -354,6 +354,7 @@ export async function listHistoryItems(
         LEFT JOIN users u ON u.id = cle.performed_by
         WHERE cle.entry_type = 'PAYMENT'
           AND cle.credit > 0
+          AND NOT EXISTS (SELECT 1 FROM sales s_chk WHERE s_chk.id = cle.reference_id)
           ${custClause}
       `);
     }
