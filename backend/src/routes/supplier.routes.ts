@@ -226,10 +226,18 @@ export function buildSupplierRouter(pool: Pool): Router {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'amount must be a positive number' });
       return;
     }
-    if (!body['payment_method'] || typeof body['payment_method'] !== 'string') {
+    const rawPm = typeof body['payment_method'] === 'string' ? String(body['payment_method']).trim().toUpperCase() : '';
+    const rawMethod = typeof body['method'] === 'string' ? String(body['method']).trim().toUpperCase() : '';
+    if (rawPm && rawMethod && rawPm !== rawMethod) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Conflicting payment_method and method values' });
+      return;
+    }
+    const resolvedPaymentMethod = rawPm || rawMethod;
+    if (!resolvedPaymentMethod) {
       res.status(400).json({ error: 'VALIDATION_ERROR', message: 'payment_method is required' });
       return;
     }
+    body['payment_method'] = resolvedPaymentMethod;
 
     const identity = req.identity;
     const performedBy = identity?.user_id ?? null;

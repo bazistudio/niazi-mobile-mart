@@ -121,6 +121,13 @@ export interface CompletePurchaseDto {
   invoice_stage?: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY' | null;
   idempotency_key?: string | null;      // optional: client UUID to prevent duplicate-submit on retry
   account_id?: string | null;           // Phase 1: FK to business_accounts for BANK/EASYPAISA/JAZZCASH payments
+  payments?: Array<{
+    method?: string | null;
+    payment_method?: string | null;
+    amount: number;
+    account_id?: string | null;
+    reference_number?: string | null;
+  }> | null;
 }
 
 export interface PurchaseLine {
@@ -777,72 +784,141 @@ export async function completePurchase(
       const balanceAfterCredit = balanceAfterDebit - cappedPaid;
       const creditEntryId = uuidv4();
 
-      // Generate payment receipt number
-      let receiptNumber: string;
-      if (dto.payment_reference?.trim()) {
-        receiptNumber = dto.payment_reference.trim();
-      } else {
-        const prCtrRes = await client.query(
-          `UPDATE counters SET value = value + 1 WHERE name = 'supplier_payment_number' RETURNING value`
-        );
-        if (!prCtrRes.rowCount || prCtrRes.rowCount === 0) {
-          await client.query(
-            `INSERT INTO counters (name, value) VALUES ('supplier_payment_number', 1) ON CONFLICT (name) DO UPDATE SET value = counters.value + 1`
-          );
-          const prCtrRes2 = await client.query(`SELECT value FROM counters WHERE name = 'supplier_payment_number'`);
-          receiptNumber = 'PAY-' + String(Number(prCtrRes2.rows[0].value)).padStart(6, '0');
-        } else {
-          receiptNumber = 'PAY-' + String(Number(prCtrRes.rows[0].value)).padStart(6, '0');
-        }
-      }
+      // ── Step 14 & 15 (GAP-2): Multi-method payment legs → per-leg supplier ledger + cash/digital account OUT ──
+      const rawLegs = Array.isArray(dto.payments) && dto.payments.length > 0
+        ? dto.payments.map((p) => ({
+            method: String(p.payment_method || p.method || 'CASH').trim().toUpperCase(),
+            amount: Math.round(Number(p.amount || 0)),
+            account_id: p.account_id?.trim() || null,
+            reference_number: p.reference_number?.trim() || null,
+          })).filter((p) => p.amount > 0)
+        : [{
+            method: String(dto.payment_method ?? 'CASH').trim().toUpperCase(),
+            amount: cappedPaid,
+            account_id: dto.account_id?.trim() || null,
+            reference_number: dto.payment_reference?.trim() || null,
+          }];
 
-      await client.query(
-        `INSERT INTO supplier_ledger_entries (
-           id, supplier_id, reference_id, reference_number, entry_type,
-           debit, credit, balance_after, description, performed_by, created_at
-         ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
-        [
-          creditEntryId, supplierId,
-          purchaseId, receiptNumber,
-          cappedPaid,    // credit decreases payable
-          balanceAfterCredit,
-          `Payment for ${purchaseNumber} (${dto.payment_method ?? 'CASH'})`,
-          performedBy ?? null,
-          now,
-        ]
+      const branchOrgRes = await client.query<{ organization_id: string }>(
+        `SELECT organization_id FROM branches WHERE id = $1`,
+        [branchId]
       );
+      const branchOrgId = branchOrgRes.rows[0]?.organization_id ?? null;
+      const digitalPurchaseMethods = new Set(['BANK', 'BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH']);
+      let runningBal = balanceAfterDebit;
 
-      finalBalance = balanceAfterCredit;
+      for (const leg of rawLegs) {
+        const legCreditEntryId = uuidv4();
+        runningBal = runningBal - leg.amount;
 
-      // ── Step 15: Cash movement for CASH payments ───────────────────────────
-      if ((dto.payment_method ?? 'CASH').toUpperCase() === 'CASH') {
-        const sessionRes = await client.query(
-          `SELECT id FROM cash_sessions WHERE status = 'OPEN' AND branch_id = $1 LIMIT 1`,
-          [branchId]
-        );
-        if (!sessionRes.rowCount || sessionRes.rowCount === 0) {
-          throw new PurchaseRepoError(
-            'No open cash session found for this branch. Please open a cash session before recording cash payments.',
-            400
+        let receiptNumber: string;
+        if (leg.reference_number) {
+          receiptNumber = leg.reference_number;
+        } else {
+          const prCtrRes = await client.query(
+            `UPDATE counters SET value = value + 1 WHERE name = 'supplier_payment_number' RETURNING value`
           );
+          if (!prCtrRes.rowCount || prCtrRes.rowCount === 0) {
+            await client.query(
+              `INSERT INTO counters (name, value) VALUES ('supplier_payment_number', 1) ON CONFLICT (name) DO UPDATE SET value = counters.value + 1`
+            );
+            const prCtrRes2 = await client.query(`SELECT value FROM counters WHERE name = 'supplier_payment_number'`);
+            receiptNumber = 'PAY-' + String(Number(prCtrRes2.rows[0].value)).padStart(6, '0');
+          } else {
+            receiptNumber = 'PAY-' + String(Number(prCtrRes.rows[0].value)).padStart(6, '0');
+          }
         }
-        const sessionId = String(sessionRes.rows[0].id);
 
         await client.query(
-          `INSERT INTO cash_movements (
-             id, session_id, branch_id, reference_id, movement_type,
-             direction, amount, description, performed_by, created_at
-           ) VALUES ($1,$2,$3,$4,'SUPPLIER_PAYMENT','OUT',$5,$6,$7,$8)`,
+          `INSERT INTO supplier_ledger_entries (
+             id, supplier_id, reference_id, reference_number, entry_type,
+             debit, credit, balance_after, description, performed_by, created_at
+           ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
           [
-            uuidv4(), sessionId, branchId,
-            purchaseId,
-            cappedPaid,
-            `Purchase payment ${purchaseNumber}`,
+            legCreditEntryId, supplierId,
+            purchaseId, receiptNumber,
+            leg.amount,    // credit decreases payable
+            runningBal,
+            `Payment for ${purchaseNumber} (${leg.method})`,
             performedBy ?? null,
             now,
           ]
         );
+
+        if (leg.method === 'CASH') {
+          const sessionRes = await client.query(
+            `SELECT id FROM cash_sessions WHERE status = 'OPEN' AND branch_id = $1 LIMIT 1`,
+            [branchId]
+          );
+          if (!sessionRes.rowCount || sessionRes.rowCount === 0) {
+            throw new PurchaseRepoError(
+              'No open cash session found for this branch. Please open a cash session before recording cash payments.',
+              400
+            );
+          }
+          const sessionId = String(sessionRes.rows[0].id);
+
+          await client.query(
+            `INSERT INTO cash_movements (
+               id, session_id, branch_id, reference_id, movement_type,
+               direction, amount, description, performed_by, created_at
+             ) VALUES ($1,$2,$3,$4,'SUPPLIER_PAYMENT','OUT',$5,$6,$7,$8)`,
+            [
+              uuidv4(), sessionId, branchId,
+              purchaseId,
+              leg.amount,
+              `Purchase payment ${purchaseNumber}`,
+              performedBy ?? null,
+              now,
+            ]
+          );
+        } else if (digitalPurchaseMethods.has(leg.method)) {
+          if (!leg.account_id) {
+            throw new PurchaseRepoError(
+              `A valid business account (account_id) is required for ${leg.method} supplier purchase payments.`,
+              400
+            );
+          }
+          const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+            `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+            [leg.account_id]
+          );
+          if (!acctRes.rowCount || acctRes.rowCount === 0) {
+            throw new PurchaseRepoError('Selected business account not found', 404);
+          }
+          const acct = acctRes.rows[0]!;
+          if (!acct.is_active) {
+            throw new PurchaseRepoError('Selected business account is inactive', 400);
+          }
+          if (branchOrgId && acct.organization_id !== branchOrgId) {
+            throw new PurchaseRepoError('Selected business account belongs to a different organization', 403);
+          }
+          const acctBalRes = await client.query<{ balance: string }>(
+            `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+             FROM account_ledger_entries WHERE account_id = $1`,
+            [acct.id]
+          );
+          const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) - leg.amount;
+          await client.query(
+            `INSERT INTO account_ledger_entries
+               (organization_id, account_id, branch_id, entry_type, direction,
+                amount, balance_after, reference_type, reference_number, description, performed_by)
+             VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'SUPPLIER_PAYMENT', $6, $7, $8)`,
+            [
+              acct.organization_id,
+              acct.id,
+              branchId,
+              leg.amount,
+              acctBalAfter,
+              receiptNumber,
+              `Purchase payment ${purchaseNumber} (${leg.method})`,
+              performedBy ?? null,
+            ]
+          );
+        }
       }
+
+      finalBalance = runningBal;
     }
 
     // ── Step 16 (demand header): update demand status if demand_id provided ──

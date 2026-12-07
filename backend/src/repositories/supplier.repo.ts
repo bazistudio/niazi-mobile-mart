@@ -678,16 +678,25 @@ export class SupplierRepo {
     const balance = await this.calculateOutstandingBalance(supplierId);
     const rawEntries = await this.getLedger(supplierId, 1000, 0);
 
-    const entries: SupplierStatementRowDto[] = rawEntries.map((e) => ({
-      id: e.id,
-      date: e.created_at,
-      reference_number: e.reference_number,
-      description: e.description,
-      entry_type: e.entry_type,
-      debit: e.debit,
-      credit: e.credit,
-      balance: e.balance_after,
-    }));
+    const entries: SupplierStatementRowDto[] = rawEntries
+      .map((e) => ({
+        id: e.id,
+        date: e.created_at,
+        reference_number: e.reference_number,
+        description: e.description,
+        entry_type: e.entry_type,
+        debit: e.debit,
+        credit: e.credit,
+        balance: e.balance_after,
+      }))
+      .sort((a, b) => {
+        const aIsOb = a.entry_type === 'OPENING_BALANCE' ? 0 : 1;
+        const bIsOb = b.entry_type === 'OPENING_BALANCE' ? 0 : 1;
+        if (aIsOb !== bIsOb) return aIsOb - bIsOb;
+        const tDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
+        if (tDiff !== 0) return tDiff;
+        return a.id.localeCompare(b.id);
+      });
 
     return {
       supplier_id: supplier.id,
