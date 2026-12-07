@@ -5,9 +5,10 @@ import { SupplierRepo } from '../repositories/supplier.repo';
 import { recordCustomerPayment } from '../repositories/customer.repo';
 import { listAccounts } from '../repositories/accounts.repo';
 
-const DB_URL = process.env['TEST_DATABASE_URL'] || process.env['DATABASE_URL'] || '';
+const DB_URL = process.env['TEST_DATABASE_URL'] || '';
+const APPROVED_TEST_DBS = new Set(['niazi_local_test', 'niazi_mobile_mart_test', 'niazi_test']);
 
-describe('NMM-CASH-DIGITAL-PAYMENT-CORE-FIX-001 (niazi_mobile_mart_test)', () => {
+describe('NMM-CASH-DIGITAL-PAYMENT-CORE-FIX-001 (isolated local test DB)', () => {
   let pool: Pool;
   let orgId: string;
   let branchId: string;
@@ -17,10 +18,16 @@ describe('NMM-CASH-DIGITAL-PAYMENT-CORE-FIX-001 (niazi_mobile_mart_test)', () =>
   const createdAccountIds: string[] = [];
 
   before(async () => {
-    if (!DB_URL || !DB_URL.includes('niazi_mobile_mart_test')) {
-      throw new Error('Refusing to run PG acceptance test outside niazi_mobile_mart_test');
+    if (!DB_URL) {
+      throw new Error('Refusing to run PG acceptance test: TEST_DATABASE_URL is required');
     }
     pool = new Pool({ connectionString: DB_URL });
+    const dbCheck = await pool.query<{ db: string }>('SELECT current_database() AS db');
+    const actualDb = dbCheck.rows[0]?.db ?? '';
+    if (!APPROVED_TEST_DBS.has(actualDb)) {
+      await pool.end();
+      throw new Error(`Refusing to run PG acceptance test against unapproved database "${actualDb}"`);
+    }
     const orgRes = await pool.query('SELECT id FROM organizations LIMIT 1');
     const brRes = await pool.query('SELECT id FROM branches LIMIT 1');
     const usrRes = await pool.query('SELECT id FROM users LIMIT 1');

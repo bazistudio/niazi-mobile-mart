@@ -754,16 +754,61 @@ export async function completeSaleTx(
       }
       const newBalance = currentOutstanding + creditAmount;
       customerBalanceAfter = newBalance;
-      const ledgerId = uuidv4();
-      const desc = paymentStatus === 'PARTIALLY_PAID' && recordedPaid > 0
-        ? `Credit Sale ${invoiceNumber} (Partial Cash Paid: Rs ${recordedPaid.toLocaleString()}, Remaining Due: Rs ${creditAmount.toLocaleString()})`
-        : `Credit Sale ${invoiceNumber}`;
 
-      await client.query(
-        `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
-         VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
-        [ledgerId, cid, saleId, invoiceNumber, creditAmount, newBalance, desc, uid, now]
-      );
+      if (paymentStatus === 'PARTIALLY_PAID' && recordedPaid > 0) {
+        // Gross double-entry posting for partial payments so customer & admin see
+        // both the full invoice debit and the immediate partial payment credit.
+        const grossAmount = creditAmount + recordedPaid;
+        const balanceAfterSale = currentOutstanding + grossAmount;
+        const saleLedgerId = uuidv4();
+        const payLedgerId = uuidv4();
+        const payTimestamp = new Date(Date.parse(now) + 1).toISOString();
+
+        await client.query(
+          `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+           VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+          [saleLedgerId, cid, saleId, invoiceNumber, grossAmount, balanceAfterSale, `Sale ${invoiceNumber}`, uid, now]
+        );
+
+        // Phase B (GAP-2): Post one individual PAYMENT credit per payment leg for full traceability
+        let runningBal = balanceAfterSale;
+        let remainingToCredit = recordedPaid;
+        let legIdx = 0;
+        for (const tender of tenderInputs) {
+          if (remainingToCredit <= 0) break;
+          const legAmt = Math.min(tender.amount, remainingToCredit);
+          if (legAmt <= 0) continue;
+          legIdx += 1;
+          runningBal = runningBal - legAmt;
+          remainingToCredit -= legAmt;
+          const legTs = new Date(Date.parse(now) + legIdx).toISOString();
+          const legDesc = tender.reference_number
+            ? `Payment on Sale ${invoiceNumber} (${tender.method} - ${tender.reference_number})`
+            : `Payment on Sale ${invoiceNumber} (${tender.method})`;
+          await client.query(
+            `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+             VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+            [uuidv4(), cid, saleId, invoiceNumber, legAmt, runningBal, legDesc, uid, legTs]
+          );
+        }
+        if (remainingToCredit > 0) {
+          runningBal = runningBal - remainingToCredit;
+          await client.query(
+            `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+             VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+            [payLedgerId, cid, saleId, invoiceNumber, remainingToCredit, runningBal, `Partial Payment on Sale ${invoiceNumber}`, uid, payTimestamp]
+          );
+        }
+      } else {
+        const ledgerId = uuidv4();
+        const desc = `Credit Sale ${invoiceNumber}`;
+
+        await client.query(
+          `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+           VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+          [ledgerId, cid, saleId, invoiceNumber, creditAmount, newBalance, desc, uid, now]
+        );
+      }
     } else if (excessTenderedForSettlement > 0) {
     // Phase 3 — Policy 1.2: Split cash excess tendered into two separate ledger entries:
     //   1. PAYMENT: settles as much existing debt as possible (never below zero).
@@ -788,30 +833,45 @@ export async function completeSaleTx(
     //   debtSettled = 0, advanceCreated = full excess → one PAYMENT (advance) entry.
     const debtSettled    = Math.min(excessTenderedForSettlement, Math.max(currentOutstanding, 0));
     const advanceCreated = excessTenderedForSettlement - debtSettled;
+    const baseInvoiceAmt = Math.max(totalAmount - existingAdvanceApplied, 0);
+    const payTs1 = new Date(Date.parse(now) + 1).toISOString();
+    const payTs2 = new Date(Date.parse(now) + 2).toISOString();
 
-    if (debtSettled > 0) {
-        const balanceAfterSettlement = currentOutstanding - debtSettled;
+    if (baseInvoiceAmt > 0) {
+      const balanceAfterSale = currentOutstanding + baseInvoiceAmt;
+      await client.query(
+        `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+        [uuidv4(), cid, saleId, invoiceNumber, baseInvoiceAmt, balanceAfterSale, `Sale ${invoiceNumber}`, uid, now]
+      );
+    }
+
+    const totalSettlementPayment = baseInvoiceAmt + debtSettled;
+    if (totalSettlementPayment > 0) {
+      const balanceAfterSettlement = currentOutstanding - debtSettled;
       const ledgerId1 = uuidv4();
-    const desc1 = `Payment received - Debt settlement with Invoice ${invoiceNumber}`;
-    await client.query(
-      `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
-       VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
-      [ledgerId1, cid, saleId, invoiceNumber, debtSettled, balanceAfterSettlement, desc1, uid, now]
-    );
-    customerBalanceAfter = balanceAfterSettlement;
+      const desc1 = debtSettled > 0
+        ? `Payment received - Sale & Debt settlement (${invoiceNumber})`
+        : `Payment received on Sale ${invoiceNumber}`;
+      await client.query(
+        `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+        [ledgerId1, cid, saleId, invoiceNumber, totalSettlementPayment, balanceAfterSettlement, desc1, uid, payTs1]
+      );
+      customerBalanceAfter = balanceAfterSettlement;
     }
 
     if (advanceCreated > 0) {
       const balanceBeforeAdvance = debtSettled > 0 ? currentOutstanding - debtSettled : currentOutstanding;
-        const balanceAfterAdvance  = balanceBeforeAdvance - advanceCreated;
+      const balanceAfterAdvance  = balanceBeforeAdvance - advanceCreated;
       const ledgerId2 = uuidv4();
-    // R-01 fix: 'PAYMENT' (not 'CUSTOMER_ADVANCE') — see comment block above.
-    const desc2 = `Customer advance received with Invoice ${invoiceNumber}`;
+      // R-01 fix: 'PAYMENT' (not 'CUSTOMER_ADVANCE') — see comment block above.
+      const desc2 = `Customer advance received with Invoice ${invoiceNumber}`;
       await client.query(
-          `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
-           VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
-          [ledgerId2, cid, saleId, invoiceNumber, advanceCreated, balanceAfterAdvance, desc2, uid, now]
-        );
+        `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+        [ledgerId2, cid, saleId, invoiceNumber, advanceCreated, balanceAfterAdvance, desc2, uid, payTs2]
+      );
         customerBalanceAfter = balanceAfterAdvance;
       }
 
@@ -1011,6 +1071,63 @@ export async function completeSaleTx(
        VALUES ($1, $2, $3, 'SALE_PAYMENT', 'IN', $4, $5, $6, 'CASH', $7, $8, $9)`,
       [cashMvId, openSessionId, branchId, totalCashMovement, saleId, invoiceNumber, desc, uid, now]
     );
+  }
+
+  // Step 15b (GAP-1): Record Digital Account Ledger Entries (POS_INFLOW, IN) for each digital payment leg
+  const digitalMethods = new Set(['EASYPAISA', 'JAZZCASH', 'BANK_TRANSFER', 'BANK']);
+  const digitalLegs = salePayments.filter((p) => digitalMethods.has(String(p.payment_method).toUpperCase()) && p.amount > 0);
+  if (digitalLegs.length > 0) {
+    const branchOrgRes = await client.query<{ organization_id: string }>(
+      `SELECT organization_id FROM branches WHERE id = $1`,
+      [branchId]
+    );
+    const branchOrgId = branchOrgRes.rows[0]?.organization_id ?? null;
+
+    for (const leg of digitalLegs) {
+      const acctId = leg.account_id?.trim();
+      if (!acctId) {
+        throw new SaleRepoError(
+          `A valid business account (account_id) is required for ${leg.payment_method} POS payments.`,
+          400
+        );
+      }
+      const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+        `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+        [acctId]
+      );
+      if (!acctRes.rowCount || acctRes.rowCount === 0) {
+        throw new SaleRepoError('Selected business account not found', 404);
+      }
+      const acct = acctRes.rows[0]!;
+      if (!acct.is_active) {
+        throw new SaleRepoError('Selected business account is inactive', 400);
+      }
+      if (branchOrgId && acct.organization_id !== branchOrgId) {
+        throw new SaleRepoError('Selected business account belongs to a different organization', 403);
+      }
+      const acctBalRes = await client.query<{ balance: string }>(
+        `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+         FROM account_ledger_entries WHERE account_id = $1`,
+        [acct.id]
+      );
+      const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) + leg.amount;
+      await client.query(
+        `INSERT INTO account_ledger_entries
+           (organization_id, account_id, branch_id, entry_type, direction,
+            amount, balance_after, reference_type, reference_number, description, performed_by)
+         VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'SALE_PAYMENT', $6, $7, $8)`,
+        [
+          acct.organization_id,
+          acct.id,
+          branchId,
+          leg.amount,
+          acctBalAfter,
+          invoiceNumber,
+          `POS Sale Payment ${invoiceNumber} (${leg.payment_method})`,
+          uid,
+        ]
+      );
+    }
   }
 
   const finalCreditAmount = Math.max(sale.total_amount - sale.paid_amount, 0);
