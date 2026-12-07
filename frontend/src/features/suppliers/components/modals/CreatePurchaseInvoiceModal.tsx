@@ -190,7 +190,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   useEffect(() => {
     if (isOpen) {
       if (editingInvoice) {
-        setSupplierId(editingInvoice.supplier_id || defaultSupplierId || (suppliers[0]?.id ?? ''));
+        setSupplierId(editingInvoice.supplier_id || defaultSupplierId || '');
         setInvoiceNumber(editingInvoice.supplier_invoice_number || '');
         setInvoiceDate(editingInvoice.invoice_date || new Date().toISOString().slice(0, 10));
         setPaymentMethod(editingInvoice.payment_method || 'CREDIT');
@@ -199,7 +199,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         setItems(Array.isArray(editingInvoice.items) ? editingInvoice.items : []);
         resetProductDraft();
       } else {
-        setSupplierId(defaultSupplierId || (suppliers[0]?.id ?? ''));
+        setSupplierId(defaultSupplierId || '');
         setInvoiceNumber('');
         setInvoiceDate(new Date().toISOString().slice(0, 10));
         setPaymentMethod('CREDIT');
@@ -480,10 +480,6 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   };
 
   const handleSaveWithStage = async (stage: SupplierInvoiceStage) => {
-    if (!supplierId) {
-      toast.error('Please select a supplier.');
-      return;
-    }
     if (items.length === 0) {
       toast.error('Please add at least one product to the invoice list on the right.');
       return;
@@ -492,8 +488,8 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     setIsSubmitting(true);
     const localRecord: SupplierPurchaseInvoiceRecord = {
       id: editingInvoice?.id || `pinv-${Date.now()}`,
-      supplier_id: supplierId,
-      supplier_name: selectedSupplier?.name || '',
+      supplier_id: supplierId || '',
+      supplier_name: selectedSupplier?.name || 'Direct / No Supplier',
       supplier_invoice_number: invoiceNumber.trim() || `INV-${Date.now().toString().slice(-6)}`,
       invoice_date: invoiceDate,
       invoice_stage: stage,
@@ -509,7 +505,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     try {
       const payload = {
         id: editingInvoice?.id || undefined,
-        supplier_id: supplierId,
+        supplier_id: supplierId || null,
         supplier_invoice_number: localRecord.supplier_invoice_number,
         invoice_date: invoiceDate,
         invoice_stage: stage,
@@ -618,11 +614,10 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
               <select
                 value={supplierId}
                 onChange={(e) => setSupplierId(e.target.value)}
-                required
                 aria-label="Supplier"
                 className="block w-full pl-8 pr-2.5 py-1.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#006970]"
               >
-                <option value="">Select Supplier *</option>
+                <option value="">Select Supplier (Optional)</option>
                 {suppliers.map((s: any) => (
                   <option key={s.id} value={s.id}>
                     {s.name}{s.companyName ? ` — ${s.companyName}` : ''}

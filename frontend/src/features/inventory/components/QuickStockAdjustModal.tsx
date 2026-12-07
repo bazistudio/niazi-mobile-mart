@@ -76,9 +76,6 @@ export const QuickStockAdjustModal: React.FC<QuickStockAdjustModalProps> = ({
       .then(res => {
         if (isMounted && res.success && res.data) {
           setSuppliers(res.data);
-          if (res.data.length > 0 && !selectedSupplierId) {
-            setSelectedSupplierId(res.data[0].id);
-          }
         }
       })
       .catch(err => {
