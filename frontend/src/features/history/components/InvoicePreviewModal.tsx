@@ -186,6 +186,70 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
         } finally {
           if (!isCancelled) setIsLoadingLines(false);
         }
+      } else if (item.type === 'voucher') {
+        setIsLoadingLines(true);
+        try {
+          const voucherOrder = {
+            id: item.id,
+            invoiceNumber: item.referenceId,
+            totalAmount: item.amount,
+            subtotal: item.amount,
+            discount: 0,
+            paymentMethod: item.status === 'pending' ? 'CREDIT' : 'CASH',
+            createdAt: item.createdAt,
+            customer: item.party?.name ? { id: item.party.id, name: item.party.name } : undefined,
+            customerName: item.party?.name,
+            items: [{
+              id: item.id,
+              productName: item.productSummary || 'Voucher',
+              name: item.productSummary || 'Voucher',
+              quantity: 1,
+              salePrice: item.amount,
+              price: item.amount,
+              subtotal: item.amount,
+            }],
+          };
+          setFetchedOrderSource(voucherOrder);
+          setLines([{
+            id: item.id,
+            name: item.productSummary || 'Voucher',
+            quantity: 1,
+            unitPrice: item.amount,
+            lineTotal: item.amount,
+          }]);
+
+          if (typeof item.previousBalance === 'number') {
+            setPaymentBalance({
+              previousBalance: item.previousBalance,
+              currentBalance: item.currentBalance,
+              paymentMethod: item.paymentMethod || voucherOrder.paymentMethod,
+            });
+          } else if (item.party?.id) {
+            const ledgerRes = await ledgerApi.getPartyLedger(item.party.id, 'CUSTOMER');
+            if (!isCancelled && ledgerRes?.data?.timeline) {
+              const refMatches = ledgerRes.data.timeline.filter((t: any) =>
+                t.id === item.id ||
+                t.transactionId === item.referenceId ||
+                t.reference_id === item.id
+              );
+              if (refMatches.length > 0) {
+                const latest = refMatches[0];
+                const currentBal = Number(latest.runningBalance ?? 0);
+                const netDelta = refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0);
+                const prevBal = currentBal - netDelta;
+                setPaymentBalance({
+                  previousBalance: prevBal,
+                  currentBalance: currentBal,
+                  paymentMethod: voucherOrder.paymentMethod,
+                });
+              }
+            }
+          }
+        } catch {
+          // non-fatal
+        } finally {
+          if (!isCancelled) setIsLoadingLines(false);
+        }
       } else if (item.type === 'purchase') {
         setIsLoadingLines(true);
         setLoadError(null);
@@ -254,7 +318,7 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
     let html = '';
     let docType: any = 'Generic';
 
-    if (item.type === 'sale') {
+    if (item.type === 'sale' || item.type === 'voucher') {
       let orderSource = fetchedOrderSource;
       if (!orderSource) {
         try {
@@ -278,8 +342,15 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
       const paymentReceived = (typeof prevBal === 'number' && typeof currBal === 'number')
         ? Math.max(0, prevBal + invoiceTotal - currBal)
         : Number(orderSource.paidAmount ?? orderSource.amountPaid ?? 0);
+      const resolvedCustomerName =
+        (item.party?.name && !/^walk-in/i.test(item.party.name.trim()) ? item.party.name.trim() : null) ||
+        (orderSource.customer?.name && !/^walk-in/i.test(String(orderSource.customer.name).trim()) ? orderSource.customer.name : null) ||
+        (orderSource.customerName && !/^walk-in/i.test(String(orderSource.customerName).trim()) ? orderSource.customerName : null) ||
+        'Walk-in Customer';
       const enrichedOrderSource = {
         ...orderSource,
+        customer: { ...(orderSource.customer || {}), id: item.party?.id || orderSource.customer?.id, name: resolvedCustomerName },
+        customerName: resolvedCustomerName,
         previousBalance: typeof prevBal === 'number' ? prevBal : orderSource.previousBalance,
         currentBalance: typeof currBal === 'number' ? currBal : orderSource.currentBalance,
         paidAmount: paymentReceived,
@@ -345,8 +416,15 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
         const paymentReceived = (typeof prevBal === 'number' && typeof currBal === 'number')
           ? Math.max(0, prevBal + invoiceTotal - currBal)
           : item.amount;
+        const resolvedCustomerName =
+          (item.party?.name && !/^walk-in/i.test(item.party.name.trim()) ? item.party.name.trim() : null) ||
+          (fetchedOrderSource.customer?.name && !/^walk-in/i.test(String(fetchedOrderSource.customer.name).trim()) ? fetchedOrderSource.customer.name : null) ||
+          (fetchedOrderSource.customerName && !/^walk-in/i.test(String(fetchedOrderSource.customerName).trim()) ? fetchedOrderSource.customerName : null) ||
+          'Walk-in Customer';
         const enrichedOrderSource = {
           ...fetchedOrderSource,
+          customer: { ...(fetchedOrderSource.customer || {}), id: item.party?.id || fetchedOrderSource.customer?.id, name: resolvedCustomerName },
+          customerName: resolvedCustomerName,
           previousBalance: typeof prevBal === 'number' ? prevBal : fetchedOrderSource.previousBalance,
           currentBalance: typeof currBal === 'number' ? currBal : fetchedOrderSource.currentBalance,
           paidAmount: paymentReceived,

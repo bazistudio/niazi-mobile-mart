@@ -17,6 +17,7 @@ import { HistoryItem } from '@/features/history/types/history.types';
 import { Eye } from 'lucide-react';
 import { ReceivePaymentModal } from '@/features/customers/components/ledger/ReceivePaymentModal';
 import { MakeSupplierPaymentModal } from '@/features/suppliers/components/modals/MakeSupplierPaymentModal';
+import { salesApi } from '@/services/sales.api';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -109,15 +110,61 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
 
   const toggleRow = (id: string) => setExpandedRows(prev => ({ ...prev, [id]: !prev[id] }));
 
-  const handlePrintReceipt = (e: React.MouseEvent, entry: any) => {
+  const handlePrintReceipt = async (e: React.MouseEvent, entry: any) => {
     e.stopPropagation();
     if (!isHydrated || !settings || !shopHeader) return;
     const currentBal = typeof entry.runningBalance === 'number' ? entry.runningBalance : (typeof entry.balance === 'number' ? entry.balance : 0);
     const payAmt = entry.amount || 0;
+    const refNo = entry.transactionId || entry.reference_number || entry.id;
+
+    // For customer ledger rows linked to a POS sale, directly reprint the full sale invoice with customer + balance snapshot
+    if (isCustomer && entry.entry_type !== 'OPENING_BALANCE') {
+      try {
+        let orderRes = entry.reference_id ? await salesApi.getOrderById(entry.reference_id) : null;
+        if (!orderRes?.success && refNo) {
+          const byInv = await salesApi.getOrders({ orderNumber: refNo });
+          if (byInv?.success && byInv.data && byInv.data.length > 0) {
+            orderRes = await salesApi.getOrderById(byInv.data[0].id);
+          }
+        }
+        if (orderRes?.success && orderRes.order) {
+          const refMatches = timeline.filter((t: any) =>
+            t.id === entry.id ||
+            (refNo && t.transactionId === refNo) ||
+            (entry.reference_id && t.reference_id === entry.reference_id)
+          );
+          const latest = refMatches[0] || entry;
+          const currBal = Number(latest.runningBalance ?? currentBal);
+          const netDelta = refMatches.reduce((acc: number, row: any) => acc + Number(row.debit || 0) - Number(row.credit || 0), 0);
+          const prevBal = currBal - netDelta;
+          const enrichedOrder = {
+            ...orderRes.order,
+            customer: selectedParty ? { id: selectedParty.id, name: selectedParty.name } : orderRes.order.customer,
+            customerName: selectedParty?.name || orderRes.order.customerName,
+            previousBalance: prevBal,
+            currentBalance: currBal,
+          };
+          const hasMobileLines = enrichedOrder.items && enrichedOrder.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
+          const html = hasMobileLines
+            ? printFormatter.formatMobileSaleInvoice(enrichedOrder, settings, shopHeader)
+            : printFormatter.formatSaleInvoice(enrichedOrder, settings, shopHeader);
+          openPreview({
+            html,
+            documentType: hasMobileLines ? 'MobileSaleInvoice' : 'SaleInvoice',
+            referenceId: refNo,
+            title: `Invoice – ${refNo}`,
+          });
+          return;
+        }
+      } catch {
+        // fall through to payment receipt
+      }
+    }
+
     const prevBal = currentBal + payAmt;
     const payload = {
       ...entry,
-      transactionId: entry.transactionId || entry.reference_number || entry.id,
+      transactionId: refNo,
       amount: payAmt,
       customerId: isCustomer ? selectedParty : null,
       supplierId: !isCustomer ? selectedParty : null,
@@ -297,23 +344,19 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
               </p>
             </div>
           ) : (
-            <table className="w-full text-sm text-left">
-              <thead className="bg-gray-100 dark:bg-gray-900 text-xs font-black uppercase tracking-wider text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-gray-100 dark:bg-gray-900 text-[11px] font-black uppercase tracking-wider text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
                 <tr>
-                  <th className="px-2.5 py-2.5 w-6" />
-                  <th className="px-3 py-2.5">Date</th>
-                  <th className="px-3 py-2.5">Reference</th>
-                  <th className="px-2.5 py-2.5">Type</th>
-                  {isCustomer && <th className="px-3 py-2.5">Product</th>}
-                  <th className="px-3 py-2.5 hidden md:table-cell">Description</th>
-                  <th className="px-3 py-2.5 text-right">
-                    {isCustomer ? 'Debit (Dr)' : 'Debit (Dr)'}
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    {isCustomer ? 'Credit (Cr)' : 'Credit (Cr)'}
-                  </th>
-                  <th className="px-3 py-2.5 text-right">Balance</th>
-                  <th className="px-3 py-2.5 text-center min-w-[100px]">Actions</th>
+                  <th className="px-1 py-2.5 w-4" />
+                  <th className="px-2 py-2.5 whitespace-nowrap">Date</th>
+                  <th className="px-2 py-2.5 whitespace-nowrap">Reference</th>
+                  <th className="px-2 py-2.5 whitespace-nowrap">Type</th>
+                  {isCustomer && <th className="px-2 py-2.5 whitespace-nowrap">Product</th>}
+                  <th className="px-2 py-2.5 hidden 2xl:table-cell">Description</th>
+                  <th className="px-2 py-2.5 text-right whitespace-nowrap">Debit (Dr)</th>
+                  <th className="px-2 py-2.5 text-right whitespace-nowrap">Credit (Cr)</th>
+                  <th className="px-2 py-2.5 text-right whitespace-nowrap">Balance</th>
+                  <th className="px-2 py-2.5 text-center whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
@@ -338,32 +381,34 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         onClick={() => hasDetails && toggleRow(entry.id)}
                       >
                         {/* Expand toggle */}
-                        <td className="px-2 py-2.5 text-center">
+                        <td className="px-1 py-2.5 text-center">
                           {hasDetails && (
                             <button
                               className="text-gray-400 group-hover:text-blue-500 transition-colors"
                               onClick={e => { e.stopPropagation(); toggleRow(entry.id); }}
                             >
-                              {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                              {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                             </button>
                           )}
                         </td>
 
                         {/* Date */}
-                        <td className="px-3 py-2.5 text-gray-500 dark:text-gray-400 whitespace-nowrap text-xs font-semibold">
+                        <td className="px-2 py-2.5 text-gray-500 dark:text-gray-400 whitespace-nowrap text-xs font-semibold">
                           {format(new Date(entry.timestamp), 'dd MMM yyyy')}<br />
                           <span className="text-[10px] opacity-70">{format(new Date(entry.timestamp), 'hh:mm a')}</span>
                         </td>
 
                         {/* Reference */}
-                        <td className="px-3 py-2.5">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {rowIcon}
-                            <span className="font-black text-gray-900 dark:text-white text-sm">
-                              {highlightText(entry.transactionId, searchQuery)}
-                            </span>
+                        <td className="px-2 py-2.5">
+                          <div className="flex flex-col gap-0.5">
+                            <div className="flex items-center gap-1 whitespace-nowrap">
+                              {rowIcon}
+                              <span className="font-extrabold text-gray-900 dark:text-white text-xs">
+                                {highlightText(entry.transactionId, searchQuery)}
+                              </span>
+                            </div>
                             {entry.branch_name && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700">
+                              <span className="inline-flex w-fit items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-700">
                                 {entry.branch_code || entry.branch_name}
                               </span>
                             )}
@@ -371,26 +416,26 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         </td>
 
                         {/* Type badge */}
-                        <td className="px-2.5 py-2.5">
+                        <td className="px-2 py-2.5 whitespace-nowrap">
                           <EntryTypeBadge entryType={entryType} />
                         </td>
 
                         {/* Product (Customer Ledger — mirrors History page) */}
                         {isCustomer && (
-                          <td className="px-3 py-2.5">
+                          <td className="px-2 py-2.5">
                             {entry.product_summary ? (
                               <div className="flex flex-col gap-0.5">
                                 {entry.product_summary === 'Multi Product' ? (
-                                  <span className="inline-flex w-fit items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                  <span className="inline-flex w-fit items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap">
                                     Multi Product
                                   </span>
                                 ) : (
-                                  <span className="text-xs font-bold text-gray-800 dark:text-gray-200 max-w-[140px] truncate" title={entry.product_summary}>
+                                  <span className="text-xs font-bold text-gray-800 dark:text-gray-200 max-w-[110px] truncate" title={entry.product_summary}>
                                     {highlightText(entry.product_summary, searchQuery)}
                                   </span>
                                 )}
                                 {typeof entry.sale_total === 'number' && entry.sale_total > 0 && (
-                                  <span className="text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                                  <span className="text-[10px] font-semibold text-gray-500 dark:text-gray-400 whitespace-nowrap">
                                     Sale: Rs {entry.sale_total.toLocaleString()}
                                   </span>
                                 )}
@@ -402,12 +447,12 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         )}
 
                         {/* Description */}
-                        <td className="px-3 py-2.5 hidden md:table-cell text-gray-600 dark:text-gray-300 max-w-[200px] truncate text-xs">
+                        <td className="px-2 py-2.5 hidden 2xl:table-cell text-gray-600 dark:text-gray-300 max-w-[150px] truncate text-xs" title={entry.description}>
                           {highlightText(entry.description, searchQuery)}
                         </td>
 
                         {/* Debit */}
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">
                           {debitAmt > 0 ? (
                             <span className="font-black text-red-600 dark:text-red-400">
                               {formatRs(debitAmt)}
@@ -418,7 +463,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         </td>
 
                         {/* Credit */}
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">
                           {creditAmt > 0 ? (
                             <span className="font-black text-green-600 dark:text-green-400">
                               {formatRs(creditAmt)}
@@ -429,7 +474,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         </td>
 
                         {/* Running balance */}
-                        <td className="px-5 py-4 text-right">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">
                           <span className={`font-black ${bal < 0 ? 'text-green-600 dark:text-green-400' : bal > 0 ? 'text-red-600 dark:text-red-400' : 'text-gray-500'}`}>
                             {formatRs(bal)}
                           </span>
@@ -439,7 +484,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                         </td>
 
                         {/* Actions */}
-                        <td className="px-2.5 py-2.5 text-center whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-center whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => {
@@ -463,17 +508,18 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                                   : (entry.debitAccount || 'CASH'),
                               });
                             }}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-[#006970] bg-[#006970]/10 hover:bg-[#006970]/20 dark:text-teal-400 dark:bg-teal-900/30 rounded-md transition-colors mr-1"
-                            title="View Invoice Details"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-[#006970] bg-[#006970]/10 hover:bg-[#006970]/20 dark:text-teal-400 dark:bg-teal-900/30 rounded-md transition-colors"
+                            title="View Details"
                           >
                             <FileText className="w-3.5 h-3.5" />
-                            <span>Invoice Details</span>
+                            <span>Details</span>
                           </button>
-                          {isPayment && (
+                          {(isCustomer || isPayment) && (
                             <button
+                              type="button"
                               onClick={e => handlePrintReceipt(e, entry)}
-                              title="Print receipt"
-                              className="p-1.5 rounded-lg text-gray-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors"
+                              title="Reprint invoice"
+                              className="ml-1.5 inline-flex items-center justify-center p-1.5 rounded-lg text-gray-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors align-middle"
                             >
                               <Printer className="w-4 h-4" />
                             </button>

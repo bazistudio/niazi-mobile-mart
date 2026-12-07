@@ -208,9 +208,12 @@ export const printFormatter = {
       date: order.createdAt
         ? new Date(order.createdAt).toLocaleString()
         : (order.date || new Date().toLocaleString()),
-      customer: order.customerId
-        ? { name: order.customerId.name || 'Walk-in Customer', phone: order.customerId.phone }
-        : (order.customer ? { name: order.customer.name || 'Walk-in Customer', phone: order.customer.phone } : undefined),
+      customer: (() => {
+        const fromIdObj = typeof order.customerId === 'object' && order.customerId !== null ? order.customerId : null;
+        const name = fromIdObj?.name || order.customer?.name || order.customerName;
+        const phone = fromIdObj?.phone || order.customer?.phone;
+        return name ? { name, phone } : undefined;
+      })(),
       cashier: (() => {
         const isUuid = (val: unknown): boolean =>
           typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
