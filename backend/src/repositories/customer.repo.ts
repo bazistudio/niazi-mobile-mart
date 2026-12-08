@@ -818,21 +818,21 @@ export async function getCustomerStatement(
   let branchFilterSql = '';
   if (branchId && branchId.trim()) {
     queryParams.push(branchId.trim());
-    // GAP-01: include v.branch_id (vouchers), sr.branch_id (returns), and always include OPENING_BALANCE
-    branchFilterSql = ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id) = $2)`;
+    // GAP-01: include v.branch_id (vouchers), ale.branch_id (digital account receipts), sr.branch_id (returns), and always include OPENING_BALANCE
+    branchFilterSql = ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id) = $2)`;
   }
 
   const result = await pool.query(
     `SELECT cle.id, cle.created_at AS date, cle.reference_id, cle.reference_number, cle.description, cle.entry_type,
             cle.debit, cle.credit, cle.balance_after AS balance,
-            COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id) AS branch_id,
+            COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id) AS branch_id,
             b.name AS branch_name,
             b.code AS branch_code,
             COALESCE(si_agg.product_summary, v.product_name) AS product_summary,
             COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total
      FROM customer_ledger_entries cle
-     LEFT JOIN sales s ON s.id = cle.reference_id OR s.invoice_number = cle.reference_number
-     LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR v.voucher_number = cle.reference_number
+     LEFT JOIN sales s ON s.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND s.invoice_number = cle.reference_number)
+     LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND v.voucher_number = cle.reference_number)
      LEFT JOIN LATERAL (
        SELECT CASE
                 WHEN COUNT(*) > 1 THEN 'Multi Product'
@@ -841,10 +841,19 @@ export async function getCustomerStatement(
        FROM sale_lines sl
        WHERE sl.sale_id = s.id
      ) si_agg ON s.id IS NOT NULL
-     LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id OR cm.reference_number = cle.reference_number
+     LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND cm.reference_number = cle.reference_number)
+     LEFT JOIN LATERAL (
+       SELECT a.branch_id
+       FROM account_ledger_entries a
+       WHERE a.reference_type = 'CUSTOMER_PAYMENT'
+         AND NULLIF(cle.reference_number, '') IS NOT NULL
+         AND a.reference_number = cle.reference_number
+       ORDER BY a.created_at DESC, a.id DESC
+       LIMIT 1
+     ) ale ON TRUE
      LEFT JOIN sales_returns sr ON sr.id = cle.reference_id
      LEFT JOIN users u ON u.id = cle.performed_by
-     LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, v.branch_id, cm.branch_id, sr.branch_id, u.branch_id)
+     LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id)
      WHERE cle.customer_id = $1${branchFilterSql}
      ORDER BY CASE WHEN cle.entry_type = 'OPENING_BALANCE' THEN 0 ELSE 1 END ASC, cle.created_at ASC, cle.id ASC`,
     queryParams

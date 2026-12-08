@@ -1072,6 +1072,43 @@ export async function processAtomicExchange(
       });
     }
 
+    // 8b. Ensure customer ledger always records an exchange/replace audit row
+    //     even when the exchange is fully settled (net_difference === 0 or difference paid in full at POS).
+    if (customerId) {
+      const existingLedgerRes = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::TEXT AS cnt
+           FROM customer_ledger_entries
+          WHERE customer_id = $1
+            AND reference_id IN ($2, $3)`,
+        [customerId, replacementSaleId, returnId]
+      );
+      if (Number(existingLedgerRes.rows[0]?.cnt ?? 0) === 0) {
+        const balRes = await client.query<{ bal: string }>(
+          `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS bal
+             FROM customer_ledger_entries
+            WHERE customer_id = $1`,
+          [customerId]
+        );
+        const currentBal = Number(balRes.rows[0]?.bal ?? 0);
+        await client.query(
+          `INSERT INTO customer_ledger_entries (
+             id, customer_id, reference_id, reference_number, entry_type,
+             debit, credit, balance_after, description, performed_by, created_at
+           ) VALUES ($1, $2, $3, $4, 'ADJUSTMENT', 0, 0, $5, $6, $7, $8)`,
+          [
+            uuidv4(),
+            customerId,
+            replacementSaleId,
+            invoiceNumber,
+            currentBal,
+            `Exchange / Replace ${returnNumber} -> ${invoiceNumber}`,
+            userId ?? null,
+            now,
+          ]
+        );
+      }
+    }
+
     // 9. Update Replacement Sale Header with final payment fields
     //    (The sales row was inserted early in step 6a with placeholder values;
     //     here we set the actual paid_amount, change_amount and payment_status

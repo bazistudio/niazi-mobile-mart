@@ -315,7 +315,7 @@ export async function listHistoryItems(
     {
       let custClause = '';
       if (filter?.branch_id) {
-        custClause += ` AND COALESCE(cm.branch_id, u.branch_id) = $${paramIdx++}`;
+        custClause += ` AND COALESCE(cm.branch_id, ale.branch_id, u.branch_id) = $${paramIdx++}`;
         allParams.push(filter.branch_id);
       }
       if (filter?.startDate) {
@@ -351,6 +351,15 @@ export async function listHistoryItems(
         FROM customer_ledger_entries cle
         LEFT JOIN customers c ON c.id = cle.customer_id
         LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id AND cm.movement_type = 'CUSTOMER_PAYMENT'
+        LEFT JOIN LATERAL (
+          SELECT a.branch_id
+          FROM account_ledger_entries a
+          WHERE a.reference_type = 'CUSTOMER_PAYMENT'
+            AND NULLIF(cle.reference_number, '') IS NOT NULL
+            AND a.reference_number = cle.reference_number
+          ORDER BY a.created_at DESC, a.id DESC
+          LIMIT 1
+        ) ale ON TRUE
         LEFT JOIN users u ON u.id = cle.performed_by
         WHERE cle.entry_type = 'PAYMENT'
           AND cle.credit > 0
@@ -365,7 +374,7 @@ export async function listHistoryItems(
     {
       let suppClause = '';
       if (filter?.branch_id) {
-        suppClause += ` AND COALESCE(cm.branch_id, u.branch_id) = $${paramIdx++}`;
+        suppClause += ` AND COALESCE(cm.branch_id, ale.branch_id, u.branch_id) = $${paramIdx++}`;
         allParams.push(filter.branch_id);
       }
       if (filter?.startDate) {
@@ -401,6 +410,15 @@ export async function listHistoryItems(
         FROM supplier_ledger_entries sle
         LEFT JOIN suppliers sup ON sup.id = sle.supplier_id
         LEFT JOIN cash_movements cm ON cm.reference_id = sle.reference_id AND cm.movement_type = 'SUPPLIER_PAYMENT'
+        LEFT JOIN LATERAL (
+          SELECT a.branch_id
+          FROM account_ledger_entries a
+          WHERE a.reference_type = 'SUPPLIER_PAYMENT'
+            AND NULLIF(sle.reference_number, '') IS NOT NULL
+            AND a.reference_number = sle.reference_number
+          ORDER BY a.created_at DESC, a.id DESC
+          LIMIT 1
+        ) ale ON TRUE
         LEFT JOIN users u ON u.id = sle.performed_by
         WHERE sle.entry_type = 'PAYMENT'
           AND (sle.credit > 0 OR sle.debit > 0)
