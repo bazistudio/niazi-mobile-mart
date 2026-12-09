@@ -72,7 +72,7 @@ export const SaleWorkspace: React.FC = () => {
       //  - INV-..., TP-...
       //  - 4-to-8 digit numeric invoice/voucher suffixes (e.g. 001087, 002045, 000016)
       const isInvoiceCode =
-        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(cleanedScan) ||
+        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z0-9]{2,8}-(?:U\d|POS|VCH))/i.test(cleanedScan) ||
         /^\d{4,8}$/.test(cleanedScan);
 
       if (isInvoiceCode) {
@@ -80,7 +80,7 @@ export const SaleWorkspace: React.FC = () => {
         try {
           // PERF-B: Single HTTP call returns sale/voucher header + lines + payments combined.
           // Replaces the previous 3-call chain (getOrders → getOrderById → getSaleLines).
-          const full = await tauriClient.saleGetInvoiceFull(query);
+          const full = await tauriClient.saleGetInvoiceFull(query, activeShopId);
 
           if (full) {
             // Map to the Order shape loadInvoice() expects (same as salesApi.mapSaleToOrder)
@@ -146,8 +146,22 @@ export const SaleWorkspace: React.FC = () => {
             );
             return;
           }
-        } catch (err) {
+        } catch (err: any) {
           console.error('[SaleWorkspace] Fast invoice lookup failed:', err);
+          const msg = String(err?.message ?? '');
+          const isAmbiguous = err?.status === 409 || /ambiguous/i.test(msg);
+          if (isAmbiguous) {
+            window.dispatchEvent(
+              new CustomEvent('pos:open-invoice-lookup', {
+                detail: { prefill: query },
+              })
+            );
+            toast(`Multiple invoices match ${query} — select the exact invoice`, {
+              icon: '🔍',
+              duration: 3500,
+            });
+            return;
+          }
         }
 
         // Fallback: not found — open InvoiceLookupModal pre-filled so operator can inspect/correct
@@ -229,6 +243,31 @@ export const SaleWorkspace: React.FC = () => {
       setInvoiceLookupOpen(true);
     };
     window.addEventListener('pos:open-invoice-lookup', handleOpenLookup);
+
+    // Deterministic handoff: consume any pending invoice scan queued by GlobalBarcodeRouter
+    try {
+      const rawPending = sessionStorage.getItem('nmm:pending-invoice-scan');
+      if (rawPending) {
+        sessionStorage.removeItem('nmm:pending-invoice-scan');
+        const pending = JSON.parse(rawPending) as {
+          prefill?: string;
+          directLoad?: boolean;
+          ts?: number;
+        };
+        const isFresh = typeof pending.ts === 'number' && Date.now() - pending.ts < 15000;
+        if (isFresh && pending.prefill) {
+          if (pending.directLoad) {
+            handleScanComplete(pending.prefill);
+          } else {
+            setInvoiceLookupPrefill(pending.prefill);
+            setInvoiceLookupOpen(true);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+
     return () => window.removeEventListener('pos:open-invoice-lookup', handleOpenLookup);
   }, [handleScanComplete]);
 

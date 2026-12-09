@@ -98,12 +98,13 @@ export const CustomerFormDrawer: React.FC<CustomerFormDrawerProps> = ({ isOpen, 
       return;
     }
     
-    // Convert to API model
+    // Convert to API model (all supported persisted fields; CNIC intentionally excluded per schema)
     saveMutation.mutate({
       name: formData.name,
       phone: formData.phone,
       email: formData.email,
       address: formData.address,
+      notes: formData.notes,
       creditLimit: parseInt(formData.creditLimit) || 0,
     } as any);
   };
@@ -115,7 +116,9 @@ export const CustomerFormDrawer: React.FC<CustomerFormDrawerProps> = ({ isOpen, 
       formData.name !== (editingCustomer?.name || '') ||
       formData.phone !== (editingCustomer?.phone || '') ||
       formData.email !== (editingCustomer?.email || '') ||
-      formData.address !== (editingCustomer?.address || '')
+      formData.address !== (editingCustomer?.address || '') ||
+      formData.notes !== ((editingCustomer as any)?.notes || '') ||
+      formData.creditLimit !== (editingCustomer ? (editingCustomer.creditLimit?.toString() || '0') : '100000')
     );
   }, [formData, editingCustomer]);
 

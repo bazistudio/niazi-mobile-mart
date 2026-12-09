@@ -342,7 +342,7 @@ export const salesApi = {
   }> => {
     try {
       if (params?.orderNumber && params.orderNumber.trim()) {
-        const full = await tauriClient.saleGetInvoiceFull(params.orderNumber.trim());
+        const full = await tauriClient.saleGetInvoiceFull(params.orderNumber.trim(), params.branchId);
         if (full && full.sale) {
           const mapped = mapSaleToOrder(full.sale, full.lines ?? [], full.payments ?? []);
           const rawFull = full as any;

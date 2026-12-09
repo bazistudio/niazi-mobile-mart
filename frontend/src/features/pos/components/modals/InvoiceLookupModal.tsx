@@ -62,7 +62,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       if (!trimmed || trimmed.length < 2) return;
       // Only handle invoice/voucher-pattern scans inside the modal; ignore product barcodes
       const isInvoiceCode =
-        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(trimmed) ||
+        /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z0-9]{2,8}-(?:U\d|POS|VCH))/i.test(trimmed) ||
         /^\d{4,8}$/.test(trimmed);
       if (!isInvoiceCode) return;
       setSearchTerm(trimmed);

@@ -187,7 +187,10 @@ export function createSaleRouter(pool: Pool): Router {
 
     try {
       const invoiceNumber = req.params['number'] as string;
-      const sale = await getSaleByInvoice(pool, invoiceNumber);
+      const scopedBranchId = isOrgAdmin(identity)
+        ? ((req.query['branch_id'] as string | undefined) || null)
+        : identity.branch_id;
+      const sale = await getSaleByInvoice(pool, invoiceNumber, scopedBranchId);
       if (!sale) {
         res.status(404).json({ error: 'Sale not found' });
         return;
@@ -217,13 +220,16 @@ export function createSaleRouter(pool: Pool): Router {
 
     try {
       const invoiceNumber = req.params['number'] as string;
-      const sale = await getSaleByInvoice(pool, invoiceNumber);
+      const scopedBranchId = isOrgAdmin(identity)
+        ? ((req.query['branch_id'] as string | undefined) || null)
+        : identity.branch_id;
+      const sale = await getSaleByInvoice(pool, invoiceNumber, scopedBranchId);
       if (!sale) {
         try {
           const voucherMatch = await findVoucherByInvoiceOrBarcode(
             pool,
             invoiceNumber,
-            isOrgAdmin(identity) ? null : identity.branch_id
+            scopedBranchId
           );
           if (!voucherMatch) {
             res.status(404).json({ error: 'Sale not found' });

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   X,
   Plus,
@@ -121,6 +121,9 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     options.find((o) => o.id === id)?.name || '';
 
   // Invoice header state
+  const [purchaseMode, setPurchaseMode] = useState<SupplierInvoiceStage>(
+    editingInvoice?.invoice_stage || 'RECEIVED_INVENTORY'
+  );
   const [supplierId, setSupplierId] = useState(defaultSupplierId);
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -129,6 +132,8 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const productNameInputRef = useRef<HTMLInputElement>(null);
+  const submissionIdempotencyKeyRef = useRef<string | null>(null);
 
   // Current product draft form (with 5 inventory specs)
   const catalogProducts = useInventoryStore((s) => s.products);
@@ -189,7 +194,9 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
   useEffect(() => {
     if (isOpen) {
+      submissionIdempotencyKeyRef.current = null;
       if (editingInvoice) {
+        setPurchaseMode(editingInvoice.invoice_stage || 'DEMAND_DRAFT');
         setSupplierId(editingInvoice.supplier_id || defaultSupplierId || '');
         setInvoiceNumber(editingInvoice.supplier_invoice_number || '');
         setInvoiceDate(editingInvoice.invoice_date || new Date().toISOString().slice(0, 10));
@@ -199,6 +206,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         setItems(Array.isArray(editingInvoice.items) ? editingInvoice.items : []);
         resetProductDraft();
       } else {
+        setPurchaseMode('RECEIVED_INVENTORY');
         setSupplierId(defaultSupplierId || '');
         setInvoiceNumber('');
         setInvoiceDate(new Date().toISOString().slice(0, 10));
@@ -290,6 +298,16 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
     resetProductDraft();
   };
 
+  const handleAddAndNextItem = () => {
+    const prevLen = items.length;
+    handleAddOrUpdateProduct();
+    // Focus Product Name input for rapid multi-item entry (preserving supplier, header & existing items)
+    setTimeout(() => {
+      productNameInputRef.current?.focus();
+    }, 0);
+    void prevLen;
+  };
+
   const handleEditItem = (item: PurchaseInvoiceItem) => {
     setEditingItemId(item.id);
     setProductName(item.productName);
@@ -316,12 +334,21 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
       String(v ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 
+    const isDraft = purchaseMode === 'DEMAND_DRAFT';
+    const docTitle = isDraft
+      ? 'DEMAND DRAFT — NOT ADDED TO INVENTORY'
+      : 'PURCHASE INVOICE — ADDED TO INVENTORY';
+    const accentColor = isDraft ? '#b45309' : '#006970';
+    const badgeBg = isDraft ? '#fef3c7' : '#e6f4f4';
+    const badgeBorder = isDraft ? '#f59e0b' : '#006970';
     const supplierName = esc(selectedSupplier?.name || '—');
     const supplierCompany = selectedSupplier?.companyName ? ` (${esc(selectedSupplier.companyName)})` : '';
     const supplierPhone = selectedSupplier?.phone ? esc(selectedSupplier.phone) : '—';
-    const invNo = esc(invoiceNumber.trim() || 'DRAFT');
+    const invNo = esc(invoiceNumber.trim() || (isDraft ? 'DEMAND-DRAFT' : 'DRAFT'));
     const dateStr = esc(invoiceDate);
 
     const rowsHtml = items
@@ -345,7 +372,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
             </td>
             <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;">${item.quantity}</td>
             <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;">Rs ${item.purchasePrice.toLocaleString()}</td>
-            <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;">Rs ${item.salePrice.toLocaleString()}</td>
+            ${isDraft ? '' : `<td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;">Rs ${item.salePrice.toLocaleString()}</td>`}
             <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;">Rs ${lineTotal.toLocaleString()}</td>
           </tr>
         `;
@@ -354,15 +381,16 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
     return `
       <div style="font-family:Arial,Helvetica,sans-serif;color:#111827;padding:24px;max-width:800px;margin:0 auto;background:#ffffff;">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #006970;padding-bottom:14px;margin-bottom:18px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid ${accentColor};padding-bottom:14px;margin-bottom:18px;">
           <div>
-            <h1 style="margin:0;font-size:22px;color:#006970;letter-spacing:0.5px;">NIAZI MOBILE MART</h1>
-            <div style="font-size:12px;color:#4b5563;margin-top:4px;">Supplier Purchase Invoice</div>
+            <h1 style="margin:0;font-size:22px;color:${accentColor};letter-spacing:0.5px;">NIAZI MOBILE MART</h1>
+            <div style="display:inline-block;margin-top:6px;padding:4px 10px;border-radius:6px;background:${badgeBg};border:1px solid ${badgeBorder};font-size:11px;font-weight:800;color:${accentColor};letter-spacing:0.4px;">${docTitle}</div>
           </div>
           <div style="text-align:right;font-size:12px;">
-            <div><strong>Invoice #:</strong> ${invNo}</div>
+            <div><strong>${isDraft ? 'Draft Ref #:' : 'Invoice #:'}</strong> ${invNo}</div>
             <div><strong>Date:</strong> ${dateStr}</div>
-            <div><strong>Payment Mode:</strong> ${esc(paymentMethod)}</div>
+            <div><strong>Status:</strong> ${isDraft ? 'DEMAND DRAFT' : 'RECEIVED IN INVENTORY'}</div>
+            ${isDraft ? '' : `<div><strong>Payment Mode:</strong> ${esc(paymentMethod)}</div>`}
           </div>
         </div>
 
@@ -381,13 +409,13 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
 
         <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:18px;">
           <thead>
-            <tr style="background:#006970;color:#ffffff;">
+            <tr style="background:${accentColor};color:#ffffff;">
               <th style="padding:8px 6px;text-align:center;width:36px;">#</th>
               <th style="padding:8px 6px;text-align:left;">Product &amp; Specs</th>
               <th style="padding:8px 6px;text-align:right;width:60px;">Qty</th>
-              <th style="padding:8px 6px;text-align:right;width:100px;">Purchase</th>
-              <th style="padding:8px 6px;text-align:right;width:100px;">Sale Price</th>
-              <th style="padding:8px 6px;text-align:right;width:110px;">Line Total</th>
+              <th style="padding:8px 6px;text-align:right;width:100px;">${isDraft ? 'Est. Purchase' : 'Purchase'}</th>
+              ${isDraft ? '' : '<th style="padding:8px 6px;text-align:right;width:100px;">Sale Price</th>'}
+              <th style="padding:8px 6px;text-align:right;width:110px;">${isDraft ? 'Est. Total' : 'Line Total'}</th>
             </tr>
           </thead>
           <tbody>
@@ -398,20 +426,25 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;">
           <div style="flex:1;font-size:12px;color:#4b5563;">
             ${notes.trim() ? `<div><strong>Notes:</strong> ${esc(notes.trim())}</div>` : ''}
+            ${isDraft ? '<div style="margin-top:8px;padding:8px 10px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:11px;font-weight:600;">Notice: This is a supplier Demand Draft only. Inventory stock has NOT been received and no payment or supplier ledger entry has been posted.</div>' : ''}
           </div>
           <div style="width:280px;border:1px solid #e5e7eb;border-radius:8px;padding:12px;background:#f9fafb;font-size:13px;">
             <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-              <span>Invoice Subtotal:</span>
+              <span>${isDraft ? 'Estimated Subtotal:' : 'Invoice Subtotal:'}</span>
               <strong>Rs ${subtotal.toLocaleString()}</strong>
             </div>
-            <div style="display:flex;justify-content:space-between;margin-bottom:6px;color:#059669;">
+            ${
+              isDraft
+                ? '<div style="border-top:1px solid #d1d5db;padding-top:8px;font-size:11px;color:#92400e;font-weight:700;">Status: DEMAND DRAFT (No Ledger Posting)</div>'
+                : `<div style="display:flex;justify-content:space-between;margin-bottom:6px;color:#059669;">
               <span>Paid Now:</span>
               <strong>Rs ${effectivePaid.toLocaleString()}</strong>
             </div>
             <div style="display:flex;justify-content:space-between;border-top:1px solid #d1d5db;padding-top:8px;font-size:14px;color:#ea580c;">
               <span><strong>Pending (Supplier Ledger):</strong></span>
               <strong>Rs ${pendingPayable.toLocaleString()}</strong>
-            </div>
+            </div>`
+            }
           </div>
         </div>
       </div>
@@ -532,9 +565,20 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         editingInvoice?.id && !editingInvoice.id.startsWith('pinv-')
       );
 
+      // Stable per-submission idempotency key for new POST requests (reused across retries)
+      if (!isPersistedDbInvoice && !submissionIdempotencyKeyRef.current) {
+        submissionIdempotencyKeyRef.current = `pinv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      }
+      const postPayload = isPersistedDbInvoice
+        ? payload
+        : { ...payload, idempotency_key: submissionIdempotencyKeyRef.current };
+
       const response: any = isPersistedDbInvoice
         ? await httpClient.put(`/api/v1/purchases/${editingInvoice!.id}`, payload)
-        : await httpClient.post('/api/v1/purchases', payload);
+        : await httpClient.post('/api/v1/purchases', postPayload);
+
+      // Rotate idempotency key only after logical submission succeeds
+      submissionIdempotencyKeyRef.current = null;
 
       const persistedId = response?.purchase_id || response?.id || localRecord.id;
       upsertLocalSupplierInvoice({ ...localRecord, id: String(persistedId) });
@@ -664,6 +708,45 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
         <div className="flex-1 overflow-y-auto lg:overflow-hidden grid grid-cols-1 lg:grid-cols-12">
           {/* LEFT COLUMN: Entry Form */}
           <div className="lg:col-span-7 p-4 space-y-3.5 lg:overflow-y-auto custom-scrollbar border-b lg:border-b-0 lg:border-r border-gray-100 dark:border-gray-800">
+            {/* 0. Explicit Purchase Mode Selector */}
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPurchaseMode('DEMAND_DRAFT')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    purchaseMode === 'DEMAND_DRAFT'
+                      ? 'bg-amber-500 text-white shadow-xs'
+                      : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700'
+                  }`}
+                >
+                  DEMAND DRAFT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPurchaseMode('RECEIVED_INVENTORY')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    purchaseMode === 'RECEIVED_INVENTORY'
+                      ? 'bg-[#006970] text-white shadow-xs'
+                      : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700'
+                  }`}
+                >
+                  ADD IN INVENTORY
+                </button>
+              </div>
+              <span
+                className={`text-[11px] font-semibold ${
+                  purchaseMode === 'DEMAND_DRAFT'
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-[#006970] dark:text-[#00B4BB]'
+                }`}
+              >
+                {purchaseMode === 'DEMAND_DRAFT'
+                  ? 'Draft only — does NOT add stock or post ledger entries'
+                  : 'Finalizes purchase — adds stock & updates supplier ledger'}
+              </span>
+            </div>
+
             {/* 1. Add Product + 5 Inventory Specs */}
             <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4 bg-gray-50/50 dark:bg-gray-800/20 space-y-3.5">
               <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 pb-2">
@@ -689,6 +772,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                     Product Name *
                   </label>
                   <input
+                    ref={productNameInputRef}
                     type="text"
                     value={productName}
                     onFocus={() => setShowProductSuggestions(true)}
@@ -889,21 +973,32 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                     hideAllOption
                   />
                 </div>
-                <div className="flex items-end">
+                <div className="flex items-end gap-1.5">
                   <button
                     type="button"
                     onClick={handleAddOrUpdateProduct}
-                    className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#006970] hover:bg-[#00585e] text-white text-xs font-bold shadow-xs transition-all active:scale-95"
+                    className="flex-1 flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg bg-[#006970] hover:bg-[#00585e] text-white text-xs font-bold shadow-xs transition-all active:scale-95"
                   >
-                    <Plus className="w-4 h-4" />
+                    <Plus className="w-3.5 h-3.5" />
                     {editingItemId ? 'Update Item' : 'Add to Invoice'}
                   </button>
+                  {!editingItemId && (
+                    <button
+                      type="button"
+                      onClick={handleAddAndNextItem}
+                      title="Add this item and focus Product Name for the next item"
+                      className="flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border border-[#006970] text-[#006970] dark:text-[#00B4BB] dark:border-[#00B4BB] hover:bg-[#006970]/10 text-xs font-bold transition-all active:scale-95 whitespace-nowrap"
+                    >
+                      Add &amp; Next Item
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* 3. Payment & Pending Supplier Ledger */}
+            {/* 3. Payment & Notes */}
             <div className="border border-gray-200 dark:border-gray-800 rounded-xl p-4 space-y-3">
+              {purchaseMode === 'RECEIVED_INVENTORY' && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider mb-1">
@@ -945,6 +1040,7 @@ export const CreatePurchaseInvoiceModal: React.FC<CreatePurchaseInvoiceModalProp
                   </div>
                 </div>
               </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider mb-1">

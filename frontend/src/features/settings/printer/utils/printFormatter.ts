@@ -532,13 +532,36 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
           <span style="text-transform: uppercase;">${invoice.paymentMethod || 'Cash'}</span>
         </div>
         ${typeof invoice.previousBalance === 'number' ? (() => {
-          const isReturn = (invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0);
+          const isPaymentReceipt =
+            title.toLowerCase().includes('payment') ||
+            /^(RCP|PAY)-/i.test(invoice.invoiceNo || '');
+          const isReturn = !isPaymentReceipt && ((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0));
           const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance
-            : (isReturn
+            : (isReturn || isPaymentReceipt
                 ? (invoice.previousBalance - Math.abs(currentInvoiceTotal))
                 : (invoice.previousBalance + (invoice.due ?? currentInvoiceTotal)));
+          if (isPaymentReceipt) {
+            const paidAmt = Math.abs(currentInvoiceTotal);
+            const paymentLabel = /^PAY-/i.test(invoice.invoiceNo || '') ? 'Payment Made:' : 'Payment Received:';
+            return `
+        <div style="margin-top: 10px; border-top: 1px dashed #444; padding-top: 6px;">
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #c0392b;">
+            <span>Previous Remaining Balance:</span>
+            <span style="font-weight: bold;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
+          </div>
+          ${paidAmt > 0 ? `
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; color: #27ae60;">
+            <span>${paymentLabel}</span>
+            <span style="font-weight: bold;">- Rs ${paidAmt.toLocaleString()}</span>
+          </div>` : ''}
+          <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 900; color: #2980b9; border-top: 1px solid #000; padding-top: 4px;">
+            <span>Current Remaining Balance:</span>
+            <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>
+          </div>
+        </div>`;
+          }
           if (isReturn) {
             return `
         <div style="margin-top: 10px; border-top: 1px dashed #444; padding-top: 6px;">
@@ -747,13 +770,36 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
           <span style="font-weight: bold; text-transform: uppercase;">${invoice.paymentMethod || 'Cash'}</span>
         </div>
         ${typeof invoice.previousBalance === 'number' ? (() => {
-          const isReturn = (invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0);
+          const isPaymentReceipt =
+            title.toLowerCase().includes('payment') ||
+            /^(RCP|PAY)-/i.test(invoice.invoiceNo || '');
+          const isReturn = !isPaymentReceipt && ((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0));
           const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance
-            : (isReturn
+            : (isReturn || isPaymentReceipt
                 ? (invoice.previousBalance - Math.abs(currentInvoiceTotal))
                 : (invoice.previousBalance + (invoice.due ?? currentInvoiceTotal)));
+          if (isPaymentReceipt) {
+            const paidAmt = Math.abs(currentInvoiceTotal);
+            const paymentLabel = /^PAY-/i.test(invoice.invoiceNo || '') ? 'Payment Made:' : 'Payment Received:';
+            return `
+        <div style="border-top: 1px dashed #000; margin-top: 5px; padding-top: 4px; font-size: 10.5px;">
+          <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
+            <span>Previous Remaining Balance:</span>
+            <span style="font-weight: 900;">Rs ${Math.abs(invoice.previousBalance).toLocaleString()} ${invoice.previousBalance < 0 ? 'CR' : 'DR'}</span>
+          </div>
+          ${paidAmt > 0 ? `
+          <div style="display: flex; justify-content: space-between; margin-bottom: 2px; color: #000;">
+            <span>${paymentLabel}</span>
+            <span style="font-weight: 900;">- Rs ${paidAmt.toLocaleString()}</span>
+          </div>` : ''}
+          <div style="display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 900; border-top: 1px solid #000; margin-top: 2px; padding-top: 2px;">
+            <span>Current Remaining Balance:</span>
+            <span>Rs ${Math.abs(calculatedBal).toLocaleString()} ${calculatedBal < 0 ? 'CR' : 'DR'}</span>
+          </div>
+        </div>`;
+          }
           if (isReturn) {
             return `
         <div style="border-top: 1px dashed #000; margin-top: 5px; padding-top: 4px; font-size: 10.5px;">

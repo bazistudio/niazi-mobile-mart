@@ -11,6 +11,8 @@ import toast from 'react-hot-toast';
  * 2. Emits 'pos:open-invoice-lookup' event with the scanned invoice number.
  * 3. Opens the Invoice Lookup / Return modal with the invoice pre-loaded and ready.
  */
+export const PENDING_INVOICE_SCAN_KEY = 'nmm:pending-invoice-scan';
+
 export const GlobalBarcodeRouter: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -19,13 +21,17 @@ export const GlobalBarcodeRouter: React.FC = () => {
     const trimmed = scannedCode.trim();
     if (!trimmed || trimmed.length < 2) return;
 
-    // Check if scanned code is an Invoice / Return voucher pattern or invoice number suffix (4-8 digits)
+    // Strip optional Code-39 barcode asterisks (* ... *) before matching
+    const cleaned = trimmed.replace(/^\*+\s*|\s*\*+$/g, '').trim();
+    if (!cleaned || cleaned.length < 2) return;
+
+    // Check if scanned code is an Invoice / Return / Voucher pattern or 4-8 digit suffix
     const isInvoiceCode =
-      /^(ORD|RET|INV|TP|MAIN|BRANCH|[A-Z]{2,6}-U\d|[A-Z]{2,6}-POS)/i.test(trimmed) ||
-      /^\d{4,8}$/.test(trimmed);
+      /^(ORD|RET|INV|TP|VCH|MAIN|BRANCH|[A-Z0-9]{2,8}-(?:U\d|POS|VCH))/i.test(cleaned) ||
+      /^\d{4,8}$/.test(cleaned);
 
     if (isInvoiceCode) {
-      const codeUpper = trimmed.toUpperCase();
+      const codeUpper = cleaned.toUpperCase();
       const currentPath = location.pathname;
 
       if (!currentPath.includes('/dashboard/shop-admin/pos')) {
@@ -34,21 +40,23 @@ export const GlobalBarcodeRouter: React.FC = () => {
           duration: 3000,
         });
 
-        navigate('/dashboard/shop-admin/pos');
-
-        // Delay slightly for the POS workspace to mount, then trigger direct load into cart
-        setTimeout(() => {
-          window.dispatchEvent(
-            new CustomEvent('pos:open-invoice-lookup', {
-              detail: { prefill: codeUpper, directLoad: true },
-            })
+        // Deterministic handoff: persist pending scan before navigating so SaleWorkspace
+        // consumes it immediately upon mount without any fragile setTimeout race.
+        try {
+          sessionStorage.setItem(
+            PENDING_INVOICE_SCAN_KEY,
+            JSON.stringify({ prefill: codeUpper, directLoad: true, ts: Date.now() })
           );
-        }, 350);
+        } catch {
+          // Fallback if sessionStorage is unavailable
+        }
+
+        navigate('/dashboard/shop-admin/pos');
       } else {
         // Already on POS page: dispatch event directly
         window.dispatchEvent(
           new CustomEvent('pos:open-invoice-lookup', {
-            detail: { prefill: codeUpper },
+            detail: { prefill: codeUpper, directLoad: true },
           })
         );
         toast(`Invoice scanned: ${codeUpper}`, { icon: '🧾', duration: 2500 });

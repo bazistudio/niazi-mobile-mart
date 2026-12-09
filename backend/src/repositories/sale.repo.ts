@@ -1424,17 +1424,55 @@ export async function getSaleById(pool: Pool, id: string): Promise<Sale | null> 
   return mapSaleRow(result.rows[0] as Record<string, unknown>);
 }
 
-export async function getSaleByInvoice(pool: Pool, invoiceNumber: string): Promise<Sale | null> {
-  const sql = `SELECT s.id, s.invoice_number, s.branch_id, s.customer_id, s.customer_name_snapshot,
+export async function getSaleByInvoice(
+  pool: Pool,
+  invoiceNumber: string,
+  branchId?: string | null
+): Promise<Sale | null> {
+  const cleaned = invoiceNumber.trim().replace(/^\*+\s*|\s*\*+$/g, '').trim();
+  if (!cleaned) return null;
+
+  const baseSelect = `SELECT s.id, s.invoice_number, s.branch_id, s.customer_id, s.customer_name_snapshot,
                       s.subtotal, s.discount, s.tax_amount, s.total_amount, s.paid_amount, s.change_amount,
                       s.payment_status, s.sale_status, s.performed_by, s.notes, s.created_at, s.updated_at,
                       COALESCE(u.name, u.username) AS cashier_name
                FROM sales s
-               LEFT JOIN users u ON u.id = s.performed_by
-               WHERE s.invoice_number = $1`;
-  const result = await pool.query(sql, [invoiceNumber.trim()]);
-  if (result.rows.length === 0) return null;
-  return mapSaleRow(result.rows[0] as Record<string, unknown>);
+               LEFT JOIN users u ON u.id = s.performed_by`;
+
+  // 1. Exact invoice_number match (case-insensitive) across all dates
+  const exactRes = await pool.query(
+    `${baseSelect} WHERE UPPER(s.invoice_number) = UPPER($1) LIMIT 1`,
+    [cleaned]
+  );
+  if (exactRes.rows.length > 0) {
+    return mapSaleRow(exactRes.rows[0] as Record<string, unknown>);
+  }
+
+  // 2. Numeric suffix match (e.g. 6-digit 80mm receipt barcode "000161" -> "...-000161")
+  // Scoped to caller's branch when provided; rejects ambiguous suffixes with HTTP 409.
+  if (/^\d{1,12}$/.test(cleaned)) {
+    const padded = cleaned.padStart(6, '0');
+    const params: unknown[] = [`%-${padded}`];
+    let suffixSql = `${baseSelect} WHERE s.invoice_number LIKE $1`;
+    if (branchId) {
+      suffixSql += ` AND s.branch_id = $2`;
+      params.push(branchId);
+    }
+    suffixSql += ` ORDER BY s.created_at DESC LIMIT 2`;
+
+    const suffixRes = await pool.query(suffixSql, params);
+    if (suffixRes.rows.length > 1) {
+      throw new SaleRepoError(
+        `Ambiguous invoice barcode suffix '${cleaned}'. Please enter the full invoice number.`,
+        409
+      );
+    }
+    if (suffixRes.rows.length === 1) {
+      return mapSaleRow(suffixRes.rows[0] as Record<string, unknown>);
+    }
+  }
+
+  return null;
 }
 
 export async function getSaleLines(pool: Pool, saleId: string): Promise<SaleLine[]> {

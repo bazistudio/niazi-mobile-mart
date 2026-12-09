@@ -1558,10 +1558,15 @@ export const tauriClient = {
    * Eliminates 3 sequential calls (getByInvoice → getLines → getPayments).
    * Returns null when invoice not found (404).
    */
-  async saleGetInvoiceFull(invoiceNumber: string): Promise<{ sale: Sale; lines: SaleLine[]; payments: SalePayment[] } | null> {
+  async saleGetInvoiceFull(
+    invoiceNumber: string,
+    branchId?: string | null
+  ): Promise<{ sale: Sale; lines: SaleLine[]; payments: SalePayment[] } | null> {
     try {
+      const trimmedBranchId = typeof branchId === 'string' ? branchId.trim() : '';
+      const qs = trimmedBranchId ? `?branch_id=${encodeURIComponent(trimmedBranchId)}` : '';
       return await httpFetch<{ sale: Sale; lines: SaleLine[]; payments: SalePayment[] }>(
-        `/api/sales/invoice/${encodeURIComponent(invoiceNumber)}/full`
+        `/api/sales/invoice/${encodeURIComponent(invoiceNumber)}/full${qs}`
       );
     } catch (e: any) {
       if (e?.status === 404) return null;

@@ -21,12 +21,16 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Printer,
+  Download,
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { customerApi } from '@/services/customer.api';
 import { useNavigate } from 'react-router-dom';
 import { CustomerFormDrawer } from './modals/AddCustomerDrawer';
 import { BlockCustomerModal } from './modals/DeleteCustomerModal';
+import { usePrintStore } from '@/lib/printer';
+import { downloadHtmlAsPdf } from '@/lib/printer/pdfExport';
 import toast from 'react-hot-toast';
 import { queryKeys } from '@/lib/react-query/queryKeys';
 import { invalidateQueries } from '@/lib/react-query/invalidate';
@@ -60,6 +64,93 @@ export const CustomersTab = () => {
     setStatusFilter('active');
     setBalanceSortOption('name_asc');
     setCurrentPage(1);
+  };
+
+  const { openPreview } = usePrintStore();
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+
+  const escapeHtml = (val: unknown): string => {
+    if (val === null || val === undefined) return '';
+    return String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  };
+
+  const buildCustomersReportHtml = () => {
+    const totalReceivables = filteredCustomers.reduce((sum: number, c: any) => sum + Number(c.balance || 0), 0);
+    const totalLimit = filteredCustomers.reduce((sum: number, c: any) => sum + Number(c.creditLimit || 0), 0);
+    const rowsHtml = filteredCustomers.map((c: any, idx: number) => {
+      const bal = Number(c.balance || 0);
+      const balText = bal > 0 ? `Rs ${bal.toLocaleString()} DR` : bal < 0 ? `Rs ${Math.abs(bal).toLocaleString()} CR` : 'Rs 0';
+      const statusLabel = c.isActive === false ? 'BLOCKED' : 'ACTIVE';
+      return `<tr>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:center;">${idx + 1}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;font-weight:600;">${escapeHtml(c.name)}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;color:#4b5563;">${c.address ? escapeHtml(c.address) : '—'}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;">${c.phone ? escapeHtml(c.phone) : '—'}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:700;">${balText}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right;">Rs ${Number(c.creditLimit || 0).toLocaleString()}</td>
+        <td style="padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:center;">${statusLabel}</td>
+      </tr>`;
+    }).join('');
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Customers List</title></head>
+      <body style="font-family:Arial,sans-serif;padding:24px;color:#111827;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #006970;padding-bottom:10px;margin-bottom:16px;">
+          <div>
+            <h1 style="margin:0;font-size:20px;color:#006970;">Niazi Mobile Mart — Customers Directory &amp; Balances</h1>
+            <p style="margin:4px 0 0;font-size:12px;color:#6b7280;">Generated: ${escapeHtml(new Date().toLocaleString())} | Filter: ${escapeHtml(statusFilter.toUpperCase())} | Customers: ${filteredCustomers.length}</p>
+          </div>
+          <div style="text-align:right;font-size:12px;">
+            <div><strong>Total Receivables:</strong> Rs ${totalReceivables.toLocaleString()}</div>
+            <div><strong>Total Credit Limit:</strong> Rs ${totalLimit.toLocaleString()}</div>
+          </div>
+        </div>
+        <table style="width:100%;border-collapse:collapse;font-size:12px;">
+          <thead>
+            <tr style="background:#f3f4f6;text-align:left;">
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;text-align:center;">#</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;">Customer Name</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;">Address</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;">Phone</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;text-align:right;">Current Balance</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;text-align:right;">Credit Limit</th>
+              <th style="padding:8px;border-bottom:2px solid #d1d5db;text-align:center;">Status</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml || '<tr><td colspan="7" style="padding:16px;text-align:center;color:#6b7280;">No customers found.</td></tr>'}</tbody>
+        </table>
+      </body></html>`;
+  };
+
+  const handlePrintCustomersList = () => {
+    if (filteredCustomers.length === 0) {
+      toast.error('No customers to print');
+      return;
+    }
+    const html = buildCustomersReportHtml();
+    openPreview({ html, documentType: 'Generic', referenceId: 'customers-list', title: 'Customers Directory & Balances' });
+  };
+
+  const handleExportCustomersPdf = async () => {
+    if (filteredCustomers.length === 0) {
+      toast.error('No customers to export');
+      return;
+    }
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    toast.loading('Preparing Customers PDF...', { id: 'customers-pdf' });
+    try {
+      const html = buildCustomersReportHtml();
+      await downloadHtmlAsPdf(html, `Customers_List_${new Date().toISOString().slice(0, 10)}`);
+      toast.success('Customers PDF downloaded.', { id: 'customers-pdf' });
+    } catch {
+      toast.error('Failed to generate Customers PDF.', { id: 'customers-pdf' });
+    } finally {
+      setIsExportingPdf(false);
+    }
   };
 
   const { data: customerResponse, isLoading } = useQuery({
@@ -325,6 +416,29 @@ export const CustomersTab = () => {
               <RotateCcw className={`w-3.5 h-3.5 ${isFiltered ? 'animate-none' : ''}`} />
               <span>Reset</span>
             </button>
+            {/* Print Full Customers List Button */}
+            <button
+              type="button"
+              onClick={handlePrintCustomersList}
+              disabled={filteredCustomers.length === 0}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-all shadow-xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              title="Print full filtered customers list"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Print List</span>
+            </button>
+
+            {/* Download Customers List PDF Button */}
+            <button
+              type="button"
+              onClick={handleExportCustomersPdf}
+              disabled={filteredCustomers.length === 0 || isExportingPdf}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-all shadow-xs disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              title="Download full filtered customers list as PDF"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{isExportingPdf ? 'PDF...' : 'PDF'}</span>
+            </button>
           </div>
 
           {/* New Customer Button */}
@@ -395,8 +509,8 @@ export const CustomersTab = () => {
                           >
                             {customer.name}
                           </button>
-                          {customer.accountCode && (
-                            <p className="text-xs text-gray-400">Code: {customer.accountCode}</p>
+                          {customer.address && (
+                            <p className="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[260px]" title={customer.address}>{customer.address}</p>
                           )}
                         </div>
                       </div>
