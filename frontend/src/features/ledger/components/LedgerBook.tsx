@@ -94,6 +94,53 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
   const [expandedRows, setExpandedRows]       = useState<Record<string, boolean>>({});
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [previewInvoiceItem, setPreviewInvoiceItem] = useState<HistoryItem | null>(null);
+  const [fromDate, setFromDate] = useState<string>('');
+  const [toDate, setToDate]     = useState<string>('');
+
+  const filteredTimeline = React.useMemo(() => {
+    if (!fromDate && !toDate) return timeline;
+    const fromMs = fromDate ? new Date(`${fromDate}T00:00:00`).getTime() : null;
+    const toMs   = toDate   ? new Date(`${toDate}T23:59:59.999`).getTime() : null;
+    if (fromMs !== null && toMs !== null && fromMs > toMs) return [];
+    return timeline.filter((entry: any) => {
+      const ts = typeof entry.timestamp === 'number'
+        ? entry.timestamp
+        : new Date(entry.date || entry.created_at || 0).getTime();
+      if (fromMs !== null && ts < fromMs) return false;
+      if (toMs !== null && ts > toMs) return false;
+      return true;
+    });
+  }, [timeline, fromDate, toDate]);
+
+  const periodOpeningBalance = React.useMemo<number | null>(() => {
+    if (!fromDate || activeTab !== 'all' || searchQuery.trim() !== '') return null;
+    const fromMs = new Date(`${fromDate}T00:00:00`).getTime();
+    let latestTs = -Infinity;
+    let bal: number | null = null;
+    for (const entry of timeline as any[]) {
+      const ts = typeof entry.timestamp === 'number'
+        ? entry.timestamp
+        : new Date(entry.date || entry.created_at || 0).getTime();
+      if (ts < fromMs && ts >= latestTs && typeof entry.runningBalance === 'number') {
+        latestTs = ts;
+        bal = entry.runningBalance;
+      }
+    }
+    return bal;
+  }, [timeline, fromDate, activeTab, searchQuery]);
+
+  const dateFilterLabel = React.useMemo(() => {
+    const base =
+      fromDate && toDate ? `${fromDate} to ${toDate}`
+      : fromDate ? `From ${fromDate}`
+      : toDate ? `Up to ${toDate}`
+      : 'Full Ledger';
+    if (periodOpeningBalance !== null) {
+      const obStr = `Rs ${Math.abs(periodOpeningBalance).toLocaleString()} ${periodOpeningBalance < 0 ? 'CR' : 'DR'}`;
+      return `${base} (Period Opening: ${obStr})`;
+    }
+    return base;
+  }, [fromDate, toDate, periodOpeningBalance]);
 
   React.useEffect(() => {
     fetchSettings();
@@ -182,7 +229,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
 
   const handlePrintLedger = () => {
     if (!isHydrated || !settings || !shopHeader || !selectedParty) return;
-    const html = printFormatter.formatLedgerStatement(selectedParty, timeline, settings, shopHeader, 'Full Ledger');
+    const html = printFormatter.formatLedgerStatement(selectedParty, filteredTimeline, settings, shopHeader, dateFilterLabel);
     openPreview({ html, documentType: 'Generic', referenceId: 'ledger', title: 'Ledger Statement' });
   };
 
@@ -194,7 +241,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
     setIsPdfLoading(true);
     toast.loading('Preparing PDF...', { id: 'ledger-pdf' });
     try {
-      const html = printFormatter.formatLedgerStatement(selectedParty, timeline, settings, shopHeader, 'Full Ledger');
+      const html = printFormatter.formatLedgerStatement(selectedParty, filteredTimeline, settings, shopHeader, dateFilterLabel);
       await downloadHtmlAsPdf(html, `Ledger_${selectedParty.name.replace(/\s+/g, '_')}`);
       toast.success('PDF download started.', { id: 'ledger-pdf' });
     } catch (err) {
@@ -285,21 +332,54 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
 
         {/* Toolbar */}
         <div className="px-5 py-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/60 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
-          {/* Tabs */}
-          <div className="flex gap-1">
-            {(['all', 'invoices', 'payments'] as const).map(tab => (
-              <button
-                key={tab}
-                onClick={() => setActiveTab(tab)}
-                className={`px-4 py-1.5 text-sm font-bold rounded-lg capitalize transition-colors ${
-                  activeTab === tab
-                    ? 'bg-[#006970] text-white shadow-sm'
-                    : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700'
-                }`}
-              >
-                {tab}
-              </button>
-            ))}
+          {/* Tabs + Date Range Calendar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex gap-1">
+              {(['all', 'invoices', 'payments'] as const).map(tab => (
+                <button
+                  key={tab}
+                  onClick={() => setActiveTab(tab)}
+                  className={`px-4 py-1.5 text-sm font-bold rounded-lg capitalize transition-colors ${
+                    activeTab === tab
+                      ? 'bg-[#006970] text-white shadow-sm'
+                      : 'text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 ml-1">
+              <input
+                type="date"
+                value={fromDate}
+                max={toDate || undefined}
+                onChange={e => setFromDate(e.target.value)}
+                title="From Date"
+                aria-label="From Date"
+                className="px-2.5 py-1.5 text-xs border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-900 text-gray-800 dark:text-gray-200 focus:outline-none focus:ring-2 focus:ring-[#006970]"
+              />
+              <span className="text-xs text-gray-400">to</span>
+              <input
+                type="date"
+                value={toDate}
+                min={fromDate || undefined}
+                onChange={e => setToDate(e.target.value)}
+                title="To Date"
+                aria-label="To Date"
+                className="px-2.5 py-1.5 text-xs border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-900 text-gray-800 dark:text-gray-200 focus:outline-none focus:ring-2 focus:ring-[#006970]"
+              />
+              {(fromDate || toDate) && (
+                <button
+                  type="button"
+                  onClick={() => { setFromDate(''); setToDate(''); }}
+                  className="px-2 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-md transition-colors"
+                  title="Clear date filter"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Search + actions */}
@@ -329,13 +409,25 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
           </div>
         </div>
 
+        {/* Informational Period Opening Balance Banner (when From Date hides earlier entries) */}
+        {periodOpeningBalance !== null && (
+          <div className="px-5 py-2.5 bg-sky-50/80 dark:bg-sky-950/30 border-b border-sky-200 dark:border-sky-800/50 flex items-center justify-between text-xs">
+            <span className="font-semibold text-sky-800 dark:text-sky-300">
+              Period Opening Balance (immediately prior to {fromDate} — informational)
+            </span>
+            <span className="font-black text-sky-900 dark:text-sky-200">
+              Rs {Math.abs(periodOpeningBalance).toLocaleString()} {periodOpeningBalance < 0 ? 'CR' : 'DR'}
+            </span>
+          </div>
+        )}
+
         {/* Table */}
         <div className="overflow-x-auto min-h-[320px]">
           {isLedgerLoading ? (
             <div className="flex items-center justify-center py-20">
               <div className="w-8 h-8 border-4 border-[#006970] border-t-transparent rounded-full animate-spin" />
             </div>
-          ) : timeline.length === 0 ? (
+          ) : filteredTimeline.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-20 text-gray-400">
               <AlertCircle className="w-10 h-10 mb-3 opacity-50" />
               <p className="text-sm font-bold">No transactions found</p>
@@ -360,7 +452,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                {timeline.map((entry: any) => {
+                {filteredTimeline.map((entry: any) => {
                   const isPayment        = entry.type === 'payment';
                   const entryType        = entry.entry_type as string ?? (isPayment ? 'PAYMENT' : 'SALE');
                   const debitAmt         = typeof entry.debit  === 'number' ? entry.debit  : (isCustomer && !isPayment ? entry.amount : 0);
@@ -526,6 +618,66 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                           )}
                         </td>
                       </tr>
+
+                      {/* ── Historical Exchange Two-Row Informational Breakdown (does NOT affect balance) ── */}
+                      {Boolean((entry as any).exchange_return_number || (entry as any).exchange_sale_number) && (
+                        <>
+                          {(entry as any).exchange_return_number && (
+                            <tr className="bg-amber-50/40 dark:bg-amber-950/15 text-xs border-l-4 border-amber-400">
+                              <td className="px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300 font-semibold">
+                                ↳ Exchange Return
+                              </td>
+                              <td className="px-2 py-1.5 font-mono font-bold text-amber-800 dark:text-amber-200">
+                                {(entry as any).exchange_return_number}
+                              </td>
+                              <td className="px-2 py-1.5">
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                                  EXCHANGE RETURN
+                                </span>
+                              </td>
+                              <td colSpan={2} className="px-2 py-1.5 text-[11px] text-gray-600 dark:text-gray-300">
+                                Returned goods (informational — included in net settlement above)
+                              </td>
+                              <td className="px-2 py-1.5 text-right text-gray-400">—</td>
+                              <td className="px-2 py-1.5 text-right font-bold text-amber-700 dark:text-amber-300 tabular-nums">
+                                {(entry as any).exchange_return_amount != null
+                                  ? `Rs ${Number((entry as any).exchange_return_amount).toLocaleString()}`
+                                  : '—'}
+                              </td>
+                              <td colSpan={2} className="px-2 py-1.5 text-right text-[10px] italic text-gray-400">
+                                Info only
+                              </td>
+                            </tr>
+                          )}
+                          {(entry as any).exchange_sale_number && (
+                            <tr className="bg-teal-50/40 dark:bg-teal-950/15 text-xs border-l-4 border-teal-400">
+                              <td className="px-2 py-1.5 text-[10px] text-teal-700 dark:text-teal-300 font-semibold">
+                                ↳ Replacement Sale
+                              </td>
+                              <td className="px-2 py-1.5 font-mono font-bold text-teal-800 dark:text-teal-200">
+                                {(entry as any).exchange_sale_number}
+                              </td>
+                              <td className="px-2 py-1.5">
+                                <span className="px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900/40 text-teal-800 dark:text-teal-300 text-[10px] font-bold">
+                                  REPLACEMENT SALE
+                                </span>
+                              </td>
+                              <td colSpan={2} className="px-2 py-1.5 text-[11px] text-gray-600 dark:text-gray-300">
+                                Replacement goods (informational — included in net settlement above)
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-bold text-teal-700 dark:text-teal-300 tabular-nums">
+                                {(entry as any).exchange_sale_amount != null
+                                  ? `Rs ${Number((entry as any).exchange_sale_amount).toLocaleString()}`
+                                  : '—'}
+                              </td>
+                              <td className="px-2 py-1.5 text-right text-gray-400">—</td>
+                              <td colSpan={2} className="px-2 py-1.5 text-right text-[10px] italic text-gray-400">
+                                Info only
+                              </td>
+                            </tr>
+                          )}
+                        </>
+                      )}
 
                       {/* ── Expanded: payment allocations ── */}
                       {isExpanded && isPayment && entryAllocations.length > 0 && (

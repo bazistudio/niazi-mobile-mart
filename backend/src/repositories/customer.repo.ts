@@ -177,6 +177,10 @@ export interface CustomerStatementRowDto {
   branch_code?: string | null;
   product_summary?: string | null;
   sale_total?: number | null;
+  exchange_return_number?: string | null;
+  exchange_return_amount?: number | null;
+  exchange_sale_number?: string | null;
+  exchange_sale_amount?: number | null;
 }
 
 export interface CustomerStatementDto {
@@ -829,9 +833,27 @@ export async function getCustomerStatement(
             b.name AS branch_name,
             b.code AS branch_code,
             COALESCE(si_agg.product_summary, v.product_name) AS product_summary,
-            COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total
+            COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total,
+            COALESCE(ex.exchange_return_number, ex_ret.exchange_return_number) AS exchange_return_number,
+            COALESCE(ex.exchange_return_amount, ex_ret.exchange_return_amount) AS exchange_return_amount,
+            COALESCE(ex.exchange_sale_number, ex_ret.exchange_sale_number) AS exchange_sale_number,
+            COALESCE(ex.exchange_sale_amount, ex_ret.exchange_sale_amount) AS exchange_sale_amount
      FROM customer_ledger_entries cle
      LEFT JOIN sales s ON s.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND s.invoice_number = cle.reference_number)
+     LEFT JOIN LATERAL (
+       SELECT er.return_number AS exchange_return_number,
+              er.total_amount AS exchange_return_amount,
+              s.invoice_number AS exchange_sale_number,
+              s.total_amount AS exchange_sale_amount
+       FROM sale_payments sp
+       JOIN sales_returns er ON er.return_number = sp.reference_number AND er.branch_id = s.branch_id AND er.customer_id = cle.customer_id
+       WHERE sp.sale_id = s.id
+         AND sp.payment_method = 'OTHER'
+         AND sp.notes LIKE 'Exchange Return Offset:%'
+         AND NULLIF(sp.reference_number, '') IS NOT NULL
+       ORDER BY sp.created_at DESC, sp.id DESC
+       LIMIT 1
+     ) ex ON s.id IS NOT NULL
      LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND v.voucher_number = cle.reference_number)
      LEFT JOIN LATERAL (
        SELECT CASE
@@ -852,6 +874,21 @@ export async function getCustomerStatement(
        LIMIT 1
      ) ale ON TRUE
      LEFT JOIN sales_returns sr ON sr.id = cle.reference_id
+     LEFT JOIN LATERAL (
+       SELECT sr.return_number AS exchange_return_number,
+              sr.total_amount AS exchange_return_amount,
+              rs.invoice_number AS exchange_sale_number,
+              rs.total_amount AS exchange_sale_amount
+       FROM sale_payments sp
+       JOIN sales rs ON rs.id = sp.sale_id AND rs.branch_id = sr.branch_id AND rs.customer_id = cle.customer_id
+       WHERE NULLIF(sr.return_number, '') IS NOT NULL
+         AND sr.customer_id = cle.customer_id
+         AND sp.reference_number = sr.return_number
+         AND sp.payment_method = 'OTHER'
+         AND sp.notes LIKE 'Exchange Return Offset:%'
+       ORDER BY sp.created_at DESC, sp.id DESC
+       LIMIT 1
+     ) ex_ret ON s.id IS NULL AND sr.id IS NOT NULL
      LEFT JOIN users u ON u.id = cle.performed_by
      LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id)
      WHERE cle.customer_id = $1${branchFilterSql}
@@ -875,6 +912,10 @@ export async function getCustomerStatement(
       branch_code: (row['branch_code'] as string | null) ?? null,
       product_summary: (row['product_summary'] as string | null) ?? null,
       sale_total: row['sale_total'] != null ? Number(row['sale_total']) : null,
+      exchange_return_number: (row['exchange_return_number'] as string | null) ?? null,
+      exchange_return_amount: row['exchange_return_amount'] != null ? Number(row['exchange_return_amount']) : null,
+      exchange_sale_number: (row['exchange_sale_number'] as string | null) ?? null,
+      exchange_sale_amount: row['exchange_sale_amount'] != null ? Number(row['exchange_sale_amount']) : null,
     })
   );
 
