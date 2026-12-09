@@ -988,6 +988,58 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX IF NOT EXISTS idx_compatible_models_normalized ON product_compatible_models(normalized_model);
         "#,
     },
+    Migration {
+        version: 25,
+        name: "025_offline_pos_storage_foundation",
+        up: r#"
+        -- Gate 6C: Dormant local offline POS storage foundation (online-first remains authoritative)
+        CREATE TABLE IF NOT EXISTS local_installation_metadata (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            installation_id TEXT NOT NULL CHECK (length(installation_id) = 36),
+            organization_id TEXT NOT NULL CHECK (length(organization_id) = 36) REFERENCES organizations(id) ON DELETE RESTRICT,
+            branch_id TEXT NOT NULL CHECK (length(branch_id) = 36) REFERENCES branches(id) ON DELETE RESTRICT,
+            device_id TEXT CHECK (device_id IS NULL OR length(device_id) = 36),
+            device_label TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS offline_pos_outbox (
+            local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE CHECK (length(event_id) = 36),
+            idempotency_key TEXT NOT NULL UNIQUE CHECK (length(trim(idempotency_key)) > 0),
+            payload_fingerprint TEXT NOT NULL CHECK (length(payload_fingerprint) = 64),
+            organization_id TEXT NOT NULL CHECK (length(organization_id) = 36) REFERENCES organizations(id) ON DELETE RESTRICT,
+            branch_id TEXT NOT NULL CHECK (length(branch_id) = 36) REFERENCES branches(id) ON DELETE RESTRICT,
+            device_id TEXT CHECK (device_id IS NULL OR length(device_id) = 36),
+            user_id TEXT NOT NULL CHECK (length(user_id) = 36) REFERENCES users(id) ON DELETE RESTRICT,
+            event_type TEXT NOT NULL CHECK (length(trim(event_type)) > 0),
+            payload_json TEXT NOT NULL,
+            sync_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (sync_status IN ('PENDING', 'SYNCED', 'FAILED', 'CONFLICT')),
+            retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            last_error TEXT,
+            local_created_at TEXT NOT NULL,
+            synced_at TEXT,
+            CHECK (
+                (sync_status = 'SYNCED' AND synced_at IS NOT NULL)
+                OR (sync_status <> 'SYNCED' AND synced_at IS NULL)
+            )
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_offline_outbox_status_seq
+            ON offline_pos_outbox (sync_status, local_seq ASC);
+        CREATE INDEX IF NOT EXISTS idx_offline_outbox_org_branch
+            ON offline_pos_outbox (organization_id, branch_id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_offline_pos_outbox_synced_immutable
+        BEFORE UPDATE ON offline_pos_outbox
+        FOR EACH ROW
+        WHEN OLD.sync_status = 'SYNCED'
+        BEGIN
+            SELECT RAISE(ABORT, 'SYNCED offline outbox events are immutable');
+        END;
+        "#,
+    },
 ];
 
 /// Migration engine that executes pending migrations deterministically in a transaction
@@ -1844,7 +1896,7 @@ mod tests {
         .unwrap();
 
         let applied = MigrationRunner::run(&mut conn).unwrap();
-        assert_eq!(applied, 6, "018-023 must apply on an existing 017 database");
+        assert_eq!(applied, MIGRATIONS.len() - 17, "018..latest must apply on an existing 017 database");
 
         let parties: i64 = conn.query_row("SELECT COUNT(*) FROM parties", [], |r| r.get(0)).unwrap();
         assert_eq!(parties, 3, "2 customers + 1 non-colliding supplier");

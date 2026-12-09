@@ -1,7 +1,10 @@
+pub mod backup;
 pub mod connection;
 pub mod errors;
 pub mod migrations;
+pub mod offline_foundation;
 pub mod postgres;
+pub mod restore;
 pub mod transaction;
 pub mod types;
 
