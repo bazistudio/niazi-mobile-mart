@@ -64,6 +64,7 @@ import { buildMobileRouter } from './routes/mobile.routes';
 import { buildHrRouter } from './routes/hr.routes';
 import { buildAccountsRouter } from './routes/accounts.routes';
 import { createSalesAnalyticsRouter } from './routes/sales_analytics.routes';
+import { buildOfflineDeviceRouter } from './routes/offline_device.routes';
 import { createVoucherRouter } from './routes/voucher.routes';
 import { BranchRepo } from './repositories/branch.repo';
 import {
@@ -400,6 +401,13 @@ async function main(): Promise<void> {
   const salesAnalyticsRouter = createSalesAnalyticsRouter(pool);
   app.use('/api/reports/sales-analytics', salesAnalyticsRouter);
   app.use('/api/v1/reports/sales-analytics', salesAnalyticsRouter);
+
+  // -------------------------------------------------------------------------
+  // Gate 6F-2: Remote Offline Device Authorization (Dormant by Default)
+  // -------------------------------------------------------------------------
+  const offlineDeviceRouter = buildOfflineDeviceRouter(pool);
+  app.use('/api/offline-devices', offlineDeviceRouter);
+  app.use('/api/v1/offline-devices', offlineDeviceRouter);
 
   // DEF-SALE-10: Protect org balances endpoint — was unauthenticated, exposed to any caller.
   // Now requires a valid JWT and organization-admin role.
