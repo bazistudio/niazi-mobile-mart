@@ -27,6 +27,7 @@ function WorkspaceHeaderActions({
   isLowStock,
   isDemand,
   isPurchases,
+  isAudit,
 }: {
   isOrgAdmin: boolean;
   canViewInvestVolume: boolean;
@@ -36,6 +37,7 @@ function WorkspaceHeaderActions({
   isLowStock: boolean;
   isDemand: boolean;
   isPurchases: boolean;
+  isAudit: boolean;
 }) {
   const [formatInMillions, setFormatInMillions] = useState(false);
   const { setAddProductOpen, stockThresholdFilter, setStockThresholdFilter } = useInventoryUIStore();
@@ -105,6 +107,19 @@ function WorkspaceHeaderActions({
             }`}
           >
             Stock
+          </Link>
+        )}
+
+        {canViewStock && (
+          <Link
+            to="/dashboard/shop-admin/inventory/audit"
+            className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
+              isAudit
+                ? 'border-[#006970] text-[#006970] dark:border-[#00B4BB] dark:text-[#00B4BB]'
+                : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300'
+            }`}
+          >
+            Inventory Audit
           </Link>
         )}
 
@@ -215,6 +230,7 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
   const isLowStock = pathname.includes('/dashboard/shop-admin/inventory/low-stock');
   const isDemand = pathname.includes('/dashboard/shop-admin/inventory/demand') || pathname.includes('/dashboard/shop-admin/inventory/import');
   const isPurchases = pathname.includes('/dashboard/shop-admin/inventory/purchases');
+  const isAudit = pathname.includes('/dashboard/shop-admin/inventory/audit');
 
   const isAdminReviewer =
     isOrgAdmin || normalizedRole === 'ADMIN' || normalizedRole === 'SHOP_ADMIN' || normalizedRole === 'OWNER';
@@ -297,12 +313,15 @@ export function InventoryWorkspaceLayout({ children }: { children?: React.ReactN
             isLowStock={isLowStock}
             isDemand={isDemand}
             isPurchases={isPurchases}
+            isAudit={isAudit}
           />
 
           {/* Bottom Row: Integrated Filter Bar */}
-          <div className="px-4 h-12 flex items-center">
-            <InventoryFilterBar />
-          </div>
+          {!isAudit && (
+            <div className="px-4 h-12 flex items-center">
+              <InventoryFilterBar />
+            </div>
+          )}
         </header>
 
         {/* Quarantined Returned Voucher Stock — Pending ADMIN Review Strip */}

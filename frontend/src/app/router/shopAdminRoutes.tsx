@@ -7,6 +7,7 @@ import { ShopAdminDashboard } from '@/features/dashboard/components/shop-admin/S
 import { POSPage } from '@/pages/dashboard/shop-admin/POSPage';
 import { ProductsPage } from '@/pages/dashboard/shop-admin/ProductsPage';
 import { InventoryWorkspaceLayout } from '@/features/inventory/components/InventoryWorkspaceLayout';
+import { InventoryAuditTab } from '@/features/inventory/components/InventoryAuditTab';
 import { InventoryProductsPage } from '@/pages/dashboard/shop-admin/inventory/InventoryProductsPage';
 import { InventoryStockPage } from '@/pages/dashboard/shop-admin/inventory/InventoryStockPage';
 import { InventoryLowStockPage } from '@/pages/dashboard/shop-admin/inventory/InventoryLowStockPage';
@@ -81,6 +82,14 @@ export const shopAdminCoreRoutes = (
         element={
           <PermissionGuard requiredPermission={PERMISSIONS.INVENTORY_VIEW} fallbackPath="/dashboard/shop-admin/inventory">
             <InventoryStockPage />
+          </PermissionGuard>
+        }
+      />
+      <Route
+        path="audit"
+        element={
+          <PermissionGuard requiredPermission={PERMISSIONS.INVENTORY_VIEW} fallbackPath="/dashboard/shop-admin/inventory">
+            <InventoryAuditTab />
           </PermissionGuard>
         }
       />
