@@ -270,3 +270,313 @@ describe('CONCURRENCY-01 — Repository-level amount invariant inside FOR UPDATE
   });
 
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Phase 3 Step 2B: Rollback Failure-Path & PoolClient.release(err) Verification
+// ═══════════════════════════════════════════════════════════════════════════════
+import { createAccount } from '../repositories/accounts.repo';
+import {
+  recordCustomerPayment,
+  setCustomerOpeningBalance,
+  CustomerRepoError,
+} from '../repositories/customer.repo';
+import { SupplierRepo, SupplierRepoError } from '../repositories/supplier.repo';
+import { createSalesReturn } from '../repositories/returns.repo';
+
+describe('Phase 3 Step 2B — Rollback Failure-Path & release(err) Verification', () => {
+  function makeRollbackMockPool(opts: {
+    failOnMatch: RegExp;
+    opError: Error;
+    rollbackError?: unknown;
+  }) {
+    const releaseCalls: Array<{ hasArg: boolean; arg: unknown }> = [];
+    const client = {
+      query: async (sql: string) => {
+        if (sql.trim() === 'BEGIN') return { rows: [], rowCount: 0 };
+        if (sql.trim() === 'ROLLBACK') {
+          if (opts.rollbackError !== undefined) throw opts.rollbackError;
+          return { rows: [], rowCount: 0 };
+        }
+        if (opts.failOnMatch.test(sql)) {
+          throw opts.opError;
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: (err?: unknown) => {
+        releaseCalls.push({ hasArg: err !== undefined, arg: err });
+      },
+    };
+    const pool = {
+      connect: async () => client,
+    } as unknown as Pool;
+    return { pool, releaseCalls };
+  }
+
+  test('RB-T01: createAccountWithOpeningBalance preserves op error & calls release(rollbackErr) once', async () => {
+    const opError = new Error('accounts insert failed');
+    const rbError = new Error('rollback socket closed');
+
+    // 1. Rollback succeeds -> release(undefined) once, original error preserved
+    const okMock = makeRollbackMockPool({ failOnMatch: /INSERT INTO business_accounts/, opError });
+    await assert.rejects(
+      () =>
+        createAccount(
+          okMock.pool,
+          {
+            name: 'Test Bank',
+            account_type: 'BANK',
+            account_holder_name: 'NMM',
+            account_number: '123456',
+            opening_balance: 1000,
+          },
+          'org-1',
+          'user-1'
+        ),
+      (err: unknown) => err === opError
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    // 2. Rollback fails with Error -> release(rbError) once, original error preserved
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /INSERT INTO business_accounts/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        createAccount(
+          failMock.pool,
+          {
+            name: 'Test Bank',
+            account_type: 'BANK',
+            account_holder_name: 'NMM',
+            account_number: '123456',
+            opening_balance: 1000,
+          },
+          'org-1',
+          'user-1'
+        ),
+      (err: unknown) => err === opError
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+
+    // 3. Non-Error rollback rejection -> wrapped in Error, original error preserved
+    const nonErrMock = makeRollbackMockPool({
+      failOnMatch: /INSERT INTO business_accounts/,
+      opError,
+      rollbackError: 'string-rollback-failure',
+    });
+    await assert.rejects(
+      () =>
+        createAccount(
+          nonErrMock.pool,
+          {
+            name: 'Test Bank',
+            account_type: 'BANK',
+            account_holder_name: 'NMM',
+            account_number: '123456',
+            opening_balance: 1000,
+          },
+          'org-1',
+          'user-1'
+        ),
+      (err: unknown) => err === opError
+    );
+    assert.strictEqual(nonErrMock.releaseCalls.length, 1);
+    assert.ok(nonErrMock.releaseCalls[0]!.arg instanceof Error);
+    assert.strictEqual((nonErrMock.releaseCalls[0]!.arg as Error).message, 'string-rollback-failure');
+  });
+
+  test('RB-T02: recordCustomerPayment preserves CustomerRepoError & calls release(rollbackErr) once', async () => {
+    const opError = new Error('customer lock query failed');
+    const rbError = new Error('rollback failed');
+
+    const okMock = makeRollbackMockPool({ failOnMatch: /FROM customers WHERE id = \$1 FOR UPDATE/, opError });
+    await assert.rejects(
+      () =>
+        recordCustomerPayment(
+          okMock.pool,
+          'cust-1',
+          { amount: 500, payment_method: 'CASH' },
+          'user-1',
+          'branch-1'
+        ),
+      (err: unknown) => err instanceof CustomerRepoError && err.message.includes('customer lock query failed')
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /FROM customers WHERE id = \$1 FOR UPDATE/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        recordCustomerPayment(
+          failMock.pool,
+          'cust-1',
+          { amount: 500, payment_method: 'CASH' },
+          'user-1',
+          'branch-1'
+        ),
+      (err: unknown) => err instanceof CustomerRepoError && err.message.includes('customer lock query failed')
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+  });
+
+  test('RB-T03: setCustomerOpeningBalance preserves CustomerRepoError & calls release(rollbackErr) once', async () => {
+    const opError = new Error('opening balance lock failed');
+    const rbError = new Error('rollback failed');
+
+    const okMock = makeRollbackMockPool({ failOnMatch: /FROM customers WHERE id = \$1 FOR UPDATE/, opError });
+    await assert.rejects(
+      () =>
+        setCustomerOpeningBalance(
+          okMock.pool,
+          'cust-1',
+          { amount: 1000, direction: 'debit', balance_as_of: '2026-01-01', notes: 'ob test' },
+          'user-1'
+        ),
+      (err: unknown) => err instanceof CustomerRepoError && err.message.includes('opening balance lock failed')
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /FROM customers WHERE id = \$1 FOR UPDATE/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        setCustomerOpeningBalance(
+          failMock.pool,
+          'cust-1',
+          { amount: 1000, direction: 'debit', balance_as_of: '2026-01-01', notes: 'ob test' },
+          'user-1'
+        ),
+      (err: unknown) => err instanceof CustomerRepoError && err.message.includes('opening balance lock failed')
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+  });
+
+  test('RB-T04: SupplierRepo.recordSupplierPayment preserves SupplierRepoError & calls release(rollbackErr) once', async () => {
+    const opError = new Error('supplier lock failed');
+    const rbError = new Error('rollback failed');
+
+    const okMock = makeRollbackMockPool({ failOnMatch: /FROM suppliers WHERE id = \$1 FOR UPDATE/, opError });
+    await assert.rejects(
+      () =>
+        new SupplierRepo(okMock.pool).recordSupplierPayment(
+          'sup-1',
+          { amount: 500, payment_method: 'CASH' },
+          'user-1',
+          'branch-1'
+        ),
+      (err: unknown) => err instanceof SupplierRepoError && err.message.includes('supplier lock failed')
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /FROM suppliers WHERE id = \$1 FOR UPDATE/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        new SupplierRepo(failMock.pool).recordSupplierPayment(
+          'sup-1',
+          { amount: 500, payment_method: 'CASH' },
+          'user-1',
+          'branch-1'
+        ),
+      (err: unknown) => err instanceof SupplierRepoError && err.message.includes('supplier lock failed')
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+  });
+
+  test('RB-T05: SupplierRepo.setSupplierOpeningBalance preserves SupplierRepoError & calls release(rollbackErr) once', async () => {
+    const opError = new Error('supplier ob lock failed');
+    const rbError = new Error('rollback failed');
+
+    const okMock = makeRollbackMockPool({ failOnMatch: /FROM suppliers WHERE id = \$1 FOR UPDATE/, opError });
+    await assert.rejects(
+      () =>
+        new SupplierRepo(okMock.pool).setSupplierOpeningBalance(
+          'sup-1',
+          { amount: 1000, balance_type: 'PAYABLE' },
+          'user-1'
+        ),
+      (err: unknown) => err instanceof SupplierRepoError && err.message.includes('supplier ob lock failed')
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /FROM suppliers WHERE id = \$1 FOR UPDATE/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        new SupplierRepo(failMock.pool).setSupplierOpeningBalance(
+          'sup-1',
+          { amount: 1000, balance_type: 'PAYABLE' },
+          'user-1'
+        ),
+      (err: unknown) => err instanceof SupplierRepoError && err.message.includes('supplier ob lock failed')
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+  });
+
+  test('RB-T06: createSalesReturn preserves op error & calls release(rollbackErr) once', async () => {
+    const opError = new Error('sales return lock failed');
+    const rbError = new Error('rollback failed');
+
+    const okMock = makeRollbackMockPool({ failOnMatch: /FROM sales WHERE id = \$1 FOR UPDATE/, opError });
+    await assert.rejects(
+      () =>
+        createSalesReturn(
+          okMock.pool,
+          {
+            sale_id: 'sale-1',
+            lines: [{ sale_line_id: 'line-1', quantity: 1 }],
+            refund_method: 'CASH',
+          },
+          'user-1'
+        ),
+      (err: unknown) => err === opError
+    );
+    assert.strictEqual(okMock.releaseCalls.length, 1);
+    assert.strictEqual(okMock.releaseCalls[0]!.hasArg, false);
+
+    const failMock = makeRollbackMockPool({
+      failOnMatch: /FROM sales WHERE id = \$1 FOR UPDATE/,
+      opError,
+      rollbackError: rbError,
+    });
+    await assert.rejects(
+      () =>
+        createSalesReturn(
+          failMock.pool,
+          {
+            sale_id: 'sale-1',
+            lines: [{ sale_line_id: 'line-1', quantity: 1 }],
+            refund_method: 'CASH',
+          },
+          'user-1'
+        ),
+      (err: unknown) => err === opError
+    );
+    assert.strictEqual(failMock.releaseCalls.length, 1);
+    assert.strictEqual(failMock.releaseCalls[0]!.arg, rbError);
+  });
+});
