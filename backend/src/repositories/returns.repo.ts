@@ -8,7 +8,7 @@ import { Pool, PoolClient } from 'pg';
 import { v4 as uuidv4 } from 'uuid';
 import { writeChangeLogEntry } from './change_log.repo';
 
-export type RefundMethod = 'CASH' | 'CREDIT' | 'ORIGINAL' | 'EXCHANGE';
+export type RefundMethod = 'CASH' | 'CREDIT' | 'CUSTOMER_CREDIT' | 'ORIGINAL' | 'EXCHANGE';
 export type ReturnStatus = 'COMPLETED' | 'VOIDED';
 
 export interface SalesReturn {
@@ -541,7 +541,11 @@ export async function createSalesReturn(
     }
 
     // Check whether the entire sale is fully refunded across all sale_lines
-    const allLinesRes = await client.query(
+    const allLinesRes = await client.query<{
+      id: string;
+      orig_qty: string | number;
+      returned_qty: string | number;
+    }>(
       `SELECT sl.id, sl.quantity AS orig_qty, COALESCE(SUM(srl.quantity), 0)::BIGINT AS returned_qty
        FROM sale_lines sl
        LEFT JOIN sales_return_lines srl ON srl.sale_line_id = sl.id
@@ -550,7 +554,7 @@ export async function createSalesReturn(
       [dto.sale_id]
     );
     const isFullyRefunded = allLinesRes.rows.length > 0 && allLinesRes.rows.every(
-      (r: any) => Number(r.returned_qty) >= Number(r.orig_qty)
+      (r) => Number(r.returned_qty) >= Number(r.orig_qty)
     );
 
     const salesReturn: SalesReturn = {
@@ -561,7 +565,7 @@ export async function createSalesReturn(
       customer_id: customerId,
       customer_name_snapshot: customerName,
       total_amount: totalReturnAmount,
-      refund_method: refundMethod === 'CREDIT' ? 'CUSTOMER_CREDIT' : (refundMethod as any),
+      refund_method: refundMethod === 'CREDIT' ? 'CUSTOMER_CREDIT' : refundMethod,
       status: 'COMPLETED',
       reason: dto.reason ?? null,
       notes: dto.notes ?? null,
