@@ -838,7 +838,10 @@ export async function processAtomicExchange(
         }
       }
 
-      if (tenderInputs.length === 0) {
+      // Only fall back to legacy payment_method / paid_amount when caller did NOT provide
+      // an explicit dto.payments array. An explicit CREDIT-only payments array must never
+      // synthesize a CASH tender.
+      if (tenderInputs.length === 0 && payments.length === 0) {
         const legacyMethod = normalizePaymentMethod(dto.payment_method ?? 'CASH');
         const rawPaid = dto.paid_amount !== undefined && dto.paid_amount !== null ? Number(dto.paid_amount) : exchangeDiff;
         if (legacyMethod !== 'CREDIT' && rawPaid > 0) {
