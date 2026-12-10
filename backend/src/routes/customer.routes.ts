@@ -622,22 +622,20 @@ export function createCustomerV1Router(pool: Pool): Router {
       const id = req.params['id'] as string;
       const callerIsOrgAdmin = isOrgAdmin(identity);
       const requestedBranchId = (req.query['branch_id'] as string)?.trim() || undefined;
+      const organizationId = identity.organization_id?.trim() || null;
 
-      let effectiveBranchId: string | null = null;
+      if (!organizationId) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'No organization assigned to your account' });
+        return;
+      }
+
       if (callerIsOrgAdmin) {
-        if (requestedBranchId) {
-          if (!canAccessBranch(identity, requestedBranchId)) {
-            res.status(403).json({ error: 'FORBIDDEN', message: 'Access to this branch is not authorized' });
-            return;
-          }
-          effectiveBranchId = requestedBranchId;
-        } else {
-          // Org Admin without branch_id query parameter views organization-wide ledger (all branches)
-          effectiveBranchId = null;
+        if (requestedBranchId && !canAccessBranch(identity, requestedBranchId)) {
+          res.status(403).json({ error: 'FORBIDDEN', message: 'Access to this branch is not authorized' });
+          return;
         }
       } else {
-        // Non-org-admin users are strictly locked to their assigned branch_id.
-        // If client sends a different branch_id, reject with 403 Forbidden.
+        // Non-org-admin users must belong to an assigned branch and cannot probe foreign branches.
         if (requestedBranchId && requestedBranchId !== identity.branch_id) {
           res.status(403).json({ error: 'FORBIDDEN', message: 'Cannot access ledger data for a foreign branch' });
           return;
@@ -646,11 +644,12 @@ export function createCustomerV1Router(pool: Pool): Router {
           res.status(403).json({ error: 'FORBIDDEN', message: 'No branch assigned to your account' });
           return;
         }
-        effectiveBranchId = identity.branch_id;
       }
 
-      // Rust: customer_service.get_statement(&id) — statement filtered by authorized branch if specified
-      const statement = await getCustomerStatement(pool, id, effectiveBranchId);
+      // Shared customer ledger: all authorized users in the organization retrieve the complete
+      // organization-wide customer statement (with per-row branch attribution preserved).
+      // An inherited active branch_id query param does not silently hide cross-branch history.
+      const statement = await getCustomerStatement(pool, id, null, organizationId);
       res.status(200).json(statement);
     } catch (err) {
       if (err instanceof CustomerRepoError && err.statusCode === 404) {

@@ -133,6 +133,17 @@ describe('GAP-05 — Customer Ledger Branch Isolation Suite', () => {
 
   before(async () => {
     pool = new Pool({ connectionString: TEST_DB_URL });
+
+    // Fail-closed DB identity gate: refuse to write fixtures to any non-test database
+    const idRes = await pool.query<{ db: string; host: string | null; port: number | null }>(
+      `SELECT current_database() AS db, inet_server_addr()::text AS host, inet_server_port() AS port`
+    );
+    assert.equal(
+      idRes.rows[0]?.db,
+      'niazi_local_test',
+      `SAFETY ABORT: Refusing to run against "${idRes.rows[0]?.db}". Only "niazi_local_test" is permitted.`
+    );
+
     const now = new Date().toISOString();
 
     // ── Seed branches ──────────────────────────────────────────────────────────
@@ -316,26 +327,26 @@ describe('GAP-05 — Customer Ledger Branch Isolation Suite', () => {
     return { status: res.status, body };
   }
 
-  // ── Test A: Org Admin, explicit branch_id — sees only that branch ─────────────
-  test('Test A — Org Admin with ?branch_id=BRANCH_A sees only Branch A entries', async () => {
+  // ── Test A: Org Admin with active branch_id — receives shared org-wide ledger ─
+  test('Test A — Org Admin with ?branch_id=BRANCH_A receives shared org-wide ledger (Branch A + Branch B)', async () => {
     const { status, body } = await getLedger(CUSTOMER_ID, tokenOrgAdmin, BRANCH_A);
+    const orgWide = await getLedger(CUSTOMER_ID, tokenOrgAdmin);
 
     assert.equal(status, 200, `Expected 200 but got ${status}: ${JSON.stringify(body)}`);
+    assert.equal(orgWide.status, 200);
     const entries = body['entries'] as Array<Record<string, unknown>>;
+    const orgEntries = orgWide.body['entries'] as Array<Record<string, unknown>>;
     assert.ok(Array.isArray(entries), 'entries must be an array');
-    assert.ok(entries.length > 0, 'Should have at least one Branch A entry');
+    assert.equal(entries.length, orgEntries.length, 'Active branch_id must not drop or duplicate entries');
 
-    for (const e of entries) {
-      assert.equal(
-        e['branch_id'],
-        BRANCH_A,
-        `Entry ${String(e['id'])} has branch_id=${String(e['branch_id'])}, expected BRANCH_A`
-      );
-    }
+    const ids = entries.map((e) => e['id'] as string);
+    assert.equal(new Set(ids).size, ids.length, 'Ledger must not contain duplicate entries');
+    assert.deepEqual(ids, orgEntries.map((e) => e['id'] as string), 'Order must match org-wide ledger');
 
-    // Branch B entries must not appear
-    const hasBranchB = entries.some((e) => e['branch_id'] === BRANCH_B);
-    assert.equal(hasBranchB, false, 'Branch B entry must not appear when filtered to BRANCH_A');
+    const branchIds = new Set(entries.map((e) => e['branch_id'] as string));
+    assert.ok(branchIds.has(BRANCH_A), 'Shared ledger must include BRANCH_A entries');
+    assert.ok(branchIds.has(BRANCH_B), 'Shared ledger must include BRANCH_B entries');
+    assert.equal(body['current_balance'], orgWide.body['current_balance'], 'Final balance must match org-wide balance');
   });
 
   // ── Test B: Org Admin, no branch_id — sees all branches ──────────────────────
@@ -360,24 +371,22 @@ describe('GAP-05 — Customer Ledger Branch Isolation Suite', () => {
     assert.ok(!('entries' in body), 'Response must not include entries on 403');
   });
 
-  // ── Test D: Branch Admin, no branch_id — restricted to own branch ─────────────
-  test('Test D — Branch A Admin without branch_id sees only Branch A entries', async () => {
+  // ── Test D: Branch Admin, no branch_id — receives shared org-wide ledger ─────
+  test('Test D — Branch A Admin without branch_id receives shared org-wide ledger (Branch A + Branch B)', async () => {
     const { status, body } = await getLedger(CUSTOMER_ID, tokenShopAdminA);
+    const orgWide = await getLedger(CUSTOMER_ID, tokenOrgAdmin);
 
     assert.equal(status, 200, `Expected 200 but got ${status}: ${JSON.stringify(body)}`);
+    assert.equal(orgWide.status, 200);
     const entries = body['entries'] as Array<Record<string, unknown>>;
+    const orgEntries = orgWide.body['entries'] as Array<Record<string, unknown>>;
     assert.ok(Array.isArray(entries), 'entries must be an array');
+    assert.deepEqual(entries, orgEntries, 'Branch A Admin must receive identical shared ledger rows & running balances');
+    assert.equal(body['current_balance'], orgWide.body['current_balance'], 'Final balance must match org-wide balance');
 
-    for (const e of entries) {
-      assert.equal(
-        e['branch_id'],
-        BRANCH_A,
-        `Entry ${String(e['id'])} has branch_id=${String(e['branch_id'])}, expected BRANCH_A`
-      );
-    }
-
-    const hasBranchB = entries.some((e) => e['branch_id'] === BRANCH_B);
-    assert.equal(hasBranchB, false, 'Branch B entries must not appear for a Branch A admin');
+    const branchIds = new Set(entries.map((e) => e['branch_id'] as string));
+    assert.ok(branchIds.has(BRANCH_A), 'Shared ledger must include BRANCH_A entries');
+    assert.ok(branchIds.has(BRANCH_B), 'Shared ledger must include BRANCH_B entries');
   });
 
   // ── Test E: GAP-01 — RETURN entry resolves to its own branch via sales_returns JOIN ─

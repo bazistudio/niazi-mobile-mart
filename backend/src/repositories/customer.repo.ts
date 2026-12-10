@@ -811,7 +811,8 @@ export async function getCustomerLedger(
 export async function getCustomerStatement(
   pool: Pool,
   customerId: string,
-  branchId?: string | null
+  branchId?: string | null,
+  organizationId?: string | null
 ): Promise<CustomerStatementDto> {
   const customer = await getCustomerById(pool, customerId);
   if (!customer) {
@@ -823,7 +824,13 @@ export async function getCustomerStatement(
   if (branchId && branchId.trim()) {
     queryParams.push(branchId.trim());
     // GAP-01: include v.branch_id (vouchers), ale.branch_id (digital account receipts), sr.branch_id (returns), and always include OPENING_BALANCE
-    branchFilterSql = ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id) = $2)`;
+    branchFilterSql += ` AND (cle.entry_type = 'OPENING_BALANCE' OR COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id) = $${queryParams.length})`;
+  }
+  if (organizationId && organizationId.trim()) {
+    queryParams.push(organizationId.trim());
+    // Tenant isolation: only include entries unattributed to a branch (e.g. OPENING_BALANCE)
+    // or attributed to a branch belonging to the caller's organization.
+    branchFilterSql += ` AND (b.id IS NULL OR b.organization_id = $${queryParams.length})`;
   }
 
   const result = await pool.query(
