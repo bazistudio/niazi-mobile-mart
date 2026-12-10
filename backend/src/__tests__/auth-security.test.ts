@@ -419,26 +419,43 @@ describe('Authentication Security — DB-backed', { skip: SKIP_DB ? 'DATABASE_UR
 
     test('AS-6: valid key + known username returns 200 and sets must_change_password', async () => {
       process.env['ADMIN_RECOVERY_KEY'] = RECOVERY_KEY;
-      const user = await createTestUser(pool);
-      createdUserIds.push(user.id);
+      const adminUser = await createTestUser(pool);
+      createdUserIds.push(adminUser.id);
+      await pool.query(`UPDATE users SET role = 'ADMIN' WHERE id = $1`, [adminUser.id]);
+
+      const cashierUser = await createTestUser(pool);
+      createdUserIds.push(cashierUser.id);
 
       try {
-        const resp = await fetch(`${baseUrl}/api/v1/auth/admin-recovery`, {
+        // Explicit negative check: CASHIER must be rejected with 403 FORBIDDEN
+        const cashierResp = await fetch(`${baseUrl}/api/v1/auth/admin-recovery`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.250.0.10' },
           body: JSON.stringify({
             recovery_key: RECOVERY_KEY,
-            target_username: user.username,
+            target_username: cashierUser.username,
             new_password: 'AdminReset456!',
           }),
         });
-        assert.equal(resp.status, 200, 'valid recovery must return 200');
+        assert.equal(cashierResp.status, 403, 'CASHIER account recovery must be forbidden (403)');
+
+        // Positive check: ADMIN user succeeds with 200
+        const resp = await fetch(`${baseUrl}/api/v1/auth/admin-recovery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.250.0.11' },
+          body: JSON.stringify({
+            recovery_key: RECOVERY_KEY,
+            target_username: adminUser.username,
+            new_password: 'AdminReset456!',
+          }),
+        });
+        assert.equal(resp.status, 200, 'valid ADMIN recovery must return 200');
 
         const body = await resp.json() as { must_change_password?: boolean };
         assert.equal(body.must_change_password, true, 'must_change_password must be true after recovery');
 
         // DB should reflect the reset
-        const row = await getUserRow(pool, user.id);
+        const row = await getUserRow(pool, adminUser.id);
         assert.equal(row.failed_login_attempts, 0, 'failed_login_attempts must be cleared after recovery');
         assert.equal(row.login_locked_until_ms, null, 'login lock must be cleared after recovery');
       } finally {
@@ -607,7 +624,7 @@ describe('Authentication Security — DB-backed', { skip: SKIP_DB ? 'DATABASE_UR
 
       const resp = await fetch(`${baseUrl}/api/v1/auth/admin-recovery`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.250.0.20' },
         body: JSON.stringify({
           recovery_key: rawRecoveryKey,
           target_username: adminUsername,
@@ -626,7 +643,7 @@ describe('Authentication Security — DB-backed', { skip: SKIP_DB ? 'DATABASE_UR
       // Attempting to reuse the exact same key must now fail with 401
       const reuseResp = await fetch(`${baseUrl}/api/v1/auth/admin-recovery`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.250.0.20' },
         body: JSON.stringify({
           recovery_key: rawRecoveryKey,
           target_username: adminUsername,

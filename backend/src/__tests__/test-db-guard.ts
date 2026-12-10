@@ -62,11 +62,12 @@ export function assertSafeTestDatabase(urlStr: string | undefined | null): Valid
     throw new Error(`FATAL SAFETY ABORT: Tests must target port 5432, got: ${port}.`);
   }
 
-  // 4. Strict database name check
+  // 4. Strict database name allowlist (isolated local test databases only)
+  const ALLOWED_TEST_DBS = new Set(['niazi_local_test', 'niazi_mobile_mart_test']);
   const pathname = decodeURIComponent(parsed.pathname.replace(/^\//, '')).trim();
-  if (pathname !== 'niazi_mobile_mart_test') {
+  if (!ALLOWED_TEST_DBS.has(pathname)) {
     throw new Error(
-      `FATAL SAFETY ABORT: Target database must be strictly "niazi_mobile_mart_test", got: "${pathname}". Execution aborted to protect development/production data.`
+      `FATAL SAFETY ABORT: Target database must be an allowed isolated test DB (${Array.from(ALLOWED_TEST_DBS).join(' or ')}), got: "${pathname}". Execution aborted to protect development/production data.`
     );
   }
 

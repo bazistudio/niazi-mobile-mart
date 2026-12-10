@@ -220,8 +220,6 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
     let server: http.Server;
     let baseUrl: string;
     let activeTestIdentity: RequestIdentity | null = null;
-    let originalListProducts: any;
-    let originalGetProductById: any;
     let originalJwtPrivateKey: string | undefined;
     let originalJwtPublicKey: string | undefined;
 
@@ -237,29 +235,21 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       process.env['JWT_PRIVATE_KEY'] = privateKey;
       process.env['JWT_PUBLIC_KEY'] = publicKey;
 
-      // Mock repository calls in-memory so test runs isolated without DB dependency
-      originalListProducts = productRepo.listProducts;
-      originalGetProductById = productRepo.getProductById;
-
-      (productRepo as any).listProducts = async (_pool: any, filter: any) => {
-        let items = [...sampleProducts];
-        if (filter.search) {
-          items = items.filter(p => p.name.includes(filter.search) || p.sku.includes(filter.search));
-        }
-        return items;
-      };
-
-      (productRepo as any).getProductById = async (_pool: any, id: string) => {
-        return sampleProducts.find(p => p.id === id) || null;
-      };
-
-      // Mock pool interface
+      // Mock pool interface (Node.js 24 ESM-safe: serves product fixtures via SQL query matching)
       const mockPool: any = {
-        query: async (sql: string, params: any[]) => {
+        query: async (sql: string, params: any[] = []) => {
           if (sql.includes('SELECT is_active, status, role FROM users')) {
             return {
               rows: [{ is_active: true, status: 'ACTIVE', role: activeTestIdentity?.role || 'STAFF' }],
             };
+          }
+          if (sql.includes('FROM products')) {
+            if (sql.includes('WHERE p.id = $1') || sql.includes('WHERE id = $1')) {
+              const targetId = params[0];
+              const match = sampleProducts.find((p) => p.id === targetId);
+              return { rows: match ? [match] : [] };
+            }
+            return { rows: [...sampleProducts] };
           }
           return { rows: [] };
         },
@@ -290,10 +280,6 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
     });
 
     after(async () => {
-      // Restore repository functions
-      (productRepo as any).listProducts = originalListProducts;
-      (productRepo as any).getProductById = originalGetProductById;
-
       // Restore original environment state
       if (originalJwtPrivateKey !== undefined) {
         process.env['JWT_PRIVATE_KEY'] = originalJwtPrivateKey;

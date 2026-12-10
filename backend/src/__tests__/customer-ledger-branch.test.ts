@@ -107,9 +107,9 @@ describe('GAP-05 — Customer Ledger Branch Isolation Suite', () => {
 
   const RUN_PREFIX = uuidv4().slice(0, 8);
 
-  // Fixed branch UUIDs — must match seeded branches in the test database
-  const BRANCH_A = '00000000-0000-0000-0000-aaaaaaaaaaaa';
-  const BRANCH_B = '00000000-0000-0000-0000-bbbbbbbbbbbb';
+  // Per-run isolated branch UUIDs to prevent cross-suite teardown collisions
+  const BRANCH_A = uuidv4();
+  const BRANCH_B = uuidv4();
 
   // User IDs
   const ORG_ADMIN_ID = uuidv4();
