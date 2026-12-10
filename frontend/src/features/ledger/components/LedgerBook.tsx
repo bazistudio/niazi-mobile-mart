@@ -161,7 +161,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
     e.stopPropagation();
     if (!isHydrated || !settings || !shopHeader) return;
     const currentBal = typeof entry.runningBalance === 'number' ? entry.runningBalance : (typeof entry.balance === 'number' ? entry.balance : 0);
-    const payAmt = entry.amount || 0;
+    const payAmt = entry.amount || entry.credit || entry.debit || 0;
     const refNo = entry.transactionId || entry.reference_number || entry.id;
 
     // For customer ledger rows linked to a POS sale, directly reprint the full sale invoice with customer + balance snapshot
@@ -582,7 +582,7 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                             onClick={() => {
                               const isSale = !isPayment && entry.debitAccount === "receivable";
                               const currentBal = typeof entry.runningBalance === 'number' ? entry.runningBalance : (typeof entry.balance === 'number' ? entry.balance : 0);
-                              const payAmt = entry.amount || 0;
+                              const payAmt = entry.amount || entry.credit || entry.debit || 0;
                               const prevBal = isSale ? (currentBal - payAmt) : (currentBal + payAmt);
                               setPreviewInvoiceItem({
                                 id: entry.reference_id || entry.transactionId || entry.id,

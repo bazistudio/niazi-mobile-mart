@@ -391,20 +391,50 @@ export const printFormatter = {
     html += '<tbody>';
 
     (timeline || []).forEach(entry => {
-      // PAYMENT entries go to the credit column for both customer and supplier.
-      // All other entry types (SALE for customer; PURCHASE for supplier; ADJUSTMENT) go to debit.
-      const isPayment = (entry.type || '').toUpperCase() === 'PAYMENT';
+      const entryType = (entry.type || '').toUpperCase();
+      const creditAmt: number =
+        typeof entry.credit === 'number'
+          ? entry.credit
+          : (entryType === 'PAYMENT' || entryType === 'RETURN' ? (entry.amount ?? 0) : 0);
+      const debitAmt: number =
+        typeof entry.debit === 'number'
+          ? entry.debit
+          : (creditAmt > 0 ? 0 : (entry.amount ?? 0));
       const bal: number = entry.runningBalance ?? entry.balance_after ?? 0;
-      const entryAmt: number = entry.amount ?? 0;
 
-      let displayDesc: string = entry.description || entry.type || '';
-      // Sanitize generic placeholders while keeping meaningful descriptions
-      if (!displayDesc || displayDesc.toLowerCase() === 'payment') {
+      let displayDesc = '';
+      const rawProducts: any[] = Array.isArray(entry.products)
+        ? entry.products
+        : Array.isArray(entry.items)
+          ? entry.items
+          : [];
+      const formatProdLine = (p: any): string => {
+        const name = p?.product_name || p?.productName || p?.name || '';
+        const specs = [
+          p?.category || p?.product_type || p?.type_name,
+          p?.quality || p?.quality_name,
+          p?.color || p?.color_name,
+          p?.brand || p?.brand_name,
+          p?.company || p?.company_name,
+        ]
+          .filter((v) => typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'any')
+          .join(' • ');
+        const qtyStr = typeof p?.quantity === 'number' && p.quantity > 1 ? ` (x${p.quantity})` : '';
+        return specs ? `${name}${qtyStr} — ${specs}` : `${name}${qtyStr}`;
+      };
+
+      if (rawProducts.length > 0) {
+        displayDesc = rawProducts.map(formatProdLine).filter(Boolean).join('<br/>');
+      } else if (entry.productSummary || entry.product_summary) {
+        displayDesc = String(entry.productSummary || entry.product_summary);
+      } else if (entryType === 'OPENING_BALANCE') {
+        displayDesc = 'Opening Balance';
+      } else if (entryType === 'PAYMENT') {
         displayDesc = isSupplier ? 'Supplier Payment' : 'Customer Payment';
-      } else if (!displayDesc || displayDesc.toLowerCase() === 'sale') {
-        displayDesc = 'Sale';
-      } else if (!displayDesc || displayDesc.toLowerCase() === 'purchase') {
-        displayDesc = 'Purchase';
+      } else if (entryType === 'RETURN') {
+        displayDesc = 'Sales Return';
+      } else {
+        displayDesc = entry.description || entry.type || '-';
       }
 
       const entryBalDisplay = Math.abs(bal).toLocaleString() + (bal < 0 ? ' CR' : ' DR');
@@ -413,8 +443,8 @@ export const printFormatter = {
       html += '<td style="padding: 5px;">' + new Date(entry.timestamp || entry.createdAt || Date.now()).toLocaleDateString() + '</td>';
       html += '<td style="padding: 5px;">' + (entry.transactionId || entry.invoiceNo || entry.reference || '-') + '</td>';
       html += '<td style="padding: 5px;">' + displayDesc + '</td>';
-      html += '<td style="text-align: right; padding: 5px;">' + (!isPayment ? entryAmt.toLocaleString() : '-') + '</td>';
-      html += '<td style="text-align: right; padding: 5px;">' + (isPayment ? entryAmt.toLocaleString() : '-') + '</td>';
+      html += '<td style="text-align: right; padding: 5px;">' + (debitAmt > 0 ? debitAmt.toLocaleString() : '-') + '</td>';
+      html += '<td style="text-align: right; padding: 5px;">' + (creditAmt > 0 ? creditAmt.toLocaleString() : '-') + '</td>';
       html += '<td style="text-align: right; padding: 5px;">Rs ' + entryBalDisplay + '</td>';
       html += '</tr>';
     });
@@ -535,7 +565,12 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
           const isPaymentReceipt =
             title.toLowerCase().includes('payment') ||
             /^(RCP|PAY)-/i.test(invoice.invoiceNo || '');
-          const isReturn = !isPaymentReceipt && ((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0));
+          const isReturn =
+            !isPaymentReceipt &&
+            (/^RET-/i.test(invoice.invoiceNo || '') ||
+              title.toLowerCase().includes('return') ||
+              (invoice.total || 0) < 0 ||
+              (invoice.items || []).some(i => i.qty < 0));
           const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance
@@ -773,7 +808,12 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
           const isPaymentReceipt =
             title.toLowerCase().includes('payment') ||
             /^(RCP|PAY)-/i.test(invoice.invoiceNo || '');
-          const isReturn = !isPaymentReceipt && ((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0));
+          const isReturn =
+            !isPaymentReceipt &&
+            (/^RET-/i.test(invoice.invoiceNo || '') ||
+              title.toLowerCase().includes('return') ||
+              (invoice.total || 0) < 0 ||
+              (invoice.items || []).some(i => i.qty < 0));
           const currentInvoiceTotal = Number(invoice.total || 0);
           const calculatedBal = typeof invoice.currentBalance === 'number'
             ? invoice.currentBalance

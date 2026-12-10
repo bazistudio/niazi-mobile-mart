@@ -856,10 +856,7 @@ export async function getCustomerStatement(
      ) ex ON s.id IS NOT NULL
      LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND v.voucher_number = cle.reference_number)
      LEFT JOIN LATERAL (
-       SELECT CASE
-                WHEN COUNT(*) > 1 THEN 'Multi Product'
-                ELSE MIN(sl.product_name_snapshot)
-              END AS product_summary
+       SELECT STRING_AGG(sl.product_name_snapshot, '<br/>') AS product_summary
        FROM sale_lines sl
        WHERE sl.sale_id = s.id
      ) si_agg ON s.id IS NOT NULL
