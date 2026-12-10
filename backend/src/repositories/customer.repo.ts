@@ -1070,6 +1070,7 @@ export async function recordCustomerPayment(
 
   const { v4: uuidv4 } = await import('uuid');
   const client: PoolClient = await pool.connect();
+  let rollbackErr: Error | undefined;
 
   try {
     await client.query('BEGIN');
@@ -1265,12 +1266,16 @@ export async function recordCustomerPayment(
       new_balance: balanceAfter,
     };
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
     if (err instanceof CustomerRepoError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     throw new CustomerRepoError(`Failed to record customer payment: ${msg}`, 500);
   } finally {
-    client.release();
+    client.release(rollbackErr);
   }
 }
 
@@ -1364,6 +1369,7 @@ export async function setCustomerOpeningBalance(
   }
 
   const client: PoolClient = await pool.connect();
+  let rollbackErr: Error | undefined;
 
   try {
     await client.query('BEGIN');
@@ -1481,7 +1487,11 @@ export async function setCustomerOpeningBalance(
       balance_as_of: balanceAsOf,
     };
   } catch (err: unknown) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
     // PostgreSQL unique-violation on the partial index (migration 040)
     if ((err as { code?: string }).code === '23505') {
       throw new CustomerRepoError(
@@ -1494,6 +1504,6 @@ export async function setCustomerOpeningBalance(
     const msg = err instanceof Error ? err.message : String(err);
     throw new CustomerRepoError(`Failed to set opening balance: ${msg}`, 500);
   } finally {
-    client.release();
+    client.release(rollbackErr);
   }
 }

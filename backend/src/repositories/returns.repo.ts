@@ -215,6 +215,7 @@ export async function createSalesReturn(
   const refundMethod = validateRefundMethod(dto.refund_method);
 
   const client = await pool.connect();
+  let rollbackErr: Error | undefined;
   try {
     await client.query('BEGIN');
 
@@ -602,10 +603,14 @@ export async function createSalesReturn(
       cash_refunded: cashRefunded,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(rollbackErr);
   }
 }
 

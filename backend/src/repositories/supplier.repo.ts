@@ -748,6 +748,7 @@ export class SupplierRepo {
     }
 
     const client: PoolClient = await this.pool.connect();
+    let rollbackErr: Error | undefined;
     try {
       await client.query('BEGIN');
 
@@ -896,13 +897,17 @@ export class SupplierRepo {
         new_balance: balanceAfter,
       };
     } catch (err) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+      }
       if (err instanceof SupplierRepoError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       console.error('[SupplierRepo.recordSupplierPayment] Error:', err);
       throw new SupplierRepoError(`Failed to record supplier payment: ${msg}`, 500);
     } finally {
-      client.release();
+      client.release(rollbackErr);
     }
   }
 
@@ -918,6 +923,7 @@ export class SupplierRepo {
     const balanceType = dto.balance_type === 'ADVANCE' ? 'ADVANCE' : 'PAYABLE';
 
     const client: PoolClient = await this.pool.connect();
+    let rollbackErr: Error | undefined;
     try {
       await client.query('BEGIN');
 
@@ -981,7 +987,11 @@ export class SupplierRepo {
         new_balance: balanceAfter,
       };
     } catch (err) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+      }
       if (err instanceof SupplierRepoError) throw err;
       const pgCode = (err as { code?: string })?.code;
       if (pgCode === '23505') {
@@ -990,7 +1000,7 @@ export class SupplierRepo {
       const msg = err instanceof Error ? err.message : String(err);
       throw new SupplierRepoError(`Failed to set supplier opening balance: ${msg}`, 500);
     } finally {
-      client.release();
+      client.release(rollbackErr);
     }
   }
 

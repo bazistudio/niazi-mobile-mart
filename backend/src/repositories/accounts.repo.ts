@@ -169,6 +169,7 @@ export async function createAccount(
   }
 
   const client: PoolClient = await pool.connect();
+  let rollbackErr: Error | undefined;
   try {
     await client.query('BEGIN');
 
@@ -238,10 +239,14 @@ export async function createAccount(
       current_balance: openingBalance,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(rollbackErr);
   }
 }
 
