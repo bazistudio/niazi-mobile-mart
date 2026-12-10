@@ -28,6 +28,9 @@ export interface HistoryItem {
   };
   productSummary?: string | null;
   productCount?: number;
+  branchId?: string | null;
+  branchName?: string | null;
+  branchCode?: string | null;
 }
 
 export interface HistoryUserCount {
@@ -60,6 +63,7 @@ export interface HistoryFilterParams {
   status?: string;
   search?: string;
   branch_id?: string | null;
+  organization_id?: string | null;
 }
 
 export class HistoryRepoError extends Error {
@@ -200,7 +204,10 @@ export async function listHistoryItems(
           WHEN COALESCE(sl.cnt, 0) > 1 THEN 'Multi Product'
           ELSE sl.first_name
         END                                            AS product_summary,
-        COALESCE(sl.cnt, 0)::INT                       AS product_count
+        COALESCE(sl.cnt, 0)::INT                       AS product_count,
+        s.branch_id                                    AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM sales s
       LEFT JOIN users u ON u.id = s.performed_by
       LEFT JOIN LATERAL (
@@ -243,7 +250,10 @@ export async function listHistoryItems(
         COALESCE(v.performed_by, '')                   AS created_by_id,
         COALESCE(u.name, u.username, 'System')    AS created_by_name,
         v.product_name                                 AS product_summary,
-        1::INT                                         AS product_count
+        1::INT                                         AS product_count,
+        v.branch_id                                    AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM pos_direct_vouchers v
       LEFT JOIN users u ON u.id = v.performed_by
       WHERE v.voucher_type != 'INSTANT_INVENTORY'
@@ -287,7 +297,10 @@ export async function listHistoryItems(
           WHEN COALESCE(pl.cnt, 0) > 1 THEN 'Multi Product'
           ELSE pl.first_name
         END                                            AS product_summary,
-        COALESCE(pl.cnt, 0)::INT                       AS product_count
+        COALESCE(pl.cnt, 0)::INT                       AS product_count,
+        p.branch_id                                    AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM purchases p
       LEFT JOIN suppliers s ON s.id = p.supplier_id
       LEFT JOIN users u ON u.id = p.performed_by
@@ -314,9 +327,9 @@ export async function listHistoryItems(
     // Unfiltered queries return all payment records.
     {
       let custClause = '';
-      if (filter?.branch_id) {
-        custClause += ` AND COALESCE(cm.branch_id, ale.branch_id, u.branch_id) = $${paramIdx++}`;
-        allParams.push(filter.branch_id);
+      if (filter?.organization_id) {
+        custClause += ` AND (b.id IS NULL OR b.organization_id = $${paramIdx++})`;
+        allParams.push(filter.organization_id);
       }
       if (filter?.startDate) {
         custClause += ` AND cle.created_at::timestamptz >= $${paramIdx++}::timestamptz`;
@@ -347,7 +360,10 @@ export async function listHistoryItems(
           COALESCE(cle.performed_by, '')                 AS created_by_id,
           COALESCE(u.name, u.username, 'System')    AS created_by_name,
           NULL::TEXT                                     AS product_summary,
-          0::INT                                         AS product_count
+          0::INT                                         AS product_count,
+          COALESCE(cm.branch_id, ale.branch_id, u.branch_id) AS branch_id,
+          b.name                                         AS branch_name,
+          b.code                                         AS branch_code
         FROM customer_ledger_entries cle
         LEFT JOIN customers c ON c.id = cle.customer_id
         LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id AND cm.movement_type = 'CUSTOMER_PAYMENT'
@@ -361,6 +377,7 @@ export async function listHistoryItems(
           LIMIT 1
         ) ale ON TRUE
         LEFT JOIN users u ON u.id = cle.performed_by
+        LEFT JOIN branches b ON b.id = COALESCE(cm.branch_id, ale.branch_id, u.branch_id)
         WHERE cle.entry_type = 'PAYMENT'
           AND cle.credit > 0
           AND NOT EXISTS (SELECT 1 FROM sales s_chk WHERE s_chk.id = cle.reference_id)
@@ -406,7 +423,10 @@ export async function listHistoryItems(
           COALESCE(sle.performed_by, '')                 AS created_by_id,
           COALESCE(u.name, u.username, 'System')    AS created_by_name,
           NULL::TEXT                                     AS product_summary,
-          0::INT                                         AS product_count
+          0::INT                                         AS product_count,
+          COALESCE(cm.branch_id, ale.branch_id, u.branch_id) AS branch_id,
+          NULL::TEXT                                     AS branch_name,
+          NULL::TEXT                                     AS branch_code
         FROM supplier_ledger_entries sle
         LEFT JOIN suppliers sup ON sup.id = sle.supplier_id
         LEFT JOIN cash_movements cm ON cm.reference_id = sle.reference_id AND cm.movement_type = 'SUPPLIER_PAYMENT'
@@ -452,7 +472,10 @@ export async function listHistoryItems(
         COALESCE(e.performed_by, '')                   AS created_by_id,
         COALESCE(u.name, u.username, 'System')    AS created_by_name,
         NULL::TEXT                                     AS product_summary,
-        0::INT                                         AS product_count
+        0::INT                                         AS product_count,
+        e.branch_id                                    AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM expenses e
       LEFT JOIN expense_categories ec ON ec.id = e.category_id
       LEFT JOIN users u ON u.id = e.performed_by
@@ -493,7 +516,10 @@ export async function listHistoryItems(
           WHEN COALESCE(srl.cnt, 0) > 1 THEN 'Multi Product'
           ELSE srl.first_name
         END                                            AS product_summary,
-        COALESCE(srl.cnt, 0)::INT                      AS product_count
+        COALESCE(srl.cnt, 0)::INT                      AS product_count,
+        sr.branch_id                                   AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM sales_returns sr
       LEFT JOIN users u ON u.id = sr.performed_by
       LEFT JOIN LATERAL (
@@ -532,7 +558,10 @@ export async function listHistoryItems(
         COALESCE(vr.performed_by, '')                  AS created_by_id,
         COALESCE(u.name, u.username, 'System')    AS created_by_name,
         vr.product_name_snapshot                       AS product_summary,
-        1::INT                                         AS product_count
+        1::INT                                         AS product_count,
+        v.branch_id                                    AS branch_id,
+        NULL::TEXT                                     AS branch_name,
+        NULL::TEXT                                     AS branch_code
       FROM pos_voucher_returns vr
       LEFT JOIN pos_direct_vouchers v ON v.id = vr.voucher_id
       LEFT JOIN users u ON u.id = vr.performed_by
@@ -605,6 +634,9 @@ export async function listHistoryItems(
       },
       productSummary: (r.product_summary as string | null) ?? null,
       productCount: Number(r.product_count ?? 0),
+      branchId: (r.branch_id as string | null) ?? null,
+      branchName: (r.branch_name as string | null) ?? null,
+      branchCode: (r.branch_code as string | null) ?? null,
     }));
 
     const userCounts: HistoryUserCount[] = (userCountsRes?.rows ?? []).map((r) => ({

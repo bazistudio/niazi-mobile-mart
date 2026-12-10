@@ -75,6 +75,8 @@ export function createHistoryRouter(pool: Pool): Router {
         search: (req.query['search'] as string) || undefined,
         // F-04: Non-org-admins locked to assigned branch; cannot override via query param.
         branch_id: callerIsOrgAdmin ? (req.query['branch_id'] as string) || null : identity.branch_id,
+        // Step 2: Authenticated organization identity (never client-supplied) for shared customer payment visibility.
+        organization_id: identity.organization_id,
       };
 
       const result = await listHistoryItems(pool, filter);
