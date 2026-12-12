@@ -181,10 +181,26 @@ test('NMM-DIGITAL-PAYMENTS-EXCHANGE-FOCUSED-REGRESSION-COMPLETION-001 (niazi_loc
       assert.equal(suppHistA.length, 1, 'Supplier EasyPaisa payment must appear once in Branch A History');
       assert.equal(suppHistA[0].party.name, `Test Supplier ${tag}`);
 
-      // History under Branch B: neither Branch A payment visible
-      const histB = await listHistoryItems(pool, { branch_id: branchBId, type: 'payment', limit: 200 });
-      assert.equal(histB.data.filter((h) => h.referenceId === custPay.reference_number).length, 0);
-      assert.equal(histB.data.filter((h) => h.referenceId === suppPay.reference_number).length, 0);
+      // History under Branch B (same org):
+      // Step 2 (89198d5) contract: customer payments are visible organization-wide across branches
+      // with original branch attribution preserved, while supplier payouts remain branch-isolated.
+      const histB = await listHistoryItems(pool, { branch_id: branchBId, organization_id: orgId, type: 'payment', limit: 200 });
+      const custHistB = histB.data.filter((h) => h.referenceId === custPay.reference_number);
+      assert.equal(custHistB.length, 1, 'Same-org Branch B must see Branch A customer EasyPaisa payment (Step 2 contract)');
+      assert.equal(histB.data.filter((h) => h.referenceId === suppPay.reference_number).length, 0, 'Supplier payout must remain branch-isolated');
+
+      // Different-organization isolation: another org must never see this organization's customer payment
+      const histOtherOrg = await listHistoryItems(pool, {
+        branch_id: branchBId,
+        organization_id: '00000000-0000-0000-0000-000000000000',
+        type: 'payment',
+        limit: 200,
+      });
+      assert.equal(
+        histOtherOrg.data.filter((h) => h.referenceId === custPay.reference_number).length,
+        0,
+        'Different organization must not see customer EasyPaisa payment'
+      );
     });
 
     // ── 2. Exchange Audit Entry (Zero-Diff, POS-Paid-Diff, Unpaid-Diff) ──
