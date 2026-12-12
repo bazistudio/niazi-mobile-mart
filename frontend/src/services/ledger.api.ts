@@ -15,6 +15,17 @@ import { httpClient } from '@/lib/http/httpClient';
 
 // ─── Statement DTOs (mirrors backend CustomerStatementDto / SupplierStatementDto) ──
 
+export interface LedgerStatementProduct {
+  product_name: string;
+  quantity: number;
+  unit_price: number;
+  category: string | null;
+  quality: string | null;
+  color: string | null;
+  brand: string | null;
+  company: string | null;
+}
+
 export interface LedgerStatementEntry {
   id: string;
   date: string;
@@ -29,7 +40,13 @@ export interface LedgerStatementEntry {
   branch_name?: string | null;
   branch_code?: string | null;
   product_summary?: string | null;
+  products?: LedgerStatementProduct[];
+  exchange_return_products?: LedgerStatementProduct[];
   sale_total?: number | null;
+  exchange_return_number?: string | null;
+  exchange_return_amount?: number | null;
+  exchange_sale_number?: string | null;
+  exchange_sale_amount?: number | null;
 }
 
 export interface CustomerStatementDto {
@@ -72,7 +89,13 @@ export interface LedgerTimelineEntry {
   branch_name?: string | null;
   branch_code?: string | null;
   product_summary?: string | null;
+  products?: LedgerStatementProduct[];
+  exchange_return_products?: LedgerStatementProduct[];
   sale_total?: number | null;
+  exchange_return_number?: string | null;
+  exchange_return_amount?: number | null;
+  exchange_sale_number?: string | null;
+  exchange_sale_amount?: number | null;
 }
 
 export interface PartyLedgerResponse {
@@ -165,7 +188,13 @@ function mapCustomerEntry(entry: LedgerStatementEntry): LedgerTimelineEntry {
     branch_name: entry.branch_name ?? null,
     branch_code: entry.branch_code ?? null,
     product_summary: entry.product_summary ?? null,
+    products: Array.isArray(entry.products) ? entry.products : [],
+    exchange_return_products: Array.isArray(entry.exchange_return_products) ? entry.exchange_return_products : [],
     sale_total: entry.sale_total ?? null,
+    exchange_return_number: entry.exchange_return_number ?? null,
+    exchange_return_amount: entry.exchange_return_amount ?? null,
+    exchange_sale_number: entry.exchange_sale_number ?? null,
+    exchange_sale_amount: entry.exchange_sale_amount ?? null,
   };
 }
 

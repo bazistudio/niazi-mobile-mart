@@ -162,6 +162,17 @@ export interface CustomerLedgerEntry {
   created_at: string;
 }
 
+export interface CustomerStatementProductDto {
+  product_name: string;
+  quantity: number;
+  unit_price: number;
+  category: string | null;
+  quality: string | null;
+  color: string | null;
+  brand: string | null;
+  company: string | null;
+}
+
 export interface CustomerStatementRowDto {
   id: string;
   date: string;
@@ -176,6 +187,8 @@ export interface CustomerStatementRowDto {
   branch_name?: string | null;
   branch_code?: string | null;
   product_summary?: string | null;
+  products?: CustomerStatementProductDto[];
+  exchange_return_products?: CustomerStatementProductDto[];
   sale_total?: number | null;
   exchange_return_number?: string | null;
   exchange_return_amount?: number | null;
@@ -839,7 +852,9 @@ export async function getCustomerStatement(
             COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id) AS branch_id,
             b.name AS branch_name,
             b.code AS branch_code,
-            COALESCE(si_agg.product_summary, v.product_name) AS product_summary,
+            COALESCE(si_agg.product_summary, sr_agg.product_summary, v.product_name) AS product_summary,
+            COALESCE(si_agg.products, sr_agg.products, '[]'::json) AS products,
+            COALESCE(ex_ret_prods.products, '[]'::json) AS exchange_return_products,
             COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total,
             COALESCE(ex.exchange_return_number, ex_ret.exchange_return_number) AS exchange_return_number,
             COALESCE(ex.exchange_return_amount, ex_ret.exchange_return_amount) AS exchange_return_amount,
@@ -848,7 +863,8 @@ export async function getCustomerStatement(
      FROM customer_ledger_entries cle
      LEFT JOIN sales s ON s.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND s.invoice_number = cle.reference_number)
      LEFT JOIN LATERAL (
-       SELECT er.return_number AS exchange_return_number,
+       SELECT er.id AS exchange_return_id,
+              er.return_number AS exchange_return_number,
               er.total_amount AS exchange_return_amount,
               s.invoice_number AS exchange_sale_number,
               s.total_amount AS exchange_sale_amount
@@ -861,10 +877,57 @@ export async function getCustomerStatement(
        ORDER BY sp.created_at DESC, sp.id DESC
        LIMIT 1
      ) ex ON s.id IS NOT NULL
+     LEFT JOIN LATERAL (
+       SELECT COALESCE(
+                JSON_AGG(
+                  JSON_BUILD_OBJECT(
+                    'product_name', COALESCE(srl.product_name_snapshot, sl.product_name_snapshot, p.name),
+                    'quantity', srl.quantity,
+                    'unit_price', srl.unit_price,
+                    'category', pt.name,
+                    'quality', q.name,
+                    'color', c.name,
+                    'brand', br.name,
+                    'company', cmp.name
+                  ) ORDER BY srl.created_at ASC, srl.id ASC
+                ),
+                '[]'::json
+              ) AS products
+       FROM sales_return_lines srl
+       LEFT JOIN sale_lines sl ON sl.id = srl.sale_line_id
+       LEFT JOIN products p ON p.id = COALESCE(srl.product_id, sl.product_id)
+       LEFT JOIN product_types pt ON pt.id = p.type_id
+       LEFT JOIN qualities q ON q.id = p.quality_id
+       LEFT JOIN colors c ON c.id = p.color_id
+       LEFT JOIN brands br ON br.id = p.brand_id
+       LEFT JOIN companies cmp ON cmp.id = p.company_id
+       WHERE srl.return_id = ex.exchange_return_id
+     ) ex_ret_prods ON ex.exchange_return_id IS NOT NULL
      LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND v.voucher_number = cle.reference_number)
      LEFT JOIN LATERAL (
-       SELECT STRING_AGG(sl.product_name_snapshot, '<br/>') AS product_summary
+       SELECT STRING_AGG(sl.product_name_snapshot, '<br/>' ORDER BY sl.created_at ASC, sl.id ASC) AS product_summary,
+              COALESCE(
+                JSON_AGG(
+                  JSON_BUILD_OBJECT(
+                    'product_name', sl.product_name_snapshot,
+                    'quantity', sl.quantity,
+                    'unit_price', sl.unit_price,
+                    'category', pt.name,
+                    'quality', q.name,
+                    'color', c.name,
+                    'brand', br.name,
+                    'company', cmp.name
+                  ) ORDER BY sl.created_at ASC, sl.id ASC
+                ),
+                '[]'::json
+              ) AS products
        FROM sale_lines sl
+       LEFT JOIN products p ON p.id = sl.product_id
+       LEFT JOIN product_types pt ON pt.id = p.type_id
+       LEFT JOIN qualities q ON q.id = p.quality_id
+       LEFT JOIN colors c ON c.id = p.color_id
+       LEFT JOIN brands br ON br.id = p.brand_id
+       LEFT JOIN companies cmp ON cmp.id = p.company_id
        WHERE sl.sale_id = s.id
      ) si_agg ON s.id IS NOT NULL
      LEFT JOIN cash_movements cm ON cm.reference_id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND cm.reference_number = cle.reference_number)
@@ -877,7 +940,34 @@ export async function getCustomerStatement(
        ORDER BY a.created_at DESC, a.id DESC
        LIMIT 1
      ) ale ON TRUE
-     LEFT JOIN sales_returns sr ON sr.id = cle.reference_id
+     LEFT JOIN sales_returns sr ON sr.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND sr.return_number = cle.reference_number)
+     LEFT JOIN LATERAL (
+       SELECT STRING_AGG(COALESCE(srl.product_name_snapshot, sl.product_name_snapshot, p.name), '<br/>' ORDER BY srl.created_at ASC, srl.id ASC) AS product_summary,
+              COALESCE(
+                JSON_AGG(
+                  JSON_BUILD_OBJECT(
+                    'product_name', COALESCE(srl.product_name_snapshot, sl.product_name_snapshot, p.name),
+                    'quantity', srl.quantity,
+                    'unit_price', srl.unit_price,
+                    'category', pt.name,
+                    'quality', q.name,
+                    'color', c.name,
+                    'brand', br.name,
+                    'company', cmp.name
+                  ) ORDER BY srl.created_at ASC, srl.id ASC
+                ),
+                '[]'::json
+              ) AS products
+       FROM sales_return_lines srl
+       LEFT JOIN sale_lines sl ON sl.id = srl.sale_line_id
+       LEFT JOIN products p ON p.id = COALESCE(srl.product_id, sl.product_id)
+       LEFT JOIN product_types pt ON pt.id = p.type_id
+       LEFT JOIN qualities q ON q.id = p.quality_id
+       LEFT JOIN colors c ON c.id = p.color_id
+       LEFT JOIN brands br ON br.id = p.brand_id
+       LEFT JOIN companies cmp ON cmp.id = p.company_id
+       WHERE srl.return_id = sr.id
+     ) sr_agg ON sr.id IS NOT NULL
      LEFT JOIN LATERAL (
        SELECT sr.return_number AS exchange_return_number,
               sr.total_amount AS exchange_return_amount,
@@ -915,6 +1005,30 @@ export async function getCustomerStatement(
       branch_name: (row['branch_name'] as string | null) ?? null,
       branch_code: (row['branch_code'] as string | null) ?? null,
       product_summary: (row['product_summary'] as string | null) ?? null,
+      products: Array.isArray(row['products'])
+        ? (row['products'] as Record<string, unknown>[]).map((p) => ({
+            product_name: String(p['product_name'] ?? ''),
+            quantity: Number(p['quantity'] ?? 1),
+            unit_price: Number(p['unit_price'] ?? 0),
+            category: (p['category'] as string | null) ?? null,
+            quality: (p['quality'] as string | null) ?? null,
+            color: (p['color'] as string | null) ?? null,
+            brand: (p['brand'] as string | null) ?? null,
+            company: (p['company'] as string | null) ?? null,
+          }))
+        : [],
+      exchange_return_products: Array.isArray(row['exchange_return_products'])
+        ? (row['exchange_return_products'] as Record<string, unknown>[]).map((p) => ({
+            product_name: String(p['product_name'] ?? ''),
+            quantity: Number(p['quantity'] ?? 1),
+            unit_price: Number(p['unit_price'] ?? 0),
+            category: (p['category'] as string | null) ?? null,
+            quality: (p['quality'] as string | null) ?? null,
+            color: (p['color'] as string | null) ?? null,
+            brand: (p['brand'] as string | null) ?? null,
+            company: (p['company'] as string | null) ?? null,
+          }))
+        : [],
       sale_total: row['sale_total'] != null ? Number(row['sale_total']) : null,
       exchange_return_number: (row['exchange_return_number'] as string | null) ?? null,
       exchange_return_amount: row['exchange_return_amount'] != null ? Number(row['exchange_return_amount']) : null,
