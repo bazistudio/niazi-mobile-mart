@@ -157,6 +157,8 @@ export interface SaleSession {
   checkoutIdempotencyKey?: string | null;
   linkedInvoiceId?: string;
   linkedSourceType?: 'SALE' | 'VOUCHER';
+  linkedOriginalPaymentMethod?: string | null;
+  linkedOriginalPaymentStatus?: string | null;
   linkedVoucher?: LinkedVoucherMetadata | null;
   voucherReturnIdempotencyKey?: string | null;
   // Phase 1B: two-stage Cash Return state machine.
@@ -221,7 +223,7 @@ interface PosStore {
     refundMethod?: 'CASH' | 'CREDIT';
     voucherRefundMethod?: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'>;
     refundAccountId?: string | null;
-    paymentBreakdown?: { method: string; amount: number }[];
+    paymentBreakdown?: { method: string; amount: number; account_id?: string | null }[];
   }) => Promise<any>;
   setLastInvoice: (invoice: InvoiceDocument | null) => void;
 
@@ -580,6 +582,8 @@ export const usePosStore = create<PosStore>()(
               checkoutIdempotencyKey: null,
               linkedInvoiceId: undefined,
               linkedSourceType: undefined,
+              linkedOriginalPaymentMethod: null,
+              linkedOriginalPaymentStatus: null,
               linkedVoucher: null,
               voucherReturnIdempotencyKey: null,
               isReturnMode: false,
@@ -738,6 +742,16 @@ export const usePosStore = create<PosStore>()(
               returnLines: isVoucher ? initialReturnLines : [], // populated async below for ordinary sales
               linkedInvoiceId: saleId,
               linkedSourceType: isVoucher ? 'VOUCHER' : 'SALE',
+              linkedOriginalPaymentMethod:
+                (invoice as any).paymentMethod ??
+                (invoice as any).payment_method ??
+                (invoice as any).voucher?.payment_method ??
+                null,
+              linkedOriginalPaymentStatus:
+                (invoice as any).paymentStatus ??
+                (invoice as any).payment_status ??
+                (invoice as any).voucher?.payment_status ??
+                null,
               linkedVoucher,
               voucherReturnIdempotencyKey: null,
               customer: initialCustomer,
@@ -1564,11 +1578,20 @@ export const usePosStore = create<PosStore>()(
           const diff = replacementValue - returnedValue;
 
           const isWalkIn = !session.customer?.id || session.customer.id === 'walk-in';
-          const resolvedRefundMethod: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'> =
+          // FINDING-02 fail-closed: never silently default a missing voucher refund method to CASH
+          const resolvedRefundMethod: Exclude<VoucherRefundMethod, 'EXCHANGE_OFFSET'> | null =
             options?.voucherRefundMethod ??
-            (options?.refundMethod === 'CREDIT' ? 'CUSTOMER_CREDIT' : 'CASH');
+            (options?.refundMethod === 'CREDIT'
+              ? 'CUSTOMER_CREDIT'
+              : options?.refundMethod === 'CASH'
+                ? 'CASH'
+                : null);
 
           if (diff < 0) {
+            if (!resolvedRefundMethod) {
+              toast.error('Please explicitly select a refund method for lower-value voucher replacement.');
+              throw new Error('Explicit voucher refund method is required when replacement costs less than returned voucher.');
+            }
             if (resolvedRefundMethod === 'CUSTOMER_CREDIT' && isWalkIn) {
               toast.error('Customer Credit refund requires a registered customer.');
               return;
@@ -1609,13 +1632,14 @@ export const usePosStore = create<PosStore>()(
                 specs: item.specs ?? null,
               })),
               replacementDiscount,
-              refundMethod: diff < 0 ? resolvedRefundMethod : 'EXCHANGE_OFFSET',
+              refundMethod: diff < 0 && resolvedRefundMethod ? resolvedRefundMethod : 'EXCHANGE_OFFSET',
               refundAccountId: diff < 0 && isDigitalRefund ? (options?.refundAccountId ?? null) : null,
               payments:
                 diff > 0 && options?.paymentBreakdown && options.paymentBreakdown.length > 0
                   ? options.paymentBreakdown.map((p) => ({
                       method: p.method.toUpperCase(),
                       amount: p.amount,
+                      account_id: p.account_id ?? null,
                     }))
                   : null,
               reason: 'POS Voucher Replacement',
@@ -1703,6 +1727,7 @@ export const usePosStore = create<PosStore>()(
             payments: options?.paymentBreakdown?.map((p) => ({
               method: p.method,
               amount: p.amount,
+              account_id: p.account_id ?? null,
             })),
             idempotencyKey,
             notes: `POS Exchange against original sale ${session.linkedInvoiceId}`,

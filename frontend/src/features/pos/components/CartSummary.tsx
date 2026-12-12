@@ -472,11 +472,12 @@ export const CartSummary: React.FC = () => {
     refundMethod?: 'CASH' | 'CREDIT';
     voucherRefundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT';
     refundAccountId?: string | null;
+    paymentBreakdown?: { method: string; amount: number; account_id?: string | null }[];
   }) => {
     setExchangeModalOpen(false);
 
-    // If customer owes positive difference, collect payment via MultiPaymentModal if not already paid
-    if (grandTotal > 0) {
+    // If customer owes positive difference and no explicit paymentBreakdown was chosen in modal, fall back to MultiPaymentModal
+    if (grandTotal > 0 && (!options?.paymentBreakdown || options.paymentBreakdown.length === 0)) {
       setPendingAction(pendingExchangeShouldPrint ? 'print' : 'sale');
       setMultiPaymentOpen(true);
       return;
@@ -488,6 +489,7 @@ export const CartSummary: React.FC = () => {
         refundMethod: options?.refundMethod,
         voucherRefundMethod: options?.voucherRefundMethod,
         refundAccountId: options?.refundAccountId,
+        paymentBreakdown: options?.paymentBreakdown,
       });
       toast.success(
         isVoucherSession
@@ -1252,6 +1254,8 @@ export const CartSummary: React.FC = () => {
           hasCustomerAccount={!!selectedCustomer && selectedCustomer.id !== 'walk-in'}
           isVoucher={isVoucherSession}
           voucherNumber={activeSession.linkedVoucher?.voucherNumber}
+          originalPaymentMethod={activeSession.linkedOriginalPaymentMethod}
+          originalPaymentStatus={activeSession.linkedOriginalPaymentStatus}
           digitalAccounts={digitalAccounts}
           onConfirm={handleExchangeConfirm}
           onCancel={() => setExchangeModalOpen(false)}

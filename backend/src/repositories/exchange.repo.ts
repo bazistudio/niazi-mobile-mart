@@ -822,7 +822,13 @@ export async function processAtomicExchange(
     if (exchangeDiff > 0) {
       // Customer pays positive difference
       const payments = dto.payments ?? [];
-      let tenderInputs: Array<{ method: string; amount: number; reference_number: string | null; notes: string | null }> = [];
+      let tenderInputs: Array<{
+        method: string;
+        amount: number;
+        reference_number: string | null;
+        notes: string | null;
+        account_id: string | null;
+      }> = [];
 
       if (payments.length > 0) {
         for (const p of payments) {
@@ -833,16 +839,22 @@ export async function processAtomicExchange(
               amount: p.amount,
               reference_number: p.reference_number ?? null,
               notes: p.notes ?? null,
+              account_id: (p as { account_id?: string | null }).account_id ?? null,
             });
           }
         }
       }
 
       // Only fall back to legacy payment_method / paid_amount when caller did NOT provide
-      // an explicit dto.payments array. An explicit CREDIT-only payments array must never
-      // synthesize a CASH tender.
+      // an explicit dto.payments array. Never silently default a missing payment_method to CASH.
       if (tenderInputs.length === 0 && payments.length === 0) {
-        const legacyMethod = normalizePaymentMethod(dto.payment_method ?? 'CASH');
+        if (!dto.payment_method || String(dto.payment_method).trim() === '') {
+          throw new SaleRepoError(
+            'Explicit payment method or payments array is required for positive exchange difference',
+            400
+          );
+        }
+        const legacyMethod = normalizePaymentMethod(dto.payment_method);
         const rawPaid = dto.paid_amount !== undefined && dto.paid_amount !== null ? Number(dto.paid_amount) : exchangeDiff;
         if (legacyMethod !== 'CREDIT' && rawPaid > 0) {
           tenderInputs.push({
@@ -850,6 +862,7 @@ export async function processAtomicExchange(
             amount: rawPaid,
             reference_number: null,
             notes: dto.notes ?? null,
+            account_id: null,
           });
         }
       }
@@ -925,8 +938,8 @@ export async function processAtomicExchange(
           const payId = uuidv4();
           await client.query(
             `INSERT INTO sale_payments (id, sale_id, amount, payment_method, reference_number, notes, created_at, account_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)`,
-            [payId, replacementSaleId, allocated, tender.method, tender.reference_number, tender.notes, now]
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [payId, replacementSaleId, allocated, tender.method, tender.reference_number, tender.notes, now, tender.account_id]
           );
           insertedPayments.push({
             id: payId,
@@ -936,7 +949,7 @@ export async function processAtomicExchange(
             reference_number: tender.reference_number,
             notes: tender.notes,
             created_at: now,
-            account_id: null, // exchange-internal: no digital account
+            account_id: tender.account_id,
           });
           remainingDiffAllocation -= allocated;
         }
@@ -973,6 +986,66 @@ export async function processAtomicExchange(
             now,
           ]
         );
+      }
+
+      // Record Digital Account Ledger Entries (POS_INFLOW, IN) for each digital payment leg
+      // Matches authoritative normal POS sale contract in sale.repo.ts (completeSaleTx)
+      const digitalMethods = new Set(['EASYPAISA', 'JAZZCASH', 'BANK_TRANSFER', 'BANK']);
+      const digitalLegs = insertedPayments.filter(
+        (p) => digitalMethods.has(String(p.payment_method).toUpperCase()) && p.amount > 0
+      );
+      if (digitalLegs.length > 0) {
+        const branchOrgRes = await client.query<{ organization_id: string }>(
+          `SELECT organization_id FROM branches WHERE id = $1`,
+          [branchId]
+        );
+        const branchOrgId = branchOrgRes.rows[0]?.organization_id ?? null;
+
+        for (const leg of digitalLegs) {
+          const acctId = leg.account_id?.trim();
+          if (!acctId) {
+            throw new SaleRepoError(
+              `A valid business account (account_id) is required for ${leg.payment_method} POS exchange payments.`,
+              400
+            );
+          }
+          const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+            `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+            [acctId]
+          );
+          if (!acctRes.rowCount || acctRes.rowCount === 0) {
+            throw new SaleRepoError('Selected business account not found', 404);
+          }
+          const acct = acctRes.rows[0]!;
+          if (!acct.is_active) {
+            throw new SaleRepoError('Selected business account is inactive', 400);
+          }
+          if (branchOrgId && acct.organization_id !== branchOrgId) {
+            throw new SaleRepoError('Selected business account belongs to a different organization', 403);
+          }
+          const acctBalRes = await client.query<{ balance: string }>(
+            `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+             FROM account_ledger_entries WHERE account_id = $1`,
+            [acct.id]
+          );
+          const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) + leg.amount;
+          await client.query(
+            `INSERT INTO account_ledger_entries
+               (organization_id, account_id, branch_id, entry_type, direction,
+                amount, balance_after, reference_type, reference_number, description, performed_by)
+             VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'SALE_PAYMENT', $6, $7, $8)`,
+            [
+              acct.organization_id,
+              acct.id,
+              branchId,
+              leg.amount,
+              acctBalAfter,
+              invoiceNumber,
+              `Exchange Payment ${invoiceNumber} (${leg.payment_method})`,
+              userId ?? null,
+            ]
+          );
+        }
       }
     } else if (exchangeDiff < 0) {
       // Returned value exceeds replacement value => Shop refunds difference

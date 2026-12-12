@@ -993,12 +993,30 @@ export async function replaceVoucher(
     let replPaymentMethod = 'OTHER';
 
     if (diff > 0) {
-      // Higher-value replacement: Exchange offset = returnedValue, additional tender collects diff
+      // Higher-value replacement: require explicit payment selection (never silently default to CASH).
+      if (!dto.payments || dto.payments.length === 0) {
+        throw new VoucherRepoError(
+          'Explicit payment selection is required for higher-value voucher replacement',
+          400
+        );
+      }
       const offsetCap = Math.max(0, Math.min(returnedValue, replacementValue - existingAdvanceForSale));
-      const extraTenders =
-        dto.payments && dto.payments.length > 0
-          ? dto.payments
-          : [{ method: 'CASH', amount: diff, reference_number: null, notes: null, account_id: null }];
+      const normalizedExtra = dto.payments.map((p) => ({
+        method: String(p.method || '').trim().toUpperCase(),
+        amount: Number(p.amount),
+        reference_number: p.reference_number ?? null,
+        notes: p.notes ?? null,
+        account_id: p.account_id ?? null,
+      }));
+      const hasCreditLeg = normalizedExtra.some(
+        (p) => p.method === 'CREDIT' || p.method === 'CUSTOMER_CREDIT'
+      );
+      if (hasCreditLeg && !voucher.customer_id) {
+        throw new VoucherRepoError('CREDIT settlement requires a customer-linked voucher', 400);
+      }
+      const nonCreditExtra = normalizedExtra.filter(
+        (p) => p.method !== 'CREDIT' && p.method !== 'CUSTOMER_CREDIT' && p.amount > 0
+      );
       replPayments = [
         ...(offsetCap > 0
           ? [
@@ -1009,15 +1027,10 @@ export async function replaceVoucher(
               },
             ]
           : []),
-        ...extraTenders.map((p) => ({
-          method: String(p.method || 'CASH').toUpperCase(),
-          amount: Number(p.amount),
-          reference_number: p.reference_number ?? null,
-          notes: p.notes ?? null,
-          account_id: p.account_id ?? null,
-        })),
+        ...nonCreditExtra,
       ];
-      replPaymentMethod = extraTenders[0]?.method?.toUpperCase() || 'CASH';
+      replPaymentMethod =
+        nonCreditExtra.length > 0 ? nonCreditExtra[0].method : 'CREDIT';
       effectiveRefundMethod = 'EXCHANGE_OFFSET';
     } else if (diff === 0) {
       // Equal-value replacement: pure exchange offset, no cash movement or refund

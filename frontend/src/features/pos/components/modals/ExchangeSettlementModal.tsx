@@ -50,6 +50,10 @@ export interface ExchangeSettlementModalProps {
   hasCustomerAccount?: boolean;
   isVoucher?: boolean;
   voucherNumber?: string;
+  /** Authoritative payment method from the original sale/voucher (suggests default only) */
+  originalPaymentMethod?: string | null;
+  /** Authoritative payment status from the original sale/voucher (e.g. UNPAID, PAID, PARTIALLY_PAID) */
+  originalPaymentStatus?: string | null;
   digitalAccounts?: {
     id: string;
     account_type: string;
@@ -60,10 +64,73 @@ export interface ExchangeSettlementModalProps {
     refundMethod?: 'CASH' | 'CREDIT';
     voucherRefundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT';
     refundAccountId?: string | null;
+    paymentBreakdown?: { method: string; amount: number; account_id?: string | null }[];
   }) => void;
   onCancel: () => void;
   /** Called when the cashier wants to select/change the linked invoice */
   onSelectInvoice: () => void;
+}
+
+export type ExchangePayMethod = 'CASH' | 'CREDIT' | 'BANK' | 'EASYPAISA' | 'JAZZCASH';
+
+/**
+ * Pure helper: derives the suggested default settlement method from the original sale/voucher.
+ * Never forces a method; returns null + isAmbiguous=true for mixed/partial/unknown originals
+ * so the operator must explicitly select a method before confirming.
+ */
+export function resolveDefaultExchangeSettlementMethod(params: {
+  originalPaymentMethod?: string | null;
+  originalPaymentStatus?: string | null;
+  hasCustomerAccount: boolean;
+  isVoucher: boolean;
+  isRefund: boolean;
+}): { suggestedMethod: string | null; isAmbiguous: boolean } {
+  const rawMethod = String(params.originalPaymentMethod ?? '').trim().toUpperCase();
+  const rawStatus = String(params.originalPaymentStatus ?? '').trim().toUpperCase();
+
+  if (
+    rawMethod === 'MIXED' ||
+    rawMethod === 'SPLIT' ||
+    rawMethod === 'MULTIPLE' ||
+    rawStatus === 'PARTIALLY_PAID'
+  ) {
+    return { suggestedMethod: null, isAmbiguous: true };
+  }
+
+  if (
+    rawMethod === 'CREDIT' ||
+    rawMethod === 'KHATA' ||
+    rawMethod === 'CUSTOMER_CREDIT' ||
+    (!rawMethod && rawStatus === 'UNPAID')
+  ) {
+    if (!params.hasCustomerAccount) {
+      return { suggestedMethod: null, isAmbiguous: true };
+    }
+    return {
+      suggestedMethod: params.isVoucher && params.isRefund ? 'CUSTOMER_CREDIT' : 'CREDIT',
+      isAmbiguous: false,
+    };
+  }
+
+  if (rawMethod === 'CASH') {
+    return { suggestedMethod: 'CASH', isAmbiguous: false };
+  }
+
+  if (rawMethod === 'BANK' || rawMethod === 'BANK_TRANSFER' || rawMethod === 'BANK TRANSFER') {
+    if (params.isRefund && !params.isVoucher) {
+      return { suggestedMethod: null, isAmbiguous: true };
+    }
+    return { suggestedMethod: 'BANK', isAmbiguous: false };
+  }
+
+  if (rawMethod === 'EASYPAISA' || rawMethod === 'JAZZCASH') {
+    if (params.isRefund && !params.isVoucher) {
+      return { suggestedMethod: null, isAmbiguous: true };
+    }
+    return { suggestedMethod: rawMethod, isAmbiguous: false };
+  }
+
+  return { suggestedMethod: null, isAmbiguous: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -85,6 +152,8 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
   hasCustomerAccount = false,
   isVoucher = false,
   voucherNumber,
+  originalPaymentMethod,
+  originalPaymentStatus,
   digitalAccounts = [],
   onConfirm,
   onCancel,
@@ -96,11 +165,41 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
   const customerPays = exchangeDifference > 0;
   const customerOwed = exchangeDifference < 0;
 
-  const [refundMethod, setRefundMethod] = React.useState<'CASH' | 'CREDIT'>('CASH');
+  const defaultSettlement = useMemo(
+    () =>
+      resolveDefaultExchangeSettlementMethod({
+        originalPaymentMethod,
+        originalPaymentStatus,
+        hasCustomerAccount,
+        isVoucher,
+        isRefund: customerOwed,
+      }),
+    [originalPaymentMethod, originalPaymentStatus, hasCustomerAccount, isVoucher, customerOwed]
+  );
+
+  const [payMethod, setPayMethod] = React.useState<ExchangePayMethod | ''>(() =>
+    customerPays && defaultSettlement.suggestedMethod
+      ? (defaultSettlement.suggestedMethod as ExchangePayMethod)
+      : ''
+  );
+  const [payAccountId, setPayAccountId] = React.useState<string>('');
+  const [refundMethod, setRefundMethod] = React.useState<'CASH' | 'CREDIT' | ''>(() =>
+    customerOwed && !isVoucher && (defaultSettlement.suggestedMethod === 'CASH' || defaultSettlement.suggestedMethod === 'CREDIT')
+      ? defaultSettlement.suggestedMethod
+      : ''
+  );
   const [voucherRefundMethod, setVoucherRefundMethod] = React.useState<
-    'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT'
-  >('CASH');
+    'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT' | ''
+  >(() =>
+    customerOwed && isVoucher && defaultSettlement.suggestedMethod
+      ? (defaultSettlement.suggestedMethod as 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT')
+      : ''
+  );
   const [refundAccountId, setRefundAccountId] = React.useState<string>('');
+
+  const isDigitalPay =
+    customerPays &&
+    (payMethod === 'BANK' || payMethod === 'EASYPAISA' || payMethod === 'JAZZCASH');
 
   const isDigitalVoucherRefund =
     isVoucher &&
@@ -109,16 +208,27 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
       voucherRefundMethod === 'EASYPAISA' ||
       voucherRefundMethod === 'JAZZCASH');
 
+  const matchingPayAccounts = useMemo(
+    () => digitalAccounts.filter((a) => String(a.account_type).toUpperCase() === payMethod),
+    [digitalAccounts, payMethod]
+  );
+
   const matchingAccounts = useMemo(
     () => digitalAccounts.filter((a) => String(a.account_type).toUpperCase() === voucherRefundMethod),
     [digitalAccounts, voucherRefundMethod]
   );
 
-  // The confirm button is only active when there is a linked invoice (and digital account if required)
+  const hasValidSettlementSelection =
+    isBalanced ||
+    (customerPays && payMethod !== '' && (!isDigitalPay || matchingPayAccounts.length === 0 || payAccountId.trim().length > 0)) ||
+    (customerOwed && !isVoucher && refundMethod !== '') ||
+    (customerOwed && isVoucher && voucherRefundMethod !== '' && (!isDigitalVoucherRefund || refundAccountId.trim().length > 0));
+
+  // The confirm button is only active when there is a linked invoice and an explicit valid settlement selection
   const canConfirm =
     hasLinkedInvoice &&
     !isProcessing &&
-    (!isDigitalVoucherRefund || refundAccountId.trim().length > 0);
+    hasValidSettlementSelection;
 
   const diffLabel = useMemo(() => {
     if (isBalanced)   return 'Balanced Exchange — No payment needed';
@@ -240,9 +350,82 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
         {!isBalanced && hasLinkedInvoice && (
           <div className="px-4 pb-3 flex flex-col gap-2">
             {customerPays ? (
-              <p className="text-[11px] text-text-muted leading-relaxed">
-                Collect the extra amount from the customer before confirming.
-              </p>
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-text-secondary">
+                    Difference Payment Method:
+                  </span>
+                  {defaultSettlement.suggestedMethod ? (
+                    <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                      Default: {defaultSettlement.suggestedMethod === 'CREDIT' ? 'CREDIT / Khata' : defaultSettlement.suggestedMethod}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                      Select method required
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['CASH', 'CREDIT', 'BANK', 'EASYPAISA', 'JAZZCASH'] as const).map((m) => {
+                    const disabled = m === 'CREDIT' && !hasCustomerAccount;
+                    const label =
+                      m === 'CASH'
+                        ? 'Cash'
+                        : m === 'CREDIT'
+                          ? 'Credit / Khata'
+                          : m === 'BANK'
+                            ? 'Bank'
+                            : m === 'EASYPAISA'
+                              ? 'EasyPaisa'
+                              : 'JazzCash';
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={disabled}
+                        title={disabled ? 'Customer account required for Khata / Credit' : undefined}
+                        onClick={() => {
+                          setPayMethod(m);
+                          setPayAccountId('');
+                        }}
+                        className={`h-8 rounded-lg text-[11px] font-bold border transition-all ${
+                          payMethod === m
+                            ? m === 'CREDIT'
+                              ? 'bg-indigo-500/20 border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                              : 'bg-emerald-500/20 border-emerald-500 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-surface border-border text-text-muted hover:bg-surface-hover disabled:opacity-40 disabled:cursor-not-allowed'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {isDigitalPay && matchingPayAccounts.length > 0 && (
+                  <div className="flex flex-col gap-1 mt-1">
+                    <span className="text-[10px] font-semibold text-text-secondary">
+                      Select {payMethod} Receiving Account *
+                    </span>
+                    <select
+                      value={payAccountId}
+                      onChange={(e) => setPayAccountId(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-border bg-surface text-xs text-text-primary"
+                    >
+                      <option value="">-- Choose account --</option>
+                      {matchingPayAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.account_holder_name} ({acc.account_number_masked})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {!hasCustomerAccount && (
+                  <p className="text-[10px] text-text-muted">
+                    Walk-in customer: Credit / Khata is disabled.
+                  </p>
+                )}
+              </div>
             ) : (
               <div className="flex flex-col gap-1.5">
                 <span className="text-[11px] font-semibold text-text-secondary">Refund Settlement Method:</span>
@@ -362,16 +545,28 @@ export const ExchangeSettlementModal: React.FC<ExchangeSettlementModalProps> = (
             </button>
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                if (customerPays && payMethod) {
+                  onConfirm({
+                    paymentBreakdown: [
+                      {
+                        method: payMethod,
+                        amount: Math.round(exchangeDifference),
+                        account_id: isDigitalPay && payAccountId.trim() ? payAccountId.trim() : null,
+                      },
+                    ],
+                  });
+                  return;
+                }
                 onConfirm(
                   isVoucher
                     ? {
-                        voucherRefundMethod: customerOwed ? voucherRefundMethod : undefined,
+                        voucherRefundMethod: customerOwed && voucherRefundMethod ? voucherRefundMethod : undefined,
                         refundAccountId: isDigitalVoucherRefund ? refundAccountId.trim() : null,
                       }
-                    : { refundMethod: customerOwed ? refundMethod : undefined }
-                )
-              }
+                    : { refundMethod: customerOwed && refundMethod ? refundMethod : undefined }
+                );
+              }}
               disabled={!canConfirm}
               className="flex-1 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-sm font-bold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >

@@ -269,7 +269,7 @@ export const salesApi = {
     replacementItems: { productId: string; quantity: number; unitPrice?: number; discount?: number }[];
     replacementDiscount?: number;
     refundMethod?: 'CASH' | 'CREDIT' | null;
-    payments?: { method: string; amount: number; referenceNumber?: string; notes?: string }[];
+    payments?: { method: string; amount: number; referenceNumber?: string; notes?: string; account_id?: string | null; accountId?: string | null }[];
     paymentMethod?: string;
     paidAmount?: number;
     idempotencyKey: string;
@@ -298,6 +298,7 @@ export const salesApi = {
               amount: p.amount,
               reference_number: p.referenceNumber || null,
               notes: p.notes || null,
+              account_id: p.account_id ?? p.accountId ?? null,
             }))
           : null,
         payment_method: payload.paymentMethod || null,
@@ -497,7 +498,7 @@ export const salesApi = {
       replacementDiscount?: number;
       refundMethod?: 'CASH' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'CUSTOMER_CREDIT' | 'EXCHANGE_OFFSET' | null;
       refundAccountId?: string | null;
-      payments?: { method: string; amount: number; referenceNumber?: string | null; notes?: string | null }[] | null;
+      payments?: { method: string; amount: number; referenceNumber?: string | null; notes?: string | null; account_id?: string | null; accountId?: string | null }[] | null;
       reason?: string | null;
       notes?: string | null;
       idempotencyKey: string;
@@ -534,6 +535,7 @@ export const salesApi = {
               amount: p.amount,
               reference_number: p.referenceNumber ?? null,
               notes: p.notes ?? null,
+              account_id: p.account_id ?? p.accountId ?? null,
             }))
           : null,
         reason: payload.reason ?? null,
