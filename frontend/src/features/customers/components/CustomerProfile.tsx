@@ -183,10 +183,10 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
         <h1 className="text-2xl font-bold text-text-primary">Customer Profile</h1>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 xl:gap-5">
 
         {/* Left Column: Details & Quick Actions */}
-        <div className="lg:col-span-4 xl:col-span-3 space-y-4">
+        <div className="xl:col-span-3 space-y-4 min-w-0">
 
           {/* Profile Card */}
           <div className={`${cardClass} p-5 flex flex-col items-center text-center`}>
@@ -431,7 +431,7 @@ export const CustomerProfile: React.FC<CustomerProfileProps> = ({ id }) => {
         </div>
 
         {/* Right Column: KPIs & Ledger */}
-        <div className="lg:col-span-8 xl:col-span-9 space-y-4 min-w-0">
+        <div className="xl:col-span-9 space-y-4 min-w-0">
           {/* KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             {/* Total Sales */}

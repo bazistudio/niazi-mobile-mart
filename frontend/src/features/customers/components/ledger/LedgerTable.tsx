@@ -22,17 +22,21 @@ export const LedgerTable = ({ entries }: LedgerTableProps) => {
     
     let currentBalance = 0;
     return sorted.map(entry => {
-      let debit = null;
-      let credit = null;
+      let debit: number | null = typeof (entry as any).debit === 'number' ? ((entry as any).debit > 0 ? (entry as any).debit : null) : null;
+      let credit: number | null = typeof (entry as any).credit === 'number' ? ((entry as any).credit > 0 ? (entry as any).credit : null) : null;
 
-      // Logic: If we gave them goods (Invoice), it debits their Receivable account.
-      // If they gave us money (Payment), it credits their Receivable account.
-      if (entry.debitAccount === 'receivable') {
-        debit = entry.amount;
-        currentBalance += entry.amount;
-      } else if (entry.creditAccount === 'receivable') {
-        credit = entry.amount;
-        currentBalance -= entry.amount;
+      if (debit === null && credit === null) {
+        if (entry.debitAccount === 'receivable') {
+          debit = entry.amount;
+        } else if (entry.creditAccount === 'receivable') {
+          credit = entry.amount;
+        }
+      }
+
+      if (typeof (entry as any).runningBalance === 'number') {
+        currentBalance = (entry as any).runningBalance;
+      } else {
+        currentBalance += (debit || 0) - (credit || 0);
       }
 
       return {

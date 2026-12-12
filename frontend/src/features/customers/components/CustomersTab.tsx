@@ -80,10 +80,10 @@ export const CustomersTab = () => {
   };
 
   const buildCustomersReportHtml = () => {
-    const totalReceivables = filteredCustomers.reduce((sum: number, c: any) => sum + Number(c.balance || 0), 0);
+    const totalReceivables = filteredCustomers.reduce((sum: number, c: any) => sum + Number(c.currentBalance ?? c.balance ?? 0), 0);
     const totalLimit = filteredCustomers.reduce((sum: number, c: any) => sum + Number(c.creditLimit || 0), 0);
     const rowsHtml = filteredCustomers.map((c: any, idx: number) => {
-      const bal = Number(c.balance || 0);
+      const bal = Number(c.currentBalance ?? c.balance ?? 0);
       const balText = bal > 0 ? `Rs ${bal.toLocaleString()} DR` : bal < 0 ? `Rs ${Math.abs(bal).toLocaleString()} CR` : 'Rs 0';
       const statusLabel = c.isActive === false ? 'BLOCKED' : 'ACTIVE';
       return `<tr>

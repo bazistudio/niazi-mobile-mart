@@ -164,8 +164,14 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
     const payAmt = entry.amount || entry.credit || entry.debit || 0;
     const refNo = entry.transactionId || entry.reference_number || entry.id;
 
-    // For customer ledger rows linked to a POS sale, directly reprint the full sale invoice with customer + balance snapshot
-    if (isCustomer && entry.entry_type !== 'OPENING_BALANCE') {
+    // For customer ledger rows linked to a POS sale (excluding OPENING_BALANCE and PAYMENT rows),
+    // reprint the full sale invoice; PAYMENT rows must always print as a Payment Receipt.
+    const normalizedEntryType = String(entry.entry_type || entry.type || '').toUpperCase();
+    const isPaymentEntry =
+      normalizedEntryType === 'PAYMENT' ||
+      normalizedEntryType === 'CREDIT' ||
+      (Number(entry.credit || 0) > 0 && Number(entry.debit || 0) === 0 && normalizedEntryType !== 'RETURN');
+    if (isCustomer && normalizedEntryType !== 'OPENING_BALANCE' && !isPaymentEntry) {
       try {
         let orderRes = entry.reference_id ? await salesApi.getOrderById(entry.reference_id) : null;
         if (!orderRes?.success && refNo) {
@@ -443,8 +449,12 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                   <th className="px-2 py-2.5 whitespace-nowrap">Date</th>
                   <th className="px-2 py-2.5 whitespace-nowrap">Reference</th>
                   <th className="px-2 py-2.5 whitespace-nowrap">Type</th>
-                  {isCustomer && <th className="px-2 py-2.5 whitespace-nowrap">Product</th>}
-                  <th className="px-2 py-2.5 hidden 2xl:table-cell">Description</th>
+                  {isCustomer ? (
+                    <th className="px-2 py-2.5 whitespace-nowrap">Products</th>
+                  ) : (
+                    <th className="px-2 py-2.5">Description</th>
+                  )}
+                  {isCustomer && <th className="px-2 py-2.5 text-right whitespace-nowrap">Replace</th>}
                   <th className="px-2 py-2.5 text-right whitespace-nowrap">Debit (Dr)</th>
                   <th className="px-2 py-2.5 text-right whitespace-nowrap">Credit (Cr)</th>
                   <th className="px-2 py-2.5 text-right whitespace-nowrap">Balance</th>
@@ -466,8 +476,17 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                     ? <ArrowDownRight className="w-4 h-4 text-green-500 flex-shrink-0" />
                     : <FileText className="w-4 h-4 text-orange-500 flex-shrink-0" />;
 
+                  const exRetNo = (entry as any).exchange_return_number as string | null | undefined;
+                  const exSaleNo = (entry as any).exchange_sale_number as string | null | undefined;
+                  const exRetAmt = (entry as any).exchange_return_amount != null ? Number((entry as any).exchange_return_amount) : null;
+                  const exSaleAmt = (entry as any).exchange_sale_amount != null ? Number((entry as any).exchange_sale_amount) : null;
+                  const hasExchangePair = Boolean(isCustomer && exRetNo && exSaleNo);
+                  const exDiff = exSaleAmt !== null && exRetAmt !== null ? (exSaleAmt - exRetAmt) : (debitAmt - creditAmt);
+                  const exEffectiveBal = bal;
+
                   return (
                     <React.Fragment key={entry.id}>
+                      {!hasExchangePair && (
                       <tr
                         className={`group transition-colors ${hasDetails ? 'cursor-pointer' : ''} hover:bg-blue-50/60 dark:hover:bg-blue-900/10`}
                         onClick={() => hasDetails && toggleRow(entry.id)}
@@ -512,36 +531,69 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                           <EntryTypeBadge entryType={entryType} />
                         </td>
 
-                        {/* Product (Customer Ledger — mirrors History page) */}
-                        {isCustomer && (
-                          <td className="px-2 py-2.5">
-                            {entry.product_summary ? (
-                              <div className="flex flex-col gap-0.5">
-                                {entry.product_summary === 'Multi Product' ? (
-                                  <span className="inline-flex w-fit items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 whitespace-nowrap">
-                                    Multi Product
-                                  </span>
-                                ) : (
-                                  <span className="text-xs font-bold text-gray-800 dark:text-gray-200 max-w-[110px] truncate" title={entry.product_summary}>
-                                    {highlightText(entry.product_summary, searchQuery)}
-                                  </span>
-                                )}
-                                {typeof entry.sale_total === 'number' && entry.sale_total > 0 && (
-                                  <span className="text-[10px] font-semibold text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                                    Sale: Rs {entry.sale_total.toLocaleString()}
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-xs text-gray-400">—</span>
-                            )}
+                        {/* Products (Customer Ledger: product name + 5 specs, multi-product rows; Description column removed) */}
+                        {isCustomer ? (
+                          <td className="px-1.5 py-2.5 min-w-[120px] max-w-[210px] break-words">
+                            {(() => {
+                              const rawProds: any[] = Array.isArray((entry as any).products)
+                                ? (entry as any).products
+                                : Array.isArray(entry.items)
+                                  ? entry.items
+                                  : [];
+                              if (rawProds.length > 0) {
+                                return (
+                                  <div className="flex flex-col gap-1">
+                                    {rawProds.map((p: any, idx: number) => {
+                                      const pName = p?.product_name || p?.productName || p?.name || 'Product';
+                                      const qty = typeof p?.quantity === 'number' ? p.quantity : (typeof p?.qty === 'number' ? p.qty : 1);
+                                      const specs = [
+                                        p?.category || p?.product_type || p?.type_name,
+                                        p?.quality || p?.quality_name,
+                                        p?.color || p?.color_name,
+                                        p?.brand || p?.brand_name,
+                                        p?.company || p?.company_name,
+                                      ].filter((v) => typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'any');
+                                      return (
+                                        <div key={idx} className="flex flex-col leading-tight border-b border-gray-100 dark:border-gray-800 last:border-b-0 pb-0.5 last:pb-0">
+                                          <span className="text-xs font-bold text-gray-800 dark:text-gray-200">
+                                            {highlightText(pName, searchQuery)}
+                                            {qty > 1 ? ` (x${qty})` : ''}
+                                          </span>
+                                          {specs.length > 0 && (
+                                            <span className="text-[10px] text-gray-500 dark:text-gray-400">
+                                              {specs.join(' • ')}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              }
+                              if (entry.product_summary) {
+                                return (
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="text-xs font-bold text-gray-800 dark:text-gray-200" title={entry.product_summary}>
+                                      {highlightText(entry.product_summary, searchQuery)}
+                                    </span>
+                                  </div>
+                                );
+                              }
+                              return <span className="text-xs text-gray-400">—</span>;
+                            })()}
+                          </td>
+                        ) : (
+                          <td className="px-2 py-2.5 text-gray-600 dark:text-gray-300 max-w-[180px] truncate text-xs" title={entry.description}>
+                            {highlightText(entry.description, searchQuery)}
                           </td>
                         )}
 
-                        {/* Description */}
-                        <td className="px-2 py-2.5 hidden 2xl:table-cell text-gray-600 dark:text-gray-300 max-w-[150px] truncate text-xs" title={entry.description}>
-                          {highlightText(entry.description, searchQuery)}
-                        </td>
+                        {/* Replace column (dash for non-exchange rows) */}
+                        {isCustomer && (
+                          <td className="px-2 py-2.5 text-right whitespace-nowrap">
+                            <span className="text-gray-300 dark:text-gray-600 text-xs font-semibold">—</span>
+                          </td>
+                        )}
 
                         {/* Debit */}
                         <td className="px-2 py-2.5 text-right whitespace-nowrap">
@@ -618,64 +670,185 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                           )}
                         </td>
                       </tr>
+                      )}
 
-                      {/* ── Historical Exchange Two-Row Informational Breakdown (does NOT affect balance) ── */}
-                      {Boolean((entry as any).exchange_return_number || (entry as any).exchange_sale_number) && (
+                      {/* ── Clean 2-Row Exchange Layout: Replacement Sale (top, with diff & balance) + Exchange Return (below) ── */}
+                      {hasExchangePair && (
                         <>
-                          {(entry as any).exchange_return_number && (
-                            <tr className="bg-amber-50/40 dark:bg-amber-950/15 text-xs border-l-4 border-amber-400">
-                              <td className="px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300 font-semibold">
-                                ↳ Exchange Return
-                              </td>
-                              <td className="px-2 py-1.5 font-mono font-bold text-amber-800 dark:text-amber-200">
-                                {(entry as any).exchange_return_number}
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
-                                  EXCHANGE RETURN
+                          {/* Top Row: Replacement Sale */}
+                          <tr className="bg-teal-50/40 dark:bg-teal-950/15 text-xs border-l-4 border-teal-400">
+                            <td className="px-1 py-2 text-center" />
+                            <td className="px-2 py-2 whitespace-nowrap">
+                              <div className="font-semibold text-gray-700 dark:text-gray-300">
+                                {new Date(entry.timestamp).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                              </div>
+                              <div className="text-[10px] text-gray-400">
+                                {new Date(entry.timestamp).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}
+                              </div>
+                            </td>
+                            <td className="px-2 py-2 font-mono font-bold text-teal-800 dark:text-teal-200 whitespace-nowrap">
+                              <div>{exSaleNo}</div>
+                              {entry.branch_code && (
+                                <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-[9px] font-bold text-gray-600 dark:text-gray-300">
+                                  {entry.branch_code}
                                 </span>
-                              </td>
-                              <td colSpan={2} className="px-2 py-1.5 text-[11px] text-gray-600 dark:text-gray-300">
-                                Returned goods (informational — included in net settlement above)
-                              </td>
-                              <td className="px-2 py-1.5 text-right text-gray-400">—</td>
-                              <td className="px-2 py-1.5 text-right font-bold text-amber-700 dark:text-amber-300 tabular-nums">
-                                {(entry as any).exchange_return_amount != null
-                                  ? `Rs ${Number((entry as any).exchange_return_amount).toLocaleString()}`
-                                  : '—'}
-                              </td>
-                              <td colSpan={2} className="px-2 py-1.5 text-right text-[10px] italic text-gray-400">
-                                Info only
-                              </td>
-                            </tr>
-                          )}
-                          {(entry as any).exchange_sale_number && (
-                            <tr className="bg-teal-50/40 dark:bg-teal-950/15 text-xs border-l-4 border-teal-400">
-                              <td className="px-2 py-1.5 text-[10px] text-teal-700 dark:text-teal-300 font-semibold">
-                                ↳ Replacement Sale
-                              </td>
-                              <td className="px-2 py-1.5 font-mono font-bold text-teal-800 dark:text-teal-200">
-                                {(entry as any).exchange_sale_number}
-                              </td>
-                              <td className="px-2 py-1.5">
-                                <span className="px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900/40 text-teal-800 dark:text-teal-300 text-[10px] font-bold">
-                                  REPLACEMENT SALE
+                              )}
+                            </td>
+                            <td className="px-2 py-2 whitespace-nowrap">
+                              <span className="px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-900/40 text-teal-800 dark:text-teal-300 text-[10px] font-bold">
+                                REPLACEMENT SALE
+                              </span>
+                            </td>
+                            <td className="px-1.5 py-2 min-w-[120px] max-w-[210px] break-words">
+                              {(() => {
+                                const replProds: any[] = Array.isArray((entry as any).products) ? (entry as any).products : [];
+                                if (replProds.length > 0) {
+                                  return (
+                                    <div className="flex flex-col gap-1">
+                                      {replProds.map((p: any, idx: number) => {
+                                        const pName = p?.product_name || p?.productName || p?.name || 'Replacement';
+                                        const qty = typeof p?.quantity === 'number' ? p.quantity : 1;
+                                        const specs = [p?.category, p?.quality, p?.color, p?.brand, p?.company].filter(
+                                          (v) => typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'any'
+                                        );
+                                        return (
+                                          <div key={idx} className="flex flex-col leading-tight">
+                                            <span className="text-xs font-bold text-gray-800 dark:text-gray-200">
+                                              {pName}{qty > 1 ? ` (x${qty})` : ''}
+                                            </span>
+                                            {specs.length > 0 && (
+                                              <span className="text-[10px] text-gray-500 dark:text-gray-400">{specs.join(' • ')}</span>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <div className="font-semibold text-gray-800 dark:text-gray-200">
+                                    {(entry as any).product_summary || 'Replacement'}
+                                  </div>
+                                );
+                              })()}
+                            </td>
+                            <td className="px-2 py-2 text-right font-bold text-teal-700 dark:text-teal-300 tabular-nums whitespace-nowrap">
+                              {exSaleAmt !== null ? `Rs ${exSaleAmt.toLocaleString()}` : '—'}
+                            </td>
+                            <td className="px-2 py-2 text-right whitespace-nowrap">
+                              {debitAmt > 0 ? (
+                                <span className="font-black text-red-600 dark:text-red-400">{formatRs(debitAmt)}</span>
+                              ) : (
+                                <span className="text-gray-300 dark:text-gray-600 text-xs font-semibold">—</span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2 text-right whitespace-nowrap">
+                              {creditAmt > 0 ? (
+                                <span className="font-black text-green-600 dark:text-green-400">{formatRs(creditAmt)}</span>
+                              ) : debitAmt === 0 && exDiff > 0 ? (
+                                <span className="font-bold text-green-600 dark:text-green-400" title="Difference paid at counter">
+                                  Paid {formatRs(exDiff)}
                                 </span>
-                              </td>
-                              <td colSpan={2} className="px-2 py-1.5 text-[11px] text-gray-600 dark:text-gray-300">
-                                Replacement goods (informational — included in net settlement above)
-                              </td>
-                              <td className="px-2 py-1.5 text-right font-bold text-teal-700 dark:text-teal-300 tabular-nums">
-                                {(entry as any).exchange_sale_amount != null
-                                  ? `Rs ${Number((entry as any).exchange_sale_amount).toLocaleString()}`
-                                  : '—'}
-                              </td>
-                              <td className="px-2 py-1.5 text-right text-gray-400">—</td>
-                              <td colSpan={2} className="px-2 py-1.5 text-right text-[10px] italic text-gray-400">
-                                Info only
-                              </td>
-                            </tr>
-                          )}
+                              ) : (
+                                <span className="text-gray-300 dark:text-gray-600 text-xs font-semibold">—</span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2 text-right whitespace-nowrap">
+                              <span className={`font-black ${exEffectiveBal < 0 ? 'text-green-600 dark:text-green-400' : exEffectiveBal > 0 ? 'text-red-600 dark:text-red-400' : 'text-gray-500'}`}>
+                                {formatRs(exEffectiveBal)}
+                              </span>
+                              <span className={`ml-1 text-[10px] font-black ${exEffectiveBal < 0 ? 'text-green-500' : exEffectiveBal > 0 ? 'text-red-500' : 'text-gray-400'}`}>
+                                {exEffectiveBal < 0 ? 'CR' : exEffectiveBal > 0 ? 'DR' : ''}
+                              </span>
+                            </td>
+                            <td className="px-2 py-2 text-center whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPreviewInvoiceItem({
+                                    id: entry.reference_id || entry.transactionId || entry.id,
+                                    referenceId: exSaleNo || entry.transactionId || entry.id,
+                                    type: 'sale',
+                                    party: { id: selectedParty.id || '', name: selectedParty.name || '', type: 'customer' },
+                                    amount: exSaleAmt ?? entry.amount ?? 0,
+                                    status: 'paid',
+                                    source: 'pos',
+                                    createdAt: new Date(entry.timestamp).toISOString(),
+                                    previousBalance: exEffectiveBal - exDiff,
+                                    currentBalance: exEffectiveBal,
+                                    paymentMethod: 'CREDIT',
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-bold text-[#006970] bg-[#006970]/10 hover:bg-[#006970]/20 dark:text-teal-400 dark:bg-teal-900/30 rounded-md transition-colors"
+                                title="View Details"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>Details</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={e => handlePrintReceipt(e, entry)}
+                                title="Reprint invoice"
+                                className="ml-1.5 inline-flex items-center justify-center p-1.5 rounded-lg text-gray-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors align-middle"
+                              >
+                                <Printer className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+
+                          {/* Bottom Row: Exchange Return */}
+                          <tr className="bg-amber-50/40 dark:bg-amber-950/15 text-xs border-l-4 border-amber-400">
+                            <td className="px-1 py-1.5 text-center" />
+                            <td className="px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300 font-semibold whitespace-nowrap">
+                              ↳ Exchange Return
+                            </td>
+                            <td className="px-2 py-1.5 font-mono font-bold text-amber-800 dark:text-amber-200 whitespace-nowrap">
+                              {exRetNo}
+                            </td>
+                            <td className="px-2 py-1.5 whitespace-nowrap">
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                                EXCHANGE RETURN
+                              </span>
+                            </td>
+                            <td className="px-1.5 py-1.5 min-w-[120px] max-w-[210px] break-words">
+                              {(() => {
+                                const retProds: any[] = Array.isArray((entry as any).exchange_return_products)
+                                  ? (entry as any).exchange_return_products
+                                  : [];
+                                if (retProds.length > 0) {
+                                  return (
+                                    <div className="flex flex-col gap-1">
+                                      {retProds.map((p: any, idx: number) => {
+                                        const pName = p?.product_name || p?.productName || p?.name || 'Returned goods';
+                                        const qty = typeof p?.quantity === 'number' ? p.quantity : 1;
+                                        const specs = [p?.category, p?.quality, p?.color, p?.brand, p?.company].filter(
+                                          (v) => typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'any'
+                                        );
+                                        return (
+                                          <div key={idx} className="flex flex-col leading-tight">
+                                            <span className="text-xs font-bold text-gray-800 dark:text-gray-200">
+                                              {pName}{qty > 1 ? ` (x${qty})` : ''}
+                                            </span>
+                                            {specs.length > 0 && (
+                                              <span className="text-[10px] text-gray-500 dark:text-gray-400">{specs.join(' • ')}</span>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                }
+                                return <span className="text-[11px] text-gray-600 dark:text-gray-300">Returned goods</span>;
+                              })()}
+                            </td>
+                            <td className="px-2 py-1.5 text-right font-bold text-amber-700 dark:text-amber-300 tabular-nums whitespace-nowrap">
+                              {exRetAmt !== null ? `- Rs ${exRetAmt.toLocaleString()}` : '—'}
+                            </td>
+                            <td className="px-2 py-1.5 text-right text-gray-400">—</td>
+                            <td className="px-2 py-1.5 text-right text-gray-400">—</td>
+                            <td className="px-2 py-1.5 text-right text-[10px] italic text-gray-400">Info only</td>
+                            <td className="px-2 py-1.5 text-center text-gray-400">—</td>
+                          </tr>
                         </>
                       )}
 
