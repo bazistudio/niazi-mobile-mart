@@ -377,12 +377,14 @@ export const printFormatter = {
     html += '</div>';
     html += '</div>';
 
+    html += '<style>@media print { thead { display: table-header-group; } tr { page-break-inside: avoid; break-inside: avoid; } }</style>';
     html += '<table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 11px;">';
     html += '<thead>';
     html += '<tr style="border-bottom: 2px solid #000;">';
     html += '<th style="text-align: left; padding: 5px;">Date</th>';
     html += '<th style="text-align: left; padding: 5px;">Reference</th>';
-    html += '<th style="text-align: left; padding: 5px;">Details</th>';
+    html += '<th style="text-align: left; padding: 5px;">' + (isSupplier ? 'Details' : 'Products') + '</th>';
+    if (!isSupplier) html += '<th style="text-align: right; padding: 5px;">Replace</th>';
     html += '<th style="text-align: right; padding: 5px;">' + debitHeader + '</th>';
     html += '<th style="text-align: right; padding: 5px;">' + creditHeader + '</th>';
     html += '<th style="text-align: right; padding: 5px;">Balance</th>';
@@ -423,10 +425,69 @@ export const printFormatter = {
         return specs ? `${name}${qtyStr} — ${specs}` : `${name}${qtyStr}`;
       };
 
-      if (rawProducts.length > 0) {
-        displayDesc = rawProducts.map(formatProdLine).filter(Boolean).join('<br/>');
-      } else if (entry.productSummary || entry.product_summary) {
-        displayDesc = String(entry.productSummary || entry.product_summary);
+      const exRetNo = entry.exchangeReturnNumber || entry.exchange_return_number || null;
+      const exRetAmt = typeof entry.exchangeReturnAmount === 'number'
+        ? entry.exchangeReturnAmount
+        : (typeof entry.exchange_return_amount === 'number' ? entry.exchange_return_amount : null);
+      const exSaleNo = entry.exchangeSaleNumber || entry.exchange_sale_number || null;
+      const exSaleAmt = typeof entry.exchangeSaleAmount === 'number'
+        ? entry.exchangeSaleAmount
+        : (typeof entry.exchange_sale_amount === 'number' ? entry.exchange_sale_amount : null);
+      const hasExchangeMeta = Boolean(exRetNo && exSaleNo && exRetAmt !== null && exSaleAmt !== null);
+
+      const baseProductDesc = rawProducts.length > 0
+        ? rawProducts
+            .map(formatProdLine)
+            .filter(Boolean)
+            .map((line) => `<div style="margin-bottom: 2px; line-height: 1.3;">${line}</div>`)
+            .join('')
+        : (entry.productSummary || entry.product_summary ? String(entry.productSummary || entry.product_summary) : '');
+
+      const dateStr = new Date(entry.timestamp || entry.createdAt || Date.now()).toLocaleDateString();
+
+      if (!isSupplier && hasExchangeMeta) {
+        const effBal = bal;
+        const effBalDisplay = Math.abs(effBal).toLocaleString() + (effBal < 0 ? ' CR' : ' DR');
+        const exDiff = (exSaleAmt as number) - (exRetAmt as number);
+        const replDesc = baseProductDesc ? `${baseProductDesc} (Replacement)` : 'Replacement Sale';
+        const rawRetProducts: any[] = Array.isArray(entry.exchange_return_products) ? entry.exchange_return_products : [];
+        const retDesc = rawRetProducts.length > 0
+          ? rawRetProducts
+              .map(formatProdLine)
+              .filter(Boolean)
+              .map((line) => `<div style="margin-bottom: 2px; line-height: 1.3;">${line}</div>`)
+              .join('')
+          : 'Exchange Return';
+        const creditDisplay = creditAmt > 0
+          ? creditAmt.toLocaleString()
+          : (debitAmt === 0 && exDiff > 0 ? `Paid ${exDiff.toLocaleString()}` : '-');
+
+        // Top row: Replacement Sale (with Replace price and authoritative persisted Debit/Credit/Balance)
+        html += '<tr style="border-bottom: 1px solid #eee; background: #f0fdfa;">';
+        html += '<td style="padding: 5px;">' + dateStr + '</td>';
+        html += '<td style="padding: 5px;">' + exSaleNo + '</td>';
+        html += '<td style="padding: 5px;">' + replDesc + '</td>';
+        html += '<td style="text-align: right; padding: 5px; font-weight: bold;">' + (exSaleAmt as number).toLocaleString() + '</td>';
+        html += '<td style="text-align: right; padding: 5px; font-weight: bold;">' + (debitAmt > 0 ? debitAmt.toLocaleString() : '-') + '</td>';
+        html += '<td style="text-align: right; padding: 5px; font-weight: bold;">' + creditDisplay + '</td>';
+        html += '<td style="text-align: right; padding: 5px; font-weight: bold;">Rs ' + effBalDisplay + '</td>';
+        html += '</tr>';
+
+        // Bottom row: Exchange Return (with returned product name + 5 specs and -Return price in Replace column)
+        html += '<tr style="border-bottom: 1px solid #eee; background: #fffbeb;">';
+        html += '<td style="padding: 5px; font-size: 10px; color: #92400e;">↳ Return</td>';
+        html += '<td style="padding: 5px;">' + exRetNo + '</td>';
+        html += '<td style="padding: 5px;">' + retDesc + '</td>';
+        html += '<td style="text-align: right; padding: 5px; font-weight: bold;">-' + (exRetAmt as number).toLocaleString() + '</td>';
+        html += '<td style="text-align: right; padding: 5px;">-</td>';
+        html += '<td style="text-align: right; padding: 5px;">-</td>';
+        html += '<td style="text-align: right; padding: 5px; color: #888; font-size: 10px;">Info only</td>';
+        html += '</tr>';
+        return;
+      }
+
+      if (baseProductDesc) {
+        displayDesc = baseProductDesc;
       } else if (entryType === 'OPENING_BALANCE') {
         displayDesc = 'Opening Balance';
       } else if (entryType === 'PAYMENT') {
@@ -440,9 +501,10 @@ export const printFormatter = {
       const entryBalDisplay = Math.abs(bal).toLocaleString() + (bal < 0 ? ' CR' : ' DR');
 
       html += '<tr style="border-bottom: 1px solid #eee;">';
-      html += '<td style="padding: 5px;">' + new Date(entry.timestamp || entry.createdAt || Date.now()).toLocaleDateString() + '</td>';
+      html += '<td style="padding: 5px;">' + dateStr + '</td>';
       html += '<td style="padding: 5px;">' + (entry.transactionId || entry.invoiceNo || entry.reference || '-') + '</td>';
       html += '<td style="padding: 5px;">' + displayDesc + '</td>';
+      if (!isSupplier) html += '<td style="text-align: right; padding: 5px;">-</td>';
       html += '<td style="text-align: right; padding: 5px;">' + (debitAmt > 0 ? debitAmt.toLocaleString() : '-') + '</td>';
       html += '<td style="text-align: right; padding: 5px;">' + (creditAmt > 0 ? creditAmt.toLocaleString() : '-') + '</td>';
       html += '<td style="text-align: right; padding: 5px;">Rs ' + entryBalDisplay + '</td>';
@@ -554,7 +616,7 @@ const formatA4 = (invoice: UnifiedInvoice, settings: PrinterSettings, title: str
           <span>+ Rs ${invoice.tax.toLocaleString()}</span>
         </div>` : ''}
         <div style="display: flex; justify-content: space-between; margin-top: 8px; border-top: 2px solid #000; padding-top: 6px; font-weight: bold; font-size: 14px;">
-          <span>${typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:'}</span>
+          <span>${title.toLowerCase().includes('payment') || /^(RCP|PAY)-/i.test(invoice.invoiceNo || '') ? 'Payment Amount:' : (typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:')}</span>
           <span>Rs ${invoice.total.toLocaleString()}</span>
         </div>
         <div style="display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: #444;">
@@ -795,7 +857,7 @@ const formatThermal = (invoice: UnifiedInvoice, settings: PrinterSettings, width
         </div>` : ''}
         
         <div style="display: flex; justify-content: space-between; font-weight: 900; font-size: 13.5px; border-top: 1px solid #000; border-bottom: 1px solid #000; margin: 4px 0; padding: 4px 0;">
-          <span>${typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:'}</span>
+          <span>${title.toLowerCase().includes('payment') || /^(RCP|PAY)-/i.test(invoice.invoiceNo || '') ? 'Payment Amount:' : (typeof invoice.previousBalance === 'number' && !((invoice.total || 0) < 0 || (invoice.items || []).some(i => i.qty < 0)) ? 'Current Invoice Total:' : 'Grand Total:')}</span>
           <span>Rs ${invoice.total.toLocaleString()}</span>
         </div>
         

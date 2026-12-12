@@ -410,47 +410,19 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
       const currBal = paymentBalance?.currentBalance ?? item.currentBalance;
       const method = paymentBalance?.paymentMethod ?? item.paymentMethod ?? 'cash';
 
-      // If this payment row is linked to a POS sale invoice, reprint the full sale invoice with products + totals
-      if (fetchedOrderSource) {
-        const invoiceTotal = Number(fetchedOrderSource.totalAmount ?? fetchedOrderSource.grandTotal ?? computedSubtotal);
-        const paymentReceived = (typeof prevBal === 'number' && typeof currBal === 'number')
-          ? Math.max(0, prevBal + invoiceTotal - currBal)
-          : item.amount;
-        const resolvedCustomerName =
-          (item.party?.name && !/^walk-in/i.test(item.party.name.trim()) ? item.party.name.trim() : null) ||
-          (fetchedOrderSource.customer?.name && !/^walk-in/i.test(String(fetchedOrderSource.customer.name).trim()) ? fetchedOrderSource.customer.name : null) ||
-          (fetchedOrderSource.customerName && !/^walk-in/i.test(String(fetchedOrderSource.customerName).trim()) ? fetchedOrderSource.customerName : null) ||
-          'Walk-in Customer';
-        const enrichedOrderSource = {
-          ...fetchedOrderSource,
-          customer: { ...(fetchedOrderSource.customer || {}), id: item.party?.id || fetchedOrderSource.customer?.id, name: resolvedCustomerName },
-          customerName: resolvedCustomerName,
-          previousBalance: typeof prevBal === 'number' ? prevBal : fetchedOrderSource.previousBalance,
-          currentBalance: typeof currBal === 'number' ? currBal : fetchedOrderSource.currentBalance,
-          paidAmount: paymentReceived,
-          paymentMethod: method,
-        };
-        const hasMobileLines = enrichedOrderSource.items && enrichedOrderSource.items.some((i: any) => i.lineType === 'MOBILE' || (i.imei && i.lineType !== 'PRODUCT'));
-        if (hasMobileLines) {
-          html = printFormatter.formatMobileSaleInvoice(enrichedOrderSource, settings, shopHeader);
-          docType = 'MobileSaleInvoice';
-        } else {
-          html = printFormatter.formatSaleInvoice(enrichedOrderSource, settings, shopHeader);
-          docType = 'SaleInvoice';
-        }
-      } else {
-        html = printFormatter.formatPaymentReceipt({
-          ...item,
-          transactionId: item.referenceId,
-          amount: item.amount,
-          debitAccount: method,
-          customerName: item.party?.name,
-          customer: item.party,
-          previousBalance: prevBal,
-          currentBalance: currBal,
-        }, settings, shopHeader);
-        docType = 'PaymentReceipt';
-      }
+      // Always render payment history rows as a dedicated Payment Receipt (never as a Sale Invoice)
+      // so Previous Balance - Payment Received = Remaining Balance is never distorted by sale-invoice math.
+      html = printFormatter.formatPaymentReceipt({
+        ...item,
+        transactionId: item.referenceId,
+        amount: item.amount,
+        debitAccount: method,
+        customerName: item.party?.name,
+        customer: item.party,
+        previousBalance: prevBal,
+        currentBalance: currBal,
+      }, settings, shopHeader);
+      docType = 'PaymentReceipt';
     }
 
     if (html) {
