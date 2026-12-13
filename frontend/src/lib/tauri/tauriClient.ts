@@ -2476,6 +2476,9 @@ export interface CustomerSummaryDto {
   customer_code: string;
   name: string;
   phone: string;
+  email?: string | null;
+  address?: string | null;
+  notes?: string | null;
   credit_limit: number;
   outstanding_balance: number; // In whole PKR
   is_active: boolean;

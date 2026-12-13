@@ -9,6 +9,9 @@ function mapSummaryToDBCustomer(c: CustomerSummaryDto): DBCustomer {
     name: c.name,
     mobile: c.phone,
     phone: c.phone,
+    email: c.email ?? undefined,
+    address: c.address ?? undefined,
+    notes: c.notes ?? undefined,
     currentBalance: c.outstanding_balance,
     creditLimit: c.credit_limit,
     is_active: c.is_active ?? true,
@@ -16,7 +19,7 @@ function mapSummaryToDBCustomer(c: CustomerSummaryDto): DBCustomer {
     creditLimitReached: c.credit_limit_reached,
     posEligibility: c.pos_eligibility,
     createdAt: new Date(c.created_at).getTime(),
-  };
+  } as DBCustomer;
 }
 
 function mapCustomerToDBCustomer(c: Customer, balance = 0): DBCustomer {
@@ -27,11 +30,14 @@ function mapCustomerToDBCustomer(c: Customer, balance = 0): DBCustomer {
     name: c.name,
     mobile: c.phone,
     phone: c.phone,
+    email: c.email ?? undefined,
+    address: c.address ?? undefined,
+    notes: c.notes ?? undefined,
     currentBalance: balance,
     creditLimit: c.credit_limit,
     is_active: c.is_active ?? true,
     createdAt: new Date(c.created_at).getTime(),
-  };
+  } as DBCustomer;
 }
 
 export const customerApi = {

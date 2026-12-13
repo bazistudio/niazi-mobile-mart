@@ -64,6 +64,9 @@ export interface CustomerSummaryDto {
   customer_code: string;
   name: string;
   phone: string;
+  email: string | null;
+  address: string | null;
+  notes: string | null;
   credit_limit: number;
   outstanding_balance: number;
   is_active: boolean;
@@ -447,7 +450,7 @@ export async function listCustomers(
   const params: unknown[] = [];
 
   let query = `
-    SELECT c.id, c.customer_code, c.name, c.phone, c.credit_limit, c.is_active, c.created_at,
+    SELECT c.id, c.customer_code, c.name, c.phone, c.email, c.address, c.notes, c.credit_limit, c.is_active, c.created_at,
            COALESCE(SUM(cle.debit) - SUM(cle.credit), 0)::BIGINT AS outstanding_balance
     FROM customers c
     LEFT JOIN customer_ledger_entries cle ON cle.customer_id = c.id
@@ -497,6 +500,9 @@ export async function listCustomers(
       customer_code: row['customer_code'] as string,
       name: row['name'] as string,
       phone: row['phone'] as string,
+      email: (row['email'] as string | null) ?? null,
+      address: (row['address'] as string | null) ?? null,
+      notes: (row['notes'] as string | null) ?? null,
       credit_limit: creditLimit,
       outstanding_balance: outstandingBalance,
       is_active: isActive,

@@ -27,7 +27,6 @@ export const CustomerFormDrawer: React.FC<CustomerFormDrawerProps> = ({ isOpen, 
     phone: '',
     email: '',
     address: '',
-    cnic: '',
     notes: '',
     creditLimit: '100000',
   });
@@ -39,12 +38,11 @@ export const CustomerFormDrawer: React.FC<CustomerFormDrawerProps> = ({ isOpen, 
         phone: editingCustomer.phone || '',
         email: editingCustomer.email || '',
         address: editingCustomer.address || '',
-        cnic: (editingCustomer as any).cnic || '',
         notes: (editingCustomer as any).notes || '',
         creditLimit: editingCustomer.creditLimit?.toString() || '0',
       });
     } else if (isOpen) {
-      setFormData({ name: '', phone: '', email: '', address: '', cnic: '', notes: '', creditLimit: '100000' });
+      setFormData({ name: '', phone: '', email: '', address: '', notes: '', creditLimit: '100000' });
     }
   }, [editingCustomer, isOpen]);
 
@@ -179,12 +177,6 @@ export const CustomerFormDrawer: React.FC<CustomerFormDrawerProps> = ({ isOpen, 
               label="Physical Address" 
               value={formData.address}
               onChange={e => setFormData({...formData, address: e.target.value})}
-            />
-
-            <FloatingLabelInput 
-              label="CNIC (Optional)" 
-              value={formData.cnic}
-              onChange={e => setFormData({...formData, cnic: e.target.value})}
             />
           </div>
         </section>
