@@ -169,3 +169,94 @@ test('Customer Account Statement: Missing exchange metadata falls back safely wi
   assert.ok(html.includes('>8G<'));
   assert.ok(!html.includes('Exchange: Return'));
 });
+
+test('Customer Account Statement: Exchange diff display covers all 5 scenarios without altering running balances', () => {
+  const html = printFormatter.formatLedgerStatement(
+    { name: 'Exchange Customer', type: 'CUSTOMER', balance: 15330 },
+    [
+      // 1. Lower-price cash refund (1,800 - 1,900 = -100, debit=0, credit=0) -> Refunded 100
+      {
+        id: 'ex-lower-cash',
+        type: 'SALE',
+        transactionId: 'MAIN-000220',
+        exchangeSaleNumber: 'MAIN-000220',
+        exchangeSaleAmount: 1800,
+        exchangeReturnNumber: 'RET-000053',
+        exchangeReturnAmount: 1900,
+        productSummary: 'OPPO A57',
+        debit: 0,
+        credit: 0,
+        runningBalance: 15330,
+        createdAt: '2026-12-10T10:00:00Z',
+      },
+      // 2. Higher-price cash/digital paid (2,700 - 2,600 = +100, debit=0, credit=0) -> Paid 100
+      {
+        id: 'ex-higher-cash',
+        type: 'SALE',
+        transactionId: 'MAIN-000221',
+        exchangeSaleNumber: 'MAIN-000221',
+        exchangeSaleAmount: 2700,
+        exchangeReturnNumber: 'RET-000054',
+        exchangeReturnAmount: 2600,
+        productSummary: '8G',
+        debit: 0,
+        credit: 0,
+        runningBalance: 15330,
+        createdAt: '2026-12-10T11:00:00Z',
+      },
+      // 3. Higher-price credit (2,700 - 2,600 = +100, debit=100, credit=0) -> Debit 100, Credit -
+      {
+        id: 'ex-higher-credit',
+        type: 'SALE',
+        transactionId: 'MAIN-000222',
+        exchangeSaleNumber: 'MAIN-000222',
+        exchangeSaleAmount: 2700,
+        exchangeReturnNumber: 'RET-000055',
+        exchangeReturnAmount: 2600,
+        productSummary: '8G',
+        debit: 100,
+        credit: 0,
+        runningBalance: 15430,
+        createdAt: '2026-12-10T12:00:00Z',
+      },
+      // 4. Lower-price credit refund (1,800 - 1,900 = -100, debit=0, credit=100) -> Debit -, Credit 100
+      {
+        id: 'ex-lower-credit',
+        type: 'SALE',
+        transactionId: 'MAIN-000223',
+        exchangeSaleNumber: 'MAIN-000223',
+        exchangeSaleAmount: 1800,
+        exchangeReturnNumber: 'RET-000056',
+        exchangeReturnAmount: 1900,
+        productSummary: 'OPPO A57',
+        debit: 0,
+        credit: 100,
+        runningBalance: 15330,
+        createdAt: '2026-12-10T13:00:00Z',
+      },
+      // 5. Equal-value exchange (2,000 - 2,000 = 0, debit=0, credit=0) -> Debit -, Credit -
+      {
+        id: 'ex-equal',
+        type: 'SALE',
+        transactionId: 'MAIN-000224',
+        exchangeSaleNumber: 'MAIN-000224',
+        exchangeSaleAmount: 2000,
+        exchangeReturnNumber: 'RET-000057',
+        exchangeReturnAmount: 2000,
+        productSummary: 'VIVO Y20',
+        debit: 0,
+        credit: 0,
+        runningBalance: 15330,
+        createdAt: '2026-12-10T14:00:00Z',
+      },
+    ],
+    a4Settings,
+    shop
+  );
+
+  assert.ok(html.includes('Refunded 100'), 'Lower-price cash refund must display positive Refunded 100');
+  assert.ok(!html.includes('Refunded -100'), 'Must never display negative refund amount');
+  assert.ok(html.includes('Paid 100'), 'Higher-price cash exchange must display Paid 100');
+  assert.ok(html.includes('Rs 15,330 DR'), 'Running balance must remain authoritative and unchanged');
+  assert.ok(html.includes('Rs 15,430 DR'), 'Higher-price credit exchange running balance preserved');
+});

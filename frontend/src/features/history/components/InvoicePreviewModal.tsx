@@ -38,11 +38,32 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
   const [fetchedPurchaseSource, setFetchedPurchaseSource] = useState<any | null>(null);
   const [paymentBalance, setPaymentBalance] = useState<{ previousBalance?: number; currentBalance?: number; paymentMethod?: string } | null>(null);
 
+  const isOpeningBalance =
+    (item.type as string) === 'opening_balance' ||
+    String(item.referenceId || '').trim().toUpperCase() === 'OPENING-BAL';
+
+  const isNonSaleReference = (ref?: string | null): boolean => {
+    const upper = String(ref || '').trim().toUpperCase();
+    return !upper || upper === 'OPENING-BAL' || upper.startsWith('RCP-') || upper.startsWith('RET-');
+  };
+
   useEffect(() => {
     let isCancelled = false;
 
     const loadDetails = async () => {
+      if (isOpeningBalance) {
+        setLines([]);
+        setLoadError(null);
+        setIsLoadingLines(false);
+        return;
+      }
       if (item.type === 'sale') {
+        if (isNonSaleReference(item.referenceId)) {
+          setLines([]);
+          setLoadError(null);
+          setIsLoadingLines(false);
+          return;
+        }
         setIsLoadingLines(true);
         setLoadError(null);
         try {
@@ -116,7 +137,7 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
         try {
           // 1. Check if this payment row is linked to a POS sale invoice (so reprint shows actual products)
           let linkedOrder: any = null;
-          if (item.referenceId) {
+          if (item.referenceId && !isNonSaleReference(item.referenceId)) {
             try {
               const byInv = await salesApi.getOrders({ orderNumber: item.referenceId });
               if (!isCancelled && byInv?.success && byInv.data && byInv.data.length > 0) {
@@ -466,7 +487,9 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
           <div>
             <h2 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
               Document Preview
-              <span className="px-2 py-0.5 bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 rounded text-xs font-semibold uppercase">{item.type}</span>
+              <span className="px-2 py-0.5 bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 rounded text-xs font-semibold uppercase">
+                {isOpeningBalance ? 'OPENING BALANCE' : item.type.replace('_', ' ')}
+              </span>
             </h2>
             <p className="text-sm text-gray-500 dark:text-gray-400 font-mono">{item.referenceId}</p>
           </div>
@@ -499,7 +522,9 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
           <div className="bg-white dark:bg-gray-800 p-6 sm:p-8 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 mx-auto max-w-2xl min-h-[500px]">
             <div className="flex justify-between items-start border-b border-gray-100 dark:border-gray-700 pb-6 mb-6">
               <div>
-                <h1 className="text-2xl sm:text-3xl font-bold text-gray-900 dark:text-white uppercase tracking-wider">INVOICE</h1>
+                <h1 className="text-2xl sm:text-3xl font-bold text-gray-900 dark:text-white uppercase tracking-wider">
+                  {isOpeningBalance ? 'OPENING BALANCE' : 'INVOICE'}
+                </h1>
                 <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 font-mono"># {item.referenceId}</p>
               </div>
               <div className="text-right">
@@ -643,11 +668,20 @@ export const InvoicePreviewModal: React.FC<Props> = ({ item, onClose }) => {
                       <span>Rs 0.00</span>
                     </div>
                     <div className="flex justify-between text-lg font-bold text-gray-900 dark:text-white pt-2 border-t border-gray-200 dark:border-gray-700">
-                      <span>Total {item.type === 'payment' ? 'Received' : ''}</span>
+                      <span>Total {!isOpeningBalance && item.type === 'payment' ? 'Received' : ''}</span>
                       <span>Rs {(hasLines ? computedSubtotal : item.amount).toLocaleString()}</span>
                     </div>
 
-                    {item.type === 'payment' && (typeof (paymentBalance?.previousBalance ?? item.previousBalance) === 'number') && (
+                    {isOpeningBalance && typeof item.currentBalance === 'number' && (
+                      <div className="mt-4 pt-4 border-t-2 border-dashed border-gray-200 dark:border-gray-700 space-y-2">
+                        <div className="flex justify-between text-sm font-black text-blue-600 dark:text-blue-400">
+                          <span>Opening Balance:</span>
+                          <span>Rs {Math.abs(item.currentBalance).toLocaleString()} {item.currentBalance < 0 ? 'CR' : 'DR'}</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {!isOpeningBalance && item.type === 'payment' && (typeof (paymentBalance?.previousBalance ?? item.previousBalance) === 'number') && (
                       (() => {
                         const prev = paymentBalance?.previousBalance ?? item.previousBalance!;
                         const curr = typeof (paymentBalance?.currentBalance ?? item.currentBalance) === 'number'

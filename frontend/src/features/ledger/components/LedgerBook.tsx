@@ -632,14 +632,18 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                           <button
                             type="button"
                             onClick={() => {
-                              const isSale = !isPayment && entry.debitAccount === "receivable";
+                              const normalizedType = String(entry.entry_type || entry.type || '').toUpperCase();
+                              const refUpper = String(entry.transactionId || entry.reference_number || '').toUpperCase();
+                              const isOpeningBalance = normalizedType === 'OPENING_BALANCE' || refUpper === 'OPENING-BAL';
+                              const isReturnEntry = normalizedType === 'RETURN' || refUpper.startsWith('RET-');
+                              const isSale = !isOpeningBalance && !isReturnEntry && !isPayment && entry.debitAccount === "receivable";
                               const currentBal = typeof entry.runningBalance === 'number' ? entry.runningBalance : (typeof entry.balance === 'number' ? entry.balance : 0);
                               const payAmt = entry.amount || entry.credit || entry.debit || 0;
-                              const prevBal = isSale ? (currentBal - payAmt) : (currentBal + payAmt);
+                              const prevBal = isOpeningBalance ? 0 : (isSale ? (currentBal - payAmt) : (currentBal + payAmt));
                               setPreviewInvoiceItem({
                                 id: entry.reference_id || entry.transactionId || entry.id,
                                 referenceId: entry.transactionId || entry.id,
-                                type: isSale ? "sale" : "payment",
+                                type: (isOpeningBalance ? 'opening_balance' : isReturnEntry ? 'return' : isSale ? 'sale' : 'payment') as any,
                                 party: { id: selectedParty.id || "", name: selectedParty.name || "", type: isCustomer ? "customer" : "supplier" },
                                 amount: payAmt,
                                 status: "paid",
@@ -748,6 +752,10 @@ export const LedgerBook: React.FC<LedgerBookProps> = ({ initialParty, readonly }
                               ) : debitAmt === 0 && exDiff > 0 ? (
                                 <span className="font-bold text-green-600 dark:text-green-400" title="Difference paid at counter">
                                   Paid {formatRs(exDiff)}
+                                </span>
+                              ) : debitAmt === 0 && exDiff < 0 ? (
+                                <span className="font-bold text-amber-600 dark:text-amber-400" title="Difference refunded at counter">
+                                  Refunded {formatRs(Math.abs(exDiff))}
                                 </span>
                               ) : (
                                 <span className="text-gray-300 dark:text-gray-600 text-xs font-semibold">—</span>

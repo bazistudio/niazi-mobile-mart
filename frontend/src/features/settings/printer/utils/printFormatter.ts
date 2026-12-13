@@ -460,7 +460,11 @@ export const printFormatter = {
           : 'Exchange Return';
         const creditDisplay = creditAmt > 0
           ? creditAmt.toLocaleString()
-          : (debitAmt === 0 && exDiff > 0 ? `Paid ${exDiff.toLocaleString()}` : '-');
+          : (debitAmt === 0 && exDiff > 0
+              ? `Paid ${exDiff.toLocaleString()}`
+              : (debitAmt === 0 && exDiff < 0
+                  ? `Refunded ${Math.abs(exDiff).toLocaleString()}`
+                  : '-'));
 
         // Top row: Replacement Sale (with Replace price and authoritative persisted Debit/Credit/Balance)
         html += '<tr style="border-bottom: 1px solid #eee; background: #f0fdfa;">';
