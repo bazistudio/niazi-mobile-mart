@@ -58,6 +58,8 @@ const DEFAULT_SHOP_HEADER: ShopHeader = {
 
 // Request sequence counter to prevent race conditions where a slow response for Branch A overwrites Branch B
 let currentFetchSequence = 0;
+// In-flight deduplication tracker keyed by resolved branchId so concurrent mounts share one network request
+let inFlightSettingsFetch: { key: string; promise: Promise<void> } | null = null;
 
 export const usePrinterStore = create<PrinterState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
@@ -77,7 +79,13 @@ export const usePrinterStore = create<PrinterState>((set, get) => ({
   },
 
   fetchSettings: async (branchId?: string | null) => {
+    const resolvedBranchKey = (branchId !== undefined ? branchId : get().selectedBranchId) || '__default__';
+    if (inFlightSettingsFetch && inFlightSettingsFetch.key === resolvedBranchKey) {
+      return inFlightSettingsFetch.promise;
+    }
+
     const fetchId = ++currentFetchSequence;
+    const runFetch = (async () => {
     try {
       set({ isLoading: true, error: null });
 
@@ -185,6 +193,16 @@ export const usePrinterStore = create<PrinterState>((set, get) => ({
         isLoading: false,
         isHydrated: true,
       });
+    }
+    })();
+
+    inFlightSettingsFetch = { key: resolvedBranchKey, promise: runFetch };
+    try {
+      await runFetch;
+    } finally {
+      if (inFlightSettingsFetch?.promise === runFetch) {
+        inFlightSettingsFetch = null;
+      }
     }
   },
 

@@ -126,6 +126,7 @@ function connect(token: string): void {
   };
 
   socket.onerror = (err) => {
+    if (isIntentionallyClosed) return;
     console.warn('[WS] Socket error encountered:', err);
   };
 

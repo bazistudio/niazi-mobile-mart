@@ -3,6 +3,7 @@
 import React from 'react';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { ShieldCheck } from 'lucide-react';
+import packageJson from '../../../package.json';
 
 export const GlobalFooter: React.FC = () => {
   const user = useAuthStore((s) => s.user);
@@ -52,7 +53,7 @@ export const GlobalFooter: React.FC = () => {
           Cashier: <strong className="font-medium text-text-secondary">{displayName}</strong>
         </span>
         <span className="hidden md:inline text-border">|</span>
-        <span className="hidden md:inline font-mono text-[10px]">v1.4.2</span>
+        <span className="hidden md:inline font-mono text-[10px]">v{packageJson.version}</span>
       </div>
     </footer>
   );
