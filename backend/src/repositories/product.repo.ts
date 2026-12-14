@@ -848,11 +848,12 @@ export async function listProducts(pool: Pool, filter: ProductListFilter): Promi
     const branchIdx = idx++;
 
     // Assignment & Zero-Stock Rule:
-    // A product is visible to a branch if and only if it currently holds positive stock
+    // A product is visible to a branch if and only if it has an explicit branch stock row
+    // (including 0-stock voucher-created or depleted products), holds positive stock,
     // OR has historical stock movements (e.g. transfers, receipts, sales) at that branch.
-    // Unassigned products with 0 stock and no movements remain hidden.
+    // Unassigned products with no stock row and no movements remain hidden.
     conditions.push(
-      `(COALESCE(s.quantity, 0) > 0 OR EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.product_id = p.id AND sm.branch_id = $${branchIdx}))`
+      `(s.product_id IS NOT NULL OR COALESCE(s.quantity, 0) > 0 OR EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.product_id = p.id AND sm.branch_id = $${branchIdx}))`
     );
 
     const sql = `

@@ -605,6 +605,12 @@ export async function createVoucherTx(
     resolvedProductId = newProductId;
 
     const openQty = Math.max(0, Math.round(np.open_stock));
+    const deliveredNewQty =
+      input.voucher_type === 'DIRECT_ADVANCE'
+        ? Math.max(0, Math.round(input.delivered_qty))
+        : 0;
+    const grossOpenQty = openQty + deliveredNewQty;
+
     await client.query(
       `INSERT INTO stock (product_id, branch_id, quantity, updated_at)
        VALUES ($1, $2, $3, $4)
@@ -613,7 +619,7 @@ export async function createVoucherTx(
       [newProductId, input.branch_id, openQty, now]
     );
 
-    if (openQty > 0) {
+    if (grossOpenQty > 0) {
       const entryId = uuidv4();
       const refNo = `OP-VCH-${Date.now()}`;
       await client.query(
@@ -626,7 +632,7 @@ export async function createVoucherTx(
           input.organization_id || NIAZI_ORGANIZATION_ID,
           input.branch_id,
           newProductId,
-          openQty,
+          grossOpenQty,
           np.purchase_price,
           refNo,
           input.performed_by,
@@ -640,7 +646,7 @@ export async function createVoucherTx(
            id, product_id, branch_id, movement_type, quantity,
            previous_stock, resulting_stock, reason, performed_by, reference_id, created_at
          ) VALUES ($1, $2, $3, 'IN', $4, 0, $5, 'Opening Stock (Voucher Registration)', $6, $7, $8)`,
-        [uuidv4(), newProductId, input.branch_id, openQty, openQty, input.performed_by, entryId, now]
+        [uuidv4(), newProductId, input.branch_id, grossOpenQty, grossOpenQty, input.performed_by, entryId, now]
       );
     }
   } else if (resolvedProductId) {
@@ -781,6 +787,35 @@ export async function createVoucherTx(
       performed_by: input.performed_by,
       now,
     });
+  } else if (
+    input.voucher_type === 'DIRECT_ADVANCE' &&
+    input.delivered_qty > 0 &&
+    resolvedProductId &&
+    input.new_product
+  ) {
+    // VCP-2: Branch stock row is already initialized to remaining shelf stock (openQty).
+    // Record the matching OUT movement (grossOpenQty -> openQty) without deducting stock twice.
+    const deliveredQty = Math.max(0, Math.round(input.delivered_qty));
+    const remainingQty = Math.max(0, Math.round(input.new_product.open_stock));
+    const previousQty = remainingQty + deliveredQty;
+    await client.query(
+      `INSERT INTO stock_movements (
+         id, product_id, branch_id, movement_type, quantity,
+         previous_stock, resulting_stock, reason, performed_by, reference_id, created_at
+       ) VALUES ($1, $2, $3, 'OUT', $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        uuidv4(),
+        resolvedProductId,
+        input.branch_id,
+        deliveredQty,
+        previousQty,
+        remainingQty,
+        `Direct Advance Voucher ${voucherNumber}`,
+        input.performed_by,
+        voucherId,
+        now,
+      ]
+    );
   }
 
   // 8. Insert multi-tender payments + cash movements + payment ledger credit
