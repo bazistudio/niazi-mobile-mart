@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useCashStore } from '../store/cash.store';
 import { CashMovementDirection } from '../types/cash.types';
 import { X, Sliders } from 'lucide-react';
@@ -6,13 +6,20 @@ import { X, Sliders } from 'lucide-react';
 interface Props {
   isOpen: boolean;
   onClose: () => void;
+  initialDirection?: CashMovementDirection;
 }
 
-export const CashAdjustmentModal: React.FC<Props> = ({ isOpen, onClose }) => {
+export const CashAdjustmentModal: React.FC<Props> = ({ isOpen, onClose, initialDirection = 'IN' }) => {
   const { createAdjustment, isActionLoading } = useCashStore();
-  const [direction, setDirection] = useState<CashMovementDirection>('IN');
+  const [direction, setDirection] = useState<CashMovementDirection>(initialDirection);
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setDirection(initialDirection);
+    }
+  }, [isOpen, initialDirection]);
 
   if (!isOpen) return null;
 

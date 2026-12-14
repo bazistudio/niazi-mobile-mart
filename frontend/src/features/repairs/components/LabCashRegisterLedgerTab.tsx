@@ -256,10 +256,10 @@ export const LabCashRegisterLedgerTab: React.FC<LabCashRegisterLedgerTabProps> =
             type="button"
             onClick={() => setIsCashOutModalOpen(true)}
             className="h-8 px-3 rounded-lg text-xs font-bold bg-surface-hover text-warning border border-border hover:border-warning/50 transition-all flex items-center gap-1.5 shadow-xs"
-            title="Withdraw cash / drawer drop"
+            title="External cash withdrawal from branch drawer (do NOT use for internal lab handover — repair cash is already in branch session)"
           >
             <CreditCard className="w-3.5 h-3.5 text-warning" />
-            <span>Cash Out</span>
+            <span>External Cash Out</span>
           </button>
 
           <button
@@ -333,7 +333,7 @@ export const LabCashRegisterLedgerTab: React.FC<LabCashRegisterLedgerTabProps> =
           <div className="text-base font-black text-text-primary tabular-nums">
             Rs {netDueToShop.toLocaleString()}
           </div>
-          <span className="text-[10px] text-text-muted">To transfer upon session close</span>
+          <span className="text-[10px] text-text-muted">Already posted IN to branch cash session (reconciliation only)</span>
         </div>
       </div>
 
@@ -566,11 +566,13 @@ export const LabCashRegisterLedgerTab: React.FC<LabCashRegisterLedgerTabProps> =
       <CashAdjustmentModal
         isOpen={isCashInModalOpen}
         onClose={() => setIsCashInModalOpen(false)}
+        initialDirection="IN"
       />
 
       <CashAdjustmentModal
         isOpen={isCashOutModalOpen}
         onClose={() => setIsCashOutModalOpen(false)}
+        initialDirection="OUT"
       />
 
       <ExpenseCreateModal
