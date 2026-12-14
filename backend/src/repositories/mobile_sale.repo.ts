@@ -1128,3 +1128,523 @@ export async function executeMobileSale(
     client.release();
   }
 }
+
+// ============================================================================
+// ITEM #4 — MOBILE RETURNS (INVOICE/IMEI LOOKUP + ATOMIC RETURN TRANSACTION)
+// ============================================================================
+
+export type MobileRefundMethod =
+  | 'CASH'
+  | 'BANK_TRANSFER'
+  | 'JAZZCASH'
+  | 'EASYPAISA'
+  | 'CUSTOMER_CREDIT';
+
+export const VALID_MOBILE_REFUND_METHODS: MobileRefundMethod[] = [
+  'CASH',
+  'BANK_TRANSFER',
+  'JAZZCASH',
+  'EASYPAISA',
+  'CUSTOMER_CREDIT',
+];
+
+export interface MobileReturnLookupItem {
+  mobileSaleItemId: string;
+  saleId: string;
+  invoiceNumber: string;
+  saleDate: string;
+  branchId: string;
+  deviceId: string;
+  brand: string;
+  model: string;
+  imei1: string;
+  imei2: string | null;
+  originalSalePrice: number;
+  deviceStatus: string;
+  isReturned: boolean;
+  customerId: string | null;
+  customerName: string | null;
+}
+
+export interface ExecuteMobileReturnDto {
+  mobileSaleItemId: string;
+  refundAmount: number;
+  refundMethod: MobileRefundMethod;
+  accountId?: string | null;
+  damageNotes?: string | null;
+  branchId?: string | null;
+}
+
+export interface MobileReturnResult {
+  returnId: string;
+  mobileSaleItemId: string;
+  saleId: string;
+  invoiceNumber: string;
+  deviceId: string;
+  newDeviceStatus: 'IN_STOCK';
+  originalSalePrice: number;
+  refundAmount: number;
+  deductionAmount: number;
+  refundMethod: MobileRefundMethod;
+  damageNotes: string | null;
+  cashMovementId: string | null;
+  accountLedgerEntryId: string | null;
+  customerLedgerEntryId: string | null;
+  createdAt: string;
+}
+
+/**
+ * Look up sold mobile device(s) eligible for return by invoice number or 15-digit IMEI.
+ * Scoped strictly to authenticated organization (and branch for non-org-admins).
+ */
+export async function lookupMobileSaleForReturn(
+  pool: Pool,
+  organizationId: string,
+  branchId: string | null,
+  rawQuery: string
+): Promise<MobileReturnLookupItem[]> {
+  const q = (rawQuery ?? '').trim();
+  if (!q) {
+    throw new MobileSaleRepoError('Invoice number or IMEI query is required', 400);
+  }
+  const params: unknown[] = [organizationId, q];
+  let branchFilter = '';
+  if (branchId) {
+    params.push(branchId);
+    branchFilter = ` AND msi.branch_id = $${params.length}`;
+  }
+
+  const { rows } = await pool.query<{
+    mobile_sale_item_id: string;
+    sale_id: string;
+    invoice_number: string;
+    sale_date: string;
+    branch_id: string;
+    device_id: string;
+    brand_snapshot: string;
+    model_snapshot: string;
+    imei1_snapshot: string;
+    imei2_snapshot: string | null;
+    sale_price: string;
+    device_status: string;
+    is_return: boolean;
+    customer_id: string | null;
+    customer_name: string | null;
+  }>(
+    `SELECT
+       msi.id AS mobile_sale_item_id,
+       msi.sale_id,
+       s.invoice_number,
+       s.created_at AS sale_date,
+       msi.branch_id,
+       msi.device_id,
+       msi.brand_snapshot,
+       msi.model_snapshot,
+       msi.imei1_snapshot,
+       msi.imei2_snapshot,
+       msi.sale_price,
+       d.status AS device_status,
+       msi.is_return,
+       s.customer_id,
+       c.name AS customer_name
+     FROM mobile_sale_items msi
+     JOIN sales s ON s.id = msi.sale_id
+     JOIN mobile_devices d ON d.id = msi.device_id
+     LEFT JOIN customers c ON c.id = s.customer_id
+     WHERE msi.organization_id = $1
+       AND (
+         lower(trim(s.invoice_number)) = lower($2)
+         OR msi.imei1_snapshot = $2
+         OR msi.imei2_snapshot = $2
+       )${branchFilter}
+     ORDER BY msi.created_at DESC
+     LIMIT 20`,
+    params
+  );
+
+  return rows.map((r) => ({
+    mobileSaleItemId: r.mobile_sale_item_id,
+    saleId: r.sale_id,
+    invoiceNumber: r.invoice_number,
+    saleDate: r.sale_date,
+    branchId: r.branch_id,
+    deviceId: r.device_id,
+    brand: r.brand_snapshot,
+    model: r.model_snapshot,
+    imei1: r.imei1_snapshot,
+    imei2: r.imei2_snapshot,
+    originalSalePrice: Number(r.sale_price),
+    deviceStatus: r.device_status,
+    isReturned: Boolean(r.is_return),
+    customerId: r.customer_id,
+    customerName: r.customer_name,
+  }));
+}
+
+/**
+ * Atomically process a serialized mobile return:
+ *  1. Locks mobile_sale_items + mobile_devices FOR UPDATE
+ *  2. Verifies org/branch scope, SOLD status, and not previously returned
+ *  3. Validates 0 < refundAmount <= authoritative DB original_sale_price
+ *  4. Transitions mobile_devices directly to IN_STOCK (sale_id = NULL)
+ *  5. Marks mobile_sale_items.is_return = TRUE
+ *  6. Appends mobile_device_movements (RETURNED -> IN_STOCK)
+ *  7. Posts exactly 1 refund accounting entry (CASH / BANK_TRANSFER / JAZZCASH / EASYPAISA / CUSTOMER_CREDIT)
+ *  8. Inserts mobile_returns (UNIQUE mobile_sale_item_id)
+ */
+export async function executeMobileReturn(
+  pool: Pool,
+  dto: ExecuteMobileReturnDto,
+  authIdentity: {
+    userId: string;
+    organizationId: string;
+    branchId: string | null;
+    role: string;
+  },
+  isOrgAdmin: boolean
+): Promise<MobileReturnResult> {
+  if (!dto.mobileSaleItemId || typeof dto.mobileSaleItemId !== 'string') {
+    throw new MobileSaleRepoError('mobileSaleItemId is required', 400);
+  }
+  if (
+    typeof dto.refundAmount !== 'number' ||
+    !Number.isSafeInteger(dto.refundAmount) ||
+    dto.refundAmount <= 0
+  ) {
+    throw new MobileSaleRepoError(
+      'refundAmount must be a positive whole PKR integer',
+      400
+    );
+  }
+  if (!VALID_MOBILE_REFUND_METHODS.includes(dto.refundMethod)) {
+    throw new MobileSaleRepoError(
+      `refundMethod must be one of: ${VALID_MOBILE_REFUND_METHODS.join(', ')}`,
+      400
+    );
+  }
+
+  const refundAmount = dto.refundAmount;
+  const damageNotes =
+    typeof dto.damageNotes === 'string' && dto.damageNotes.trim().length > 0
+      ? dto.damageNotes.trim()
+      : null;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Lock sale item + device
+    const itemRes = await client.query<{
+      id: string;
+      sale_id: string;
+      device_id: string;
+      organization_id: string;
+      branch_id: string;
+      imei1_snapshot: string;
+      sale_price: string;
+      is_return: boolean;
+      invoice_number: string;
+      customer_id: string | null;
+      device_status: string;
+    }>(
+      `SELECT
+         msi.id,
+         msi.sale_id,
+         msi.device_id,
+         msi.organization_id,
+         msi.branch_id,
+         msi.imei1_snapshot,
+         msi.sale_price,
+         msi.is_return,
+         s.invoice_number,
+         s.customer_id,
+         d.status AS device_status
+       FROM mobile_sale_items msi
+       JOIN sales s ON s.id = msi.sale_id
+       JOIN mobile_devices d ON d.id = msi.device_id
+       WHERE msi.id = $1
+       FOR UPDATE OF msi, d`,
+      [dto.mobileSaleItemId]
+    );
+
+    if (itemRes.rows.length === 0) {
+      throw new MobileSaleRepoError('Mobile sale item not found', 404);
+    }
+
+    const row = itemRes.rows[0];
+
+    // 2. Organization & branch authorization
+    if (row.organization_id !== authIdentity.organizationId) {
+      throw new MobileSaleRepoError('Mobile sale item does not belong to your organization', 403);
+    }
+    if (!isOrgAdmin && authIdentity.branchId && row.branch_id !== authIdentity.branchId) {
+      throw new MobileSaleRepoError('Mobile sale item belongs to a different branch', 403);
+    }
+    if (row.is_return) {
+      throw new MobileSaleRepoError('This mobile device has already been returned for this sale', 409);
+    }
+    if (row.device_status !== 'SOLD') {
+      throw new MobileSaleRepoError(
+        `Device is not eligible for return (current status: ${row.device_status})`,
+        409
+      );
+    }
+
+    // 3. Authoritative original sale price validation
+    const originalSalePrice = Number(row.sale_price);
+    if (refundAmount > originalSalePrice) {
+      throw new MobileSaleRepoError(
+        `Refund amount (${refundAmount}) cannot exceed original sale price (${originalSalePrice})`,
+        400
+      );
+    }
+    const deductionAmount = Number((originalSalePrice - refundAmount).toFixed(2));
+    const now = new Date().toISOString();
+    const returnId = uuidv4();
+
+    // 4. Transition device directly to IN_STOCK & mark sale item returned
+    await client.query(
+      `UPDATE mobile_devices
+       SET status = 'IN_STOCK', sale_id = NULL, updated_by = $1, updated_at = $2
+       WHERE id = $3`,
+      [authIdentity.userId, now, row.device_id]
+    );
+
+    await client.query(
+      `UPDATE mobile_sale_items SET is_return = TRUE WHERE id = $1`,
+      [row.id]
+    );
+
+    // 5. Append RETURNED movement
+    const movementNote = damageNotes
+      ? `Mobile return (${row.invoice_number}): refund Rs ${refundAmount} of Rs ${originalSalePrice}. Notes: ${damageNotes}`
+      : `Mobile return (${row.invoice_number}): refund Rs ${refundAmount} of Rs ${originalSalePrice}`;
+
+    await client.query(
+      `INSERT INTO mobile_device_movements (
+         id, device_id, organization_id, movement_type,
+         from_branch_id, to_branch_id, from_status, to_status,
+         notes, performed_by, created_at
+       ) VALUES ($1, $2, $3, 'RETURNED', $4, $4, 'SOLD', 'IN_STOCK', $5, $6, $7)`,
+      [uuidv4(), row.device_id, row.organization_id, row.branch_id, movementNote, authIdentity.userId, now]
+    );
+
+    // 6. Post exactly one refund accounting entry
+    let cashMovementId: string | null = null;
+    let accountLedgerEntryId: string | null = null;
+    let customerLedgerEntryId: string | null = null;
+    let resolvedAccountId: string | null = null;
+
+    if (dto.refundMethod === 'CASH') {
+      const sessionRes = await client.query<{ id: string }>(
+        `SELECT id FROM cash_sessions
+         WHERE branch_id = $1 AND status = 'OPEN'
+         ORDER BY opened_at DESC LIMIT 1
+         FOR UPDATE`,
+        [row.branch_id]
+      );
+      if (sessionRes.rows.length === 0) {
+        throw new MobileSaleRepoError(
+          'An open branch cash session is required to process a CASH mobile return',
+          400
+        );
+      }
+      cashMovementId = uuidv4();
+      await client.query(
+        `INSERT INTO cash_movements (
+           id, session_id, branch_id, movement_type, direction, amount,
+           reference_id, description, performed_by, created_at
+         ) VALUES ($1, $2, $3, 'RETURN_REFUND', 'OUT', $4, $5, $6, $7, $8)`,
+        [
+          cashMovementId,
+          sessionRes.rows[0].id,
+          row.branch_id,
+          refundAmount,
+          returnId,
+          `Mobile Return Cash Refund (${row.invoice_number})`,
+          authIdentity.userId,
+          now,
+        ]
+      );
+    } else if (
+      dto.refundMethod === 'BANK_TRANSFER' ||
+      dto.refundMethod === 'JAZZCASH' ||
+      dto.refundMethod === 'EASYPAISA'
+    ) {
+      if (!dto.accountId || typeof dto.accountId !== 'string') {
+        throw new MobileSaleRepoError(
+          `accountId is required for ${dto.refundMethod} refund`,
+          400
+        );
+      }
+      const acctRes = await client.query<{ id: string; opening_balance: string }>(
+        `SELECT id, opening_balance FROM business_accounts
+         WHERE id = $1 AND organization_id = $2
+         FOR UPDATE`,
+        [dto.accountId, row.organization_id]
+      );
+      if (acctRes.rows.length === 0) {
+        throw new MobileSaleRepoError(
+          'Selected digital/bank account not found in your organization',
+          404
+        );
+      }
+      resolvedAccountId = acctRes.rows[0].id;
+      const lastEntryRes = await client.query<{ balance_after: string }>(
+        `SELECT balance_after FROM account_ledger_entries
+         WHERE account_id = $1
+         ORDER BY created_at DESC LIMIT 1`,
+        [resolvedAccountId]
+      );
+      const currentBal =
+        lastEntryRes.rows.length > 0
+          ? Number(lastEntryRes.rows[0].balance_after)
+          : Number(acctRes.rows[0].opening_balance || 0);
+      const balanceAfterInt = currentBal - refundAmount;
+      if (!Number.isSafeInteger(balanceAfterInt)) {
+        throw new MobileSaleRepoError('Calculated account balance exceeds safe integer bounds for account ledger', 400);
+      }
+      accountLedgerEntryId = uuidv4();
+      await client.query(
+        `INSERT INTO account_ledger_entries (
+           id, account_id, organization_id, branch_id, direction, entry_type,
+           amount, balance_after, reference_type, reference_number,
+           description, performed_by, created_at
+         ) VALUES ($1, $2, $3, $4, 'OUT', 'WITHDRAWAL', $5, $6, 'MOBILE_RETURN', $7, $8, $9, $10)`,
+        [
+          accountLedgerEntryId,
+          resolvedAccountId,
+          row.organization_id,
+          row.branch_id,
+          refundAmount,
+          balanceAfterInt,
+          row.invoice_number,
+          `Mobile Return ${dto.refundMethod} Refund (${row.invoice_number})`,
+          authIdentity.userId,
+          now,
+        ]
+      );
+    } else if (dto.refundMethod === 'CUSTOMER_CREDIT') {
+      if (!row.customer_id) {
+        throw new MobileSaleRepoError(
+          'CUSTOMER_CREDIT refund requires a registered customer on the original sale',
+          400
+        );
+      }
+      const custRes = await client.query<{ id: string }>(
+        `SELECT id FROM customers WHERE id = $1 FOR UPDATE`,
+        [row.customer_id]
+      );
+      if (custRes.rows.length === 0) {
+        throw new MobileSaleRepoError('Original sale customer not found', 404);
+      }
+      const balRes = await client.query<{ bal: string }>(
+        `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS bal
+         FROM customer_ledger_entries
+         WHERE customer_id = $1`,
+        [row.customer_id]
+      );
+      const currentBal = Number(balRes.rows[0]?.bal ?? 0);
+      const balanceAfter = currentBal - refundAmount;
+      if (!Number.isSafeInteger(currentBal) || !Number.isSafeInteger(balanceAfter)) {
+        throw new MobileSaleRepoError(
+          'Customer ledger balance exceeds safe integer bounds',
+          400
+        );
+      }
+      customerLedgerEntryId = uuidv4();
+      await client.query(
+        `INSERT INTO customer_ledger_entries (
+           id, customer_id, reference_id, reference_number, entry_type,
+           debit, credit, balance_after, description, performed_by, created_at
+         ) VALUES ($1, $2, $3, $4, 'RETURN', 0, $5, $6, $7, $8, $9)`,
+        [
+          customerLedgerEntryId,
+          row.customer_id,
+          returnId,
+          row.invoice_number,
+          refundAmount,
+          balanceAfter,
+          `Mobile Return Credit (${row.invoice_number})`,
+          authIdentity.userId,
+          now,
+        ]
+      );
+    }
+
+    // 7. Insert authoritative mobile_returns record
+    try {
+      await client.query(
+        `INSERT INTO mobile_returns (
+           id, organization_id, branch_id, sale_id, mobile_sale_item_id, device_id,
+           customer_id, invoice_number_snapshot, imei1_snapshot,
+           original_sale_price, refund_amount, deduction_amount, refund_method,
+           account_id, cash_movement_id, account_ledger_entry_id, customer_ledger_entry_id,
+           damage_notes, performed_by, created_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9,
+           $10, $11, $12, $13,
+           $14, $15, $16, $17,
+           $18, $19, $20
+         )`,
+        [
+          returnId,
+          row.organization_id,
+          row.branch_id,
+          row.sale_id,
+          row.id,
+          row.device_id,
+          row.customer_id,
+          row.invoice_number,
+          row.imei1_snapshot,
+          originalSalePrice,
+          refundAmount,
+          deductionAmount,
+          dto.refundMethod,
+          resolvedAccountId,
+          cashMovementId,
+          accountLedgerEntryId,
+          customerLedgerEntryId,
+          damageNotes,
+          authIdentity.userId,
+          now,
+        ]
+      );
+    } catch (pgErr: unknown) {
+      const code = (pgErr as { code?: string })?.code;
+      if (code === '23505') {
+        throw new MobileSaleRepoError(
+          'This mobile device has already been returned for this sale',
+          409
+        );
+      }
+      throw pgErr;
+    }
+
+    await client.query('COMMIT');
+
+    return {
+      returnId,
+      mobileSaleItemId: row.id,
+      saleId: row.sale_id,
+      invoiceNumber: row.invoice_number,
+      deviceId: row.device_id,
+      newDeviceStatus: 'IN_STOCK',
+      originalSalePrice,
+      refundAmount,
+      deductionAmount,
+      refundMethod: dto.refundMethod,
+      damageNotes,
+      cashMovementId,
+      accountLedgerEntryId,
+      customerLedgerEntryId,
+      createdAt: now,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}

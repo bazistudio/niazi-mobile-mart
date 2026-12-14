@@ -52,10 +52,16 @@ import {
   executeMobileSale,
   CompleteMobileSaleDto,
   MobileSaleRepoError,
+  lookupMobileSaleForReturn,
+  executeMobileReturn,
+  MobileRefundMethod,
 } from '../repositories/mobile_sale.repo';
 import {
   MobileRepo,
   MobileRepoError,
+  listPtaStatuses,
+  createPtaStatus,
+  isValidPtaStatusForOrg,
   SellerSearchResult,
   SellerVerificationStatus,
   SellerRow,
@@ -251,6 +257,111 @@ export function buildMobileRouter(pool: Pool): Router {
       domain: 'mobile_inventory',
       phase: 'C — registration, list, detail, paperwork, IMEI-check, PATCH implemented',
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // GET /pta-statuses — System + organization custom PTA approval statuses
+  // POST /pta-statuses — Create organization-scoped custom PTA status
+  // Must be defined BEFORE /:id to avoid route shadowing.
+  // -------------------------------------------------------------------------
+  router.get('/pta-statuses', async (req: Request, res: Response) => {
+    if (!requireInventoryView(req, res)) return;
+    try {
+      const orgId = req.identity?.organization_id;
+      if (!orgId) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      const statuses = await listPtaStatuses(pool, orgId);
+      res.status(200).json({ statuses });
+    } catch (err) {
+      if (err instanceof MobileRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[mobile.routes] GET /pta-statuses failed:', err);
+      res.status(500).json({ error: 'Failed to load PTA statuses' });
+    }
+  });
+
+  router.post('/pta-statuses', async (req: Request, res: Response) => {
+    if (!requireInventoryWrite(req, res)) return;
+    try {
+      const orgId = req.identity?.organization_id;
+      const userId = req.identity?.user_id;
+      if (!orgId || !userId) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      const rawLabel = typeof req.body?.label === 'string' ? req.body.label : '';
+      const created = await createPtaStatus(pool, orgId, userId, rawLabel);
+      res.status(201).json({ status: created });
+    } catch (err) {
+      if (err instanceof MobileRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[mobile.routes] POST /pta-statuses failed:', err);
+      res.status(500).json({ error: 'Failed to create PTA status' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // GET /returns/lookup — Look up sold mobile device by invoice number or IMEI
+  // POST /returns — Atomically process a mobile return (device -> IN_STOCK)
+  // Must be defined BEFORE /:id to avoid route shadowing.
+  // -------------------------------------------------------------------------
+  router.get('/returns/lookup', async (req: Request, res: Response) => {
+    if (!requireInventoryView(req, res)) return;
+    try {
+      const identity = req.identity!;
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const branchId = await resolveReadBranchId(identity, req.query.branch_id, res, true);
+      if (branchId === undefined) return;
+      const items = await lookupMobileSaleForReturn(pool, identity.organization_id, branchId, q);
+      res.status(200).json({ items });
+    } catch (err) {
+      if (err instanceof MobileSaleRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[mobile.routes] GET /returns/lookup failed:', err);
+      res.status(500).json({ error: 'Failed to look up mobile sale for return' });
+    }
+  });
+
+  router.post('/returns', async (req: Request, res: Response) => {
+    if (!requireInventoryWrite(req, res)) return;
+    try {
+      const identity = req.identity!;
+      const body = req.body || {};
+      const result = await executeMobileReturn(
+        pool,
+        {
+          mobileSaleItemId: body.mobile_sale_item_id ?? body.mobileSaleItemId,
+          refundAmount: Number(body.refund_amount ?? body.refundAmount),
+          refundMethod: (body.refund_method ?? body.refundMethod) as MobileRefundMethod,
+          accountId: body.account_id ?? body.accountId ?? null,
+          damageNotes: body.damage_notes ?? body.damageNotes ?? null,
+          branchId: body.branch_id ?? body.branchId ?? null,
+        },
+        {
+          userId: identity.user_id,
+          organizationId: identity.organization_id,
+          branchId: identity.branch_id ?? null,
+          role: identity.role,
+        },
+        isOrgAdmin(identity)
+      );
+      res.status(201).json({ return: result });
+    } catch (err) {
+      if (err instanceof MobileSaleRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[mobile.routes] POST /returns failed:', err);
+      res.status(500).json({ error: 'Failed to process mobile return' });
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -676,7 +787,7 @@ export function buildMobileRouter(pool: Pool): Router {
     if (!requireInventoryView(req, res)) return;
 
     const identity = req.identity!;
-    const branchId = await resolveReadBranchId(identity, req.query.branch_id, res);
+    const branchId = await resolveReadBranchId(identity, req.query.branch_id, res, true);
     if (branchId === undefined) return;
 
     try {
@@ -801,9 +912,9 @@ export function buildMobileRouter(pool: Pool): Router {
       res.status(400).json({ error: 'storage is required' });
       return;
     }
-    if (!MOBILE_PTA_STATUSES.includes(body.pta_status)) {
+    if (!(await isValidPtaStatusForOrg(pool, req.identity!.organization_id, body.pta_status))) {
       res.status(400).json({
-        error: `pta_status must be one of: ${MOBILE_PTA_STATUSES.join(', ')}`,
+        error: 'pta_status must be a valid system or organization custom PTA status',
       });
       return;
     }
@@ -998,6 +1109,8 @@ export function buildMobileRouter(pool: Pool): Router {
       imeis:               imeis,
       inspection:          inspectionInput,
       paperwork:           paperworkInput,
+      payments:            Array.isArray(body.payments) ? body.payments : undefined,
+      is_buyback:          Boolean(body.is_buyback),
     };
 
     try {
@@ -1920,8 +2033,8 @@ export function buildMobileRouter(pool: Pool): Router {
     }
 
     if (body.pta_status !== undefined) {
-      if (!MOBILE_PTA_STATUSES.includes(body.pta_status)) {
-        res.status(400).json({ error: `pta_status must be one of: ${MOBILE_PTA_STATUSES.join(', ')}` });
+      if (!(await isValidPtaStatusForOrg(pool, req.identity!.organization_id, body.pta_status))) {
+        res.status(400).json({ error: 'pta_status must be a valid system or organization custom PTA status' });
         return;
       }
     }

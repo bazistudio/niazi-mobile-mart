@@ -130,6 +130,11 @@ export const AddMobileForm: React.FC = () => {
   const [keypadData, setKeypadData] = useState<KeypadFormData>(INITIAL_KEYPAD_FORM_DATA);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSavingAndPrinting, setIsSavingAndPrinting] = useState(false);
+  const [paymentLegs, setPaymentLegs] = useState<Array<{
+    method: 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
+    amount: string;
+    account_id: string;
+  }>>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
   const openPrintPreview = usePrintStore((s) => s.openPreview);
@@ -139,7 +144,13 @@ export const AddMobileForm: React.FC = () => {
   const [srNoLoading, setSrNoLoading] = useState(false);
 
   // Real-time IMEI check state
-  const [imeiCheckStatus, setImeiCheckStatus] = useState<'idle' | 'checking' | 'available' | 'taken'>('idle');
+  const [imeiCheckStatus, setImeiCheckStatus] = useState<'idle' | 'checking' | 'available' | 'taken' | 'buyback'>('idle');
+  const [buybackInfo, setBuybackInfo] = useState<{
+    previousDeviceId: string | null;
+    previousBrand: string | null;
+    previousModel: string | null;
+  } | null>(null);
+  const [isBuybackConfirmed, setIsBuybackConfirmed] = useState(false);
   const [imeiCheckMessage, setImeiCheckMessage] = useState<string | null>(null);
 
   // Storage and RAM state initialized with defaults + custom persisted items from localStorage
@@ -177,6 +188,66 @@ export const AddMobileForm: React.FC = () => {
   const [customStorageInput, setCustomStorageInput] = useState('');
   const [isAddingRam, setIsAddingRam] = useState(false);
   const [customRamInput, setCustomRamInput] = useState('');
+
+  // Organization-scoped PTA statuses (4 system defaults + backend custom statuses)
+  const [ptaStatusOptions, setPtaStatusOptions] = useState<
+    Array<{ id: string; code: string; label: string; is_system: boolean }>
+  >([
+    { id: 'system-pta-approved', code: 'PTA_APPROVED', label: 'PTA Approved (Official Tax Paid)', is_system: true },
+    { id: 'system-non-pta',      code: 'NON_PTA',      label: 'Non-PTA (Sim not active in PK)',   is_system: true },
+    { id: 'system-jv',           code: 'JV',           label: 'JV (Carrier Locked)',              is_system: true },
+    { id: 'system-gevey',        code: 'GEVEY',        label: 'Gevey Sim Compatible',             is_system: true },
+  ]);
+  const [isAddingPtaStatus, setIsAddingPtaStatus] = useState(false);
+  const [customPtaInput, setCustomPtaInput] = useState('');
+  const [isSavingPtaStatus, setIsSavingPtaStatus] = useState(false);
+  const [ptaStatusError, setPtaStatusError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    mobileApi
+      .getPtaStatuses()
+      .then((res) => {
+        if (active && Array.isArray(res?.statuses) && res.statuses.length > 0) {
+          setPtaStatusOptions(res.statuses);
+        }
+      })
+      .catch(() => {
+        // Fallback to 4 system defaults already seeded in state
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSaveCustomPtaStatus = async () => {
+    const trimmed = customPtaInput.trim();
+    if (!trimmed) {
+      setPtaStatusError('Please enter a PTA status name');
+      return;
+    }
+    setIsSavingPtaStatus(true);
+    setPtaStatusError(null);
+    try {
+      const res = await mobileApi.createPtaStatus(trimmed);
+      if (res?.status) {
+        setPtaStatusOptions((prev) =>
+          prev.some((s) => s.code === res.status.code) ? prev : [...prev, res.status]
+        );
+        setFormData((prev) => ({
+          ...prev,
+          specs: { ...prev.specs, ptaStatus: res.status.code as PtaStatus },
+        }));
+        setCustomPtaInput('');
+        setIsAddingPtaStatus(false);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save PTA status';
+      setPtaStatusError(msg);
+    } finally {
+      setIsSavingPtaStatus(false);
+    }
+  };
 
   // Brand management state (central brandService persistence & editing)
   const [brandsList, setBrandsList] = useState<ProductBrand[]>([]);
@@ -417,14 +488,26 @@ export const AddMobileForm: React.FC = () => {
     if (val.length === 15) {
       setImeiCheckStatus('checking');
       setImeiCheckMessage(null);
+      setBuybackInfo(null);
+      setIsBuybackConfirmed(false);
       try {
         const res = await mobileApi.checkImeiAvailability(val);
         if (res.available) {
           setImeiCheckStatus('available');
           setImeiCheckMessage('IMEI is available for registration');
+        } else if (res.buybackEligible) {
+          setImeiCheckStatus('buyback');
+          setBuybackInfo({
+            previousDeviceId: res.previousDeviceId ?? null,
+            previousBrand: res.previousBrand ?? null,
+            previousModel: res.previousModel ?? null,
+          });
+          setImeiCheckMessage(
+            `Sold IMEI Buyback Detected (${res.previousBrand ?? ''} ${res.previousModel ?? ''}). Confirm buyback below to re-purchase.`
+          );
         } else {
           setImeiCheckStatus('taken');
-          setImeiCheckMessage('IMEI is already registered in the system');
+          setImeiCheckMessage('IMEI is already active in inventory');
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Could not check IMEI availability';
@@ -434,6 +517,8 @@ export const AddMobileForm: React.FC = () => {
     } else {
       setImeiCheckStatus('idle');
       setImeiCheckMessage(null);
+      setBuybackInfo(null);
+      setIsBuybackConfirmed(false);
     }
   };
 
@@ -720,7 +805,73 @@ export const AddMobileForm: React.FC = () => {
     }
 
     try {
-      const payload = transformFormDataToApiPayload(formData, branchId, selectedSupplier?.id || null);
+      const effectiveCost = isUsed ? Number(formData.paperwork.purchasePrice || 0) : Number(formData.specs.costPrice || 0);
+      let validatedPayments: Array<{ method: string; amount: number; account_id?: string | null }> | undefined;
+      if (paymentLegs.length > 0) {
+        let sum = 0;
+        const parsed: Array<{ method: string; amount: number; account_id?: string | null }> = [];
+        for (const leg of paymentLegs) {
+          const amt = Number(leg.amount);
+          if (!Number.isFinite(amt) || amt <= 0) {
+            setSubmitError('Each payment leg must have a positive amount.');
+            setIsSubmitting(false);
+            setIsSavingAndPrinting(false);
+            return;
+          }
+          if ((leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA') && !leg.account_id.trim()) {
+            setSubmitError(`Account ID is required for ${leg.method} payment leg.`);
+            setIsSubmitting(false);
+            setIsSavingAndPrinting(false);
+            return;
+          }
+          if (leg.method === 'CREDIT' && !selectedSupplier?.id) {
+            setSubmitError('A valid supplier must be selected for a CREDIT payment leg.');
+            setIsSubmitting(false);
+            setIsSavingAndPrinting(false);
+            return;
+          }
+          sum = Math.round((sum + amt) * 100) / 100;
+          parsed.push({
+            method: leg.method,
+            amount: amt,
+            account_id: leg.account_id.trim() || null,
+          });
+        }
+        if (sum > effectiveCost) {
+          setSubmitError(`Total allocated payments (Rs ${sum.toLocaleString()}) cannot exceed purchase cost (Rs ${effectiveCost.toLocaleString()}).`);
+          setIsSubmitting(false);
+          setIsSavingAndPrinting(false);
+          return;
+        }
+        validatedPayments = parsed;
+      }
+
+      if (imeiCheckStatus === 'buyback') {
+        if (!isBuybackConfirmed) {
+          setSubmitError('Sold IMEI Buyback Detected: please check the Buyback confirmation box before submitting.');
+          setIsSubmitting(false);
+          setIsSavingAndPrinting(false);
+          return;
+        }
+        if (formData.condition !== 'USED') {
+          setSubmitError('Sold IMEI Buyback must be registered under Used Mobile condition.');
+          setIsSubmitting(false);
+          setIsSavingAndPrinting(false);
+          return;
+        }
+        if (validatedPayments && validatedPayments.some((leg) => leg.method === 'CREDIT')) {
+          setSubmitError('CREDIT payment method is not supported for USED mobile buybacks. Use CASH, BANK_TRANSFER, JAZZCASH, or EASYPAISA.');
+          setIsSubmitting(false);
+          setIsSavingAndPrinting(false);
+          return;
+        }
+      }
+
+      const payload = {
+        ...transformFormDataToApiPayload(formData, branchId, selectedSupplier?.id || null),
+        ...(validatedPayments ? { payments: validatedPayments } : {}),
+        ...(imeiCheckStatus === 'buyback' && isBuybackConfirmed ? { is_buyback: true } : {}),
+      };
       const res = await mobileApi.createMobile(payload);
       const voucherLabel = (res as { voucher_no?: string }).voucher_no
         ? ` — Sr No: ${(res as { voucher_no?: string }).voucher_no}`
@@ -1389,25 +1540,73 @@ export const AddMobileForm: React.FC = () => {
 
             {/* PTA Status */}
             <div className="flex flex-col gap-1.5">
-              <label htmlFor={`${formId}-pta`} className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
-                PTA Approval Status *
-              </label>
-              <select
-                id={`${formId}-pta`}
-                value={formData.specs.ptaStatus}
-                onChange={(e) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    specs: { ...prev.specs, ptaStatus: e.target.value as PtaStatus },
-                  }))
-                }
-                className="w-full px-3 py-2 text-sm bg-surface text-text-primary border border-border rounded-md focus:outline-none focus:ring-2 focus:ring-focus-ring cursor-pointer"
-              >
-                <option value="PTA_APPROVED">PTA Approved (Official Tax Paid)</option>
-                <option value="NON_PTA">Non-PTA (Sim not active in PK)</option>
-                <option value="JV">JV (Carrier Locked)</option>
-                <option value="GEVEY">Gevey Sim Compatible</option>
-              </select>
+              <div className="flex items-center justify-between">
+                <label htmlFor={`${formId}-pta`} className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
+                  PTA Approval Status *
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddingPtaStatus((v) => !v);
+                    setPtaStatusError(null);
+                  }}
+                  className="text-xs font-medium text-primary hover:underline cursor-pointer"
+                >
+                  {isAddingPtaStatus ? 'Cancel' : '+ Add New'}
+                </button>
+              </div>
+              {isAddingPtaStatus ? (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={customPtaInput}
+                      onChange={(e) => {
+                        setCustomPtaInput(e.target.value);
+                        if (ptaStatusError) setPtaStatusError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveCustomPtaStatus();
+                        }
+                      }}
+                      placeholder="e.g. CPID Approved, Patch Approved"
+                      className="flex-1 px-2.5 py-1.5 text-sm bg-surface text-text-primary border border-border rounded-md focus:outline-none focus:ring-2 focus:ring-focus-ring"
+                      disabled={isSavingPtaStatus}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCustomPtaStatus()}
+                      disabled={isSavingPtaStatus}
+                      className="px-3 py-1.5 text-xs font-semibold bg-primary text-white rounded-md hover:bg-primary/90 disabled:opacity-50 cursor-pointer"
+                    >
+                      {isSavingPtaStatus ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                  {ptaStatusError && (
+                    <span className="text-xs text-danger">{ptaStatusError}</span>
+                  )}
+                </div>
+              ) : (
+                <select
+                  id={`${formId}-pta`}
+                  value={formData.specs.ptaStatus}
+                  onChange={(e) =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      specs: { ...prev.specs, ptaStatus: e.target.value as PtaStatus },
+                    }))
+                  }
+                  className="w-full px-3 py-2 text-sm bg-surface text-text-primary border border-border rounded-md focus:outline-none focus:ring-2 focus:ring-focus-ring cursor-pointer"
+                >
+                  {ptaStatusOptions.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             {/* Primary IMEI 1 */}
@@ -1435,6 +1634,12 @@ export const AddMobileForm: React.FC = () => {
                       Already Registered!
                     </span>
                   )}
+                  {imeiCheckStatus === 'buyback' && (
+                    <span className="text-xs text-warning flex items-center gap-1 font-semibold">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      Sold IMEI Buyback Eligible
+                    </span>
+                  )}
                   <span className="text-[11px] text-text-muted">15 numeric digits</span>
                 </div>
               </div>
@@ -1452,6 +1657,8 @@ export const AddMobileForm: React.FC = () => {
                 className={`w-full px-3 py-2 text-sm font-mono bg-surface text-text-primary border rounded-md focus:outline-none focus:ring-2 ${
                   imeiCheckStatus === 'taken'
                     ? 'border-danger focus:ring-danger'
+                    : imeiCheckStatus === 'buyback'
+                    ? 'border-warning focus:ring-warning'
                     : imeiCheckStatus === 'available'
                     ? 'border-success focus:ring-success'
                     : 'border-border focus:ring-focus-ring'
@@ -1468,6 +1675,28 @@ export const AddMobileForm: React.FC = () => {
                   }`}
                 >
                   {imeiCheckMessage}
+                </div>
+              )}
+              {imeiCheckStatus === 'buyback' && (
+                <div className="mt-2 p-3 rounded-lg border border-warning/40 bg-warning/10 space-y-2">
+                  <div className="text-xs font-semibold text-warning">
+                    Sold IMEI Buyback Detected
+                    {buybackInfo?.previousBrand || buybackInfo?.previousModel
+                      ? ` — Previous Device: ${buybackInfo.previousBrand ?? ''} ${buybackInfo.previousModel ?? ''}`
+                      : ''}
+                  </div>
+                  <p className="text-[11px] text-text-secondary">
+                    This IMEI belongs to a previously SOLD device. Original sale &amp; customer history will be preserved untouched, and a new IN_STOCK buyback record will be created. Payment must be settled via CASH, BANK_TRANSFER, JAZZCASH, or EASYPAISA (CREDIT is not allowed for USED buybacks).
+                  </p>
+                  <label className="flex items-center gap-2 text-xs font-semibold text-text-primary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={isBuybackConfirmed}
+                      onChange={(e) => setIsBuybackConfirmed(e.target.checked)}
+                      className="rounded border-border text-primary focus:ring-focus-ring"
+                    />
+                    <span>Confirm Sold IMEI Buyback (Re-purchase)</span>
+                  </label>
                 </div>
               )}
             </div>
@@ -2348,6 +2577,101 @@ export const AddMobileForm: React.FC = () => {
               </div>
             </div>
           </div>
+        </Card>
+
+        {/* 5B. PURCHASE PAYMENT ALLOCATION (OPTIONAL — SPLIT LEGS SUPPORTED, F-BA-AUDIT-03) */}
+        <Card variant="default" padding="lg" className="bg-surface border-border">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
+            <div>
+              <h3 className="text-sm font-bold text-text-primary">Purchase Payment Allocation (Optional)</h3>
+              <p className="text-xs text-text-muted">
+                Leave empty to save unpaid, or add Cash / Digital / Credit split payment legs.
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setPaymentLegs((prev) => [...prev, { method: 'CASH', amount: '', account_id: '' }])}
+            >
+              + Add Payment Leg
+            </Button>
+          </div>
+          {paymentLegs.length > 0 && (
+            <div className="space-y-3">
+              {paymentLegs.map((leg, idx) => {
+                const isDigital = leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA';
+                return (
+                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-center p-3 rounded-lg bg-surface-hover/50 border border-border">
+                    <select
+                      value={leg.method}
+                      onChange={(e) => {
+                        const val = e.target.value as 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
+                        setPaymentLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, method: val } : r)));
+                      }}
+                      className="px-3 py-2 text-sm bg-surface text-text-primary border border-border rounded-md"
+                    >
+                      <option value="CASH">CASH (Branch Drawer)</option>
+                      <option value="BANK_TRANSFER">BANK TRANSFER</option>
+                      <option value="JAZZCASH">JAZZCASH</option>
+                      <option value="EASYPAISA">EASYPAISA</option>
+                      {formData.condition === 'NEW' && (
+                        <option value="CREDIT">CREDIT (Supplier Payable)</option>
+                      )}
+                    </select>
+                    <input
+                      type="number"
+                      min="1"
+                      step="0.01"
+                      placeholder="Amount (Rs)"
+                      value={leg.amount}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPaymentLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, amount: val } : r)));
+                      }}
+                      className="px-3 py-2 text-sm bg-surface text-text-primary border border-border rounded-md"
+                    />
+                    {isDigital ? (
+                      <input
+                        type="text"
+                        placeholder="Business Account ID *"
+                        value={leg.account_id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setPaymentLegs((prev) => prev.map((r, i) => (i === idx ? { ...r, account_id: val } : r)));
+                        }}
+                        className="px-3 py-2 text-sm bg-surface text-text-primary border border-border rounded-md"
+                      />
+                    ) : (
+                      <div className="text-xs text-text-muted px-2">
+                        {leg.method === 'CREDIT' ? (selectedSupplier ? `Supplier: ${selectedSupplier.name}` : 'Select supplier above *') : 'Deducts from open cash session'}
+                      </div>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setPaymentLegs((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                );
+              })}
+              {(() => {
+                const effectiveCost = isUsed ? Number(formData.paperwork.purchasePrice || 0) : Number(formData.specs.costPrice || 0);
+                const allocated = paymentLegs.reduce((acc, l) => acc + (Number(l.amount) > 0 ? Number(l.amount) : 0), 0);
+                const remaining = Math.max(0, Math.round((effectiveCost - allocated) * 100) / 100);
+                return (
+                  <div className="flex flex-wrap gap-4 text-xs font-semibold pt-2 border-t border-border">
+                    <span>Purchase Cost: Rs {effectiveCost.toLocaleString()}</span>
+                    <span className="text-primary">Allocated: Rs {allocated.toLocaleString()}</span>
+                    <span className="text-text-muted">Unallocated / Remaining: Rs {remaining.toLocaleString()}</span>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </Card>
 
         {/* 6. FORM ACTIONS */}

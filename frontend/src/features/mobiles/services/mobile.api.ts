@@ -134,6 +134,10 @@ export interface ListMobilesResult {
 export interface ImeiCheckResult {
   imei: string;
   available: boolean;
+  buybackEligible?: boolean;
+  previousDeviceId?: string | null;
+  previousBrand?: string | null;
+  previousModel?: string | null;
 }
 
 export interface CreateMobilePayload {
@@ -152,6 +156,7 @@ export interface CreateMobilePayload {
   notes?: string;
   imei1: string;
   imei2?: string;
+  is_buyback?: boolean;
   inspection: {
     body_grade: PhysicalBodyGrade;
     screen_condition: ScreenCondition;
@@ -802,5 +807,87 @@ export const mobileApi = {
     if (params.search) searchParams.set('search', params.search);
     const qs = searchParams.toString();
     return httpClient.get(`/api/mobiles/sales${qs ? `?${qs}` : ''}`);
+  },
+
+  /**
+   * Fetch system + organization custom PTA approval statuses.
+   * GET /api/mobiles/pta-statuses
+   */
+  getPtaStatuses: async (): Promise<{
+    statuses: Array<{ id: string; code: string; label: string; is_system: boolean }>;
+  }> => {
+    return httpClient.get('/api/mobiles/pta-statuses');
+  },
+
+  /**
+   * Create a reusable organization-scoped custom PTA approval status.
+   * POST /api/mobiles/pta-statuses
+   */
+  createPtaStatus: async (
+    label: string
+  ): Promise<{
+    status: { id: string; code: string; label: string; is_system: boolean };
+  }> => {
+    return httpClient.post('/api/mobiles/pta-statuses', { label });
+  },
+
+  /**
+   * Look up sold mobile device(s) by invoice number or 15-digit IMEI for return.
+   * GET /api/mobiles/returns/lookup?q=...
+   */
+  lookupMobileSaleForReturn: async (
+    q: string,
+    branchId?: string
+  ): Promise<{
+    items: Array<{
+      mobileSaleItemId: string;
+      saleId: string;
+      invoiceNumber: string;
+      saleDate: string;
+      branchId: string;
+      deviceId: string;
+      brand: string;
+      model: string;
+      imei1: string;
+      imei2: string | null;
+      originalSalePrice: number;
+      deviceStatus: string;
+      isReturned: boolean;
+      customerId: string | null;
+      customerName: string | null;
+    }>;
+  }> => {
+    const params = new URLSearchParams({ q });
+    if (branchId) params.set('branch_id', branchId);
+    return httpClient.get(`/api/mobiles/returns/lookup?${params.toString()}`);
+  },
+
+  /**
+   * Process an atomic mobile return (device transitions directly to IN_STOCK).
+   * POST /api/mobiles/returns
+   */
+  createMobileReturn: async (payload: {
+    mobile_sale_item_id: string;
+    refund_amount: number;
+    refund_method: 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CUSTOMER_CREDIT';
+    account_id?: string | null;
+    damage_notes?: string | null;
+  }): Promise<{
+    return: {
+      returnId: string;
+      mobileSaleItemId: string;
+      saleId: string;
+      invoiceNumber: string;
+      deviceId: string;
+      newDeviceStatus: 'IN_STOCK';
+      originalSalePrice: number;
+      refundAmount: number;
+      deductionAmount: number;
+      refundMethod: string;
+      damageNotes: string | null;
+      createdAt: string;
+    };
+  }> => {
+    return httpClient.post('/api/mobiles/returns', payload);
   },
 };

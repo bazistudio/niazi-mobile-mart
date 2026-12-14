@@ -58,6 +58,7 @@ import { customerApi } from '@/services/customer.api';
 import type { DBCustomer } from '@/types/db.types';
 import { useLedger } from '@/features/ledger/hooks/useLedger';
 import { LedgerSettlementModal } from '@/features/pos/components/modals/LedgerSettlementModal';
+import { MobileReturnModal } from './MobileReturnModal';
 import { DocumentService } from '@/features/pos/services/document/document.service';
 import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
 import { usePrintStore } from '@/lib/printer';
@@ -163,6 +164,7 @@ export const MobileSaleDashboard: React.FC = () => {
   const branchId = activeShopId || activeShop?._id || activeShop?.id || undefined;
 
   // ── POS Operational Mode: Regular Sale, Mobile Return, Mobile Replace ──
+  const [isMobileReturnModalOpen, setIsMobileReturnModalOpen] = useState(false);
   const [posMode, setPosMode] = useState<MobilePosMode>('SALE');
   const [replaceBucket, setReplaceBucket] = useState<'RETURN' | 'SALE'>('RETURN');
 
@@ -1175,14 +1177,7 @@ export const MobileSaleDashboard: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              setPosMode('RETURN');
-              setActionNoticeModal({
-                open: true,
-                title: 'Mobile Return (Invoice / IMEI Lookup)',
-                mode: 'RETURN',
-                referenceInvoice: '',
-                reason: '',
-              });
+              setIsMobileReturnModalOpen(true);
             }}
             className={`h-9 px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 border transition-all cursor-pointer ${
               posMode === 'RETURN'
@@ -2525,6 +2520,12 @@ export const MobileSaleDashboard: React.FC = () => {
           </Card>
         </div>
       )}
+
+      <MobileReturnModal
+        isOpen={isMobileReturnModalOpen}
+        onClose={() => setIsMobileReturnModalOpen(false)}
+        branchId={activeShop?.id}
+      />
     </div>
   );
 };

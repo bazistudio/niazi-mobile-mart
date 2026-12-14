@@ -49,7 +49,107 @@ export class MobileRepoError extends Error {
 // Domain types
 // ---------------------------------------------------------------------------
 
-export type MobilePtaStatus = 'PTA_APPROVED' | 'NON_PTA' | 'JV' | 'GEVEY';
+export type MobilePtaStatus = string;
+
+export interface PtaStatusOption {
+  id: string;
+  code: string;
+  label: string;
+  is_system: boolean;
+}
+
+export const SYSTEM_PTA_STATUS_OPTIONS: PtaStatusOption[] = [
+  { id: 'system-pta-approved', code: 'PTA_APPROVED', label: 'PTA Approved (Official Tax Paid)', is_system: true },
+  { id: 'system-non-pta',      code: 'NON_PTA',      label: 'Non-PTA (Sim not active in PK)',   is_system: true },
+  { id: 'system-jv',           code: 'JV',           label: 'JV (Carrier Locked)',              is_system: true },
+  { id: 'system-gevey',        code: 'GEVEY',        label: 'Gevey Sim Compatible',             is_system: true },
+];
+
+export const SYSTEM_PTA_STATUS_CODES = SYSTEM_PTA_STATUS_OPTIONS.map((s) => s.code);
+
+export async function listPtaStatuses(
+  pool: Pool,
+  organizationId: string
+): Promise<PtaStatusOption[]> {
+  const { rows } = await pool.query<{ id: string; code: string; label: string; is_system: boolean }>(
+    `SELECT id, code, label, is_system
+     FROM mobile_pta_statuses
+     WHERE organization_id = $1
+     ORDER BY created_at ASC`,
+    [organizationId]
+  );
+  return [...SYSTEM_PTA_STATUS_OPTIONS, ...rows];
+}
+
+export async function createPtaStatus(
+  pool: Pool,
+  organizationId: string,
+  userId: string,
+  rawLabel: string
+): Promise<PtaStatusOption> {
+  const label = (rawLabel ?? '').trim();
+  if (!label) {
+    throw new MobileRepoError('PTA status label is required', 400);
+  }
+  if (label.length > 80) {
+    throw new MobileRepoError('PTA status label must be 80 characters or fewer', 400);
+  }
+
+  const normalizedCode = label
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60) || 'CUSTOM_PTA';
+
+  const lowerLabel = label.toLowerCase();
+  const lowerCode = normalizedCode.toLowerCase();
+  const clashesSystem = SYSTEM_PTA_STATUS_OPTIONS.some(
+    (s) => s.code.toLowerCase() === lowerCode || s.label.toLowerCase() === lowerLabel
+  );
+  if (clashesSystem) {
+    throw new MobileRepoError(`PTA status "${label}" already exists as a system status`, 409);
+  }
+
+  const id = uuidv4();
+  const now = new Date().toISOString();
+  try {
+    const { rows } = await pool.query<PtaStatusOption>(
+      `INSERT INTO mobile_pta_statuses (id, organization_id, code, label, is_system, created_by, created_at)
+       VALUES ($1, $2, $3, $4, FALSE, $5, $6)
+       RETURNING id, code, label, is_system`,
+      [id, organizationId, normalizedCode, label, userId, now]
+    );
+    return rows[0];
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string };
+    if (pgErr?.code === '23505') {
+      throw new MobileRepoError(`PTA status "${label}" already exists`, 409);
+    }
+    throw err;
+  }
+}
+
+export async function isValidPtaStatusForOrg(
+  pool: Pool,
+  organizationId: string,
+  ptaStatus: unknown
+): Promise<boolean> {
+  if (typeof ptaStatus !== 'string' || ptaStatus.trim().length === 0) {
+    return false;
+  }
+  const trimmed = ptaStatus.trim();
+  if (SYSTEM_PTA_STATUS_CODES.includes(trimmed)) {
+    return true;
+  }
+  const { rows } = await pool.query(
+    `SELECT 1 FROM mobile_pta_statuses
+     WHERE organization_id = $1
+       AND (code = $2 OR lower(trim(label)) = lower($2))
+     LIMIT 1`,
+    [organizationId, trimmed]
+  );
+  return rows.length > 0;
+}
 export type MobileCondition = 'NEW' | 'USED';
 export type MobileStatus = 'IN_STOCK' | 'INSPECTION' | 'SOLD';
 export type MobileSlot = 'IMEI1' | 'IMEI2';
@@ -117,6 +217,14 @@ export interface RegisterPaperworkInput {
   seller_id?: string | null;    // Phase 2: optional FK to mobile_sellers.id (same org, validated in tx)
 }
 
+export type MobilePurchasePaymentMethod = 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
+
+export interface MobilePurchasePaymentLeg {
+  method: MobilePurchasePaymentMethod;
+  amount: number;
+  account_id?: string | null;
+}
+
 export interface RegisterMobileDeviceInput {
   organization_id: string;      // Authenticated organization from session
   branch_id: string;
@@ -136,6 +244,8 @@ export interface RegisterMobileDeviceInput {
   imeis: RegisterImeiInput[];   // 1 or 2 entries
   inspection: RegisterInspectionInput;
   paperwork?: RegisterPaperworkInput; // Required when condition === 'USED'
+  payments?: MobilePurchasePaymentLeg[]; // Optional split payment legs (Batch A Item #7)
+  is_buyback?: boolean; // Explicit buyback confirmation for previously SOLD IMEI (Batch C Item #5)
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +650,7 @@ export class MobileRepo {
     const result = await executor.query<{ exists: boolean }>(
       `SELECT EXISTS(
          SELECT 1 FROM mobile_imei_identifiers
-         WHERE organization_id = $1 AND imei = $2
+         WHERE organization_id = $1 AND imei = $2 AND is_active = TRUE
        ) AS exists`,
       [organizationId, imei]
     );
@@ -648,13 +758,74 @@ export class MobileRepo {
       const now = this.nowIso();
       const orgId = input.organization_id;
 
-      // ── F-03 uniqueness checks inside transaction ──────────────────────────
+      // ── F-03 uniqueness + Item #5 Sold IMEI Buyback checks inside transaction ──
+      let acquisitionType: 'PURCHASE' | 'BUYBACK' = 'PURCHASE';
+      let previousDeviceId: string | null = null;
+      const deactivatedDeviceIds = new Set<string>();
+
       for (const imeiEntry of input.imeis) {
-        const taken = await this.isImeiTaken(orgId, imeiEntry.imei, client);
-        if (taken) {
+        const activeRes = await client.query<{
+          imei_id: string;
+          device_id: string;
+          status: string;
+        }>(
+          `SELECT mi.id AS imei_id, mi.device_id, d.status
+           FROM mobile_imei_identifiers mi
+           JOIN mobile_devices d ON d.id = mi.device_id
+           WHERE mi.organization_id = $1
+             AND mi.imei = $2
+             AND mi.is_active = TRUE
+           FOR UPDATE OF mi, d`,
+          [orgId, imeiEntry.imei]
+        );
+        if (activeRes.rows.length > 0) {
+          const existing = activeRes.rows[0];
+          if (existing.status !== 'SOLD') {
+            throw new MobileRepoError(
+              `IMEI_ALREADY_REGISTERED: ${imeiEntry.imei} is already active in this organization (status: ${existing.status})`,
+              409
+            );
+          }
+          if (!input.is_buyback) {
+            throw new MobileRepoError(
+              `SOLD_IMEI_BUYBACK_REQUIRED: ${imeiEntry.imei} belongs to a previously SOLD device. Explicit buyback confirmation is required.`,
+              409
+            );
+          }
+          if (input.condition !== 'USED') {
+            throw new MobileRepoError(
+              'Buyback of a previously SOLD IMEI must be registered as USED condition',
+              400
+            );
+          }
+          if (previousDeviceId && previousDeviceId !== existing.device_id) {
+            throw new MobileRepoError(
+              'IMEI1 and IMEI2 belong to different previously SOLD devices',
+              409
+            );
+          }
+          previousDeviceId = existing.device_id;
+          acquisitionType = 'BUYBACK';
+          deactivatedDeviceIds.add(existing.device_id);
+        }
+      }
+
+      // Deactivate historical active IMEI rows for the prior SOLD device(s)
+      for (const oldDevId of deactivatedDeviceIds) {
+        await client.query(
+          `UPDATE mobile_imei_identifiers
+           SET is_active = FALSE
+           WHERE device_id = $1 AND organization_id = $2 AND is_active = TRUE`,
+          [oldDevId, orgId]
+        );
+      }
+
+      // Option A CREDIT business rule: USED buybacks cannot use CREDIT
+      if (acquisitionType === 'BUYBACK' && Array.isArray(input.payments)) {
+        if (input.payments.some((leg) => leg.method === 'CREDIT')) {
           throw new MobileRepoError(
-            `IMEI_ALREADY_REGISTERED: ${imeiEntry.imei} is already registered in this organization`,
-            409
+            'CREDIT payment method is not supported for USED mobile buybacks. Use CASH, BANK_TRANSFER, JAZZCASH, or EASYPAISA.',
+            400
           );
         }
       }
@@ -723,6 +894,7 @@ export class MobileRepo {
            id, organization_id, branch_id,
            brand, model, storage, ram, color, serial_number,
            pta_status, condition, status,
+           acquisition_type, previous_device_id,
            cost_price, expected_sale_price,
            supplier_id, sale_id, notes,
            created_by, updated_by, created_at, updated_at
@@ -731,14 +903,16 @@ export class MobileRepo {
            $4,  $5,  $6,  $7,  $8,  $9,
            $10, $11, $12,
            $13, $14,
-           $15, NULL, $16,
-           $17, NULL, $18, $18
+           $15, $16,
+           $17, NULL, $18,
+           $19, NULL, $20, $20
          )`,
         [
           deviceId, orgId, input.branch_id,
           input.brand, input.model, input.storage,
           input.ram ?? null, input.color ?? null, input.serial_number ?? null,
           input.pta_status, input.condition, 'IN_STOCK',
+          acquisitionType, previousDeviceId,
           String(input.cost_price),
           input.expected_sale_price != null ? String(input.expected_sale_price) : null,
           input.supplier_id ?? null,
@@ -751,8 +925,8 @@ export class MobileRepo {
       for (const imeiEntry of input.imeis) {
         const imeiId = this.newId();
         await client.query(
-          `INSERT INTO mobile_imei_identifiers (id, device_id, organization_id, imei, slot, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
+          `INSERT INTO mobile_imei_identifiers (id, device_id, organization_id, imei, slot, is_active, created_at)
+           VALUES ($1, $2, $3, $4, $5, TRUE, $6)`,
           [imeiId, deviceId, orgId, imeiEntry.imei, imeiEntry.slot, now]
         );
       }
@@ -888,6 +1062,152 @@ export class MobileRepo {
           input.created_by, now,
         ]
       );
+
+      // ── Batch A Item #7: Atomic Split-Leg Mobile Purchase Payment Posting ───
+      if (Array.isArray(input.payments) && input.payments.length > 0) {
+        const VALID_METHODS = new Set(['CASH', 'BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA', 'CREDIT']);
+        let totalAllocated = 0;
+        for (const leg of input.payments) {
+          if (!VALID_METHODS.has(leg.method)) {
+            throw new MobileRepoError(`Unsupported payment method: ${leg.method}`, 400);
+          }
+          if (typeof leg.amount !== 'number' || !Number.isFinite(leg.amount) || leg.amount <= 0) {
+            throw new MobileRepoError('Each payment leg must have a positive amount', 400);
+          }
+          totalAllocated = Math.round((totalAllocated + leg.amount) * 100) / 100;
+        }
+        if (totalAllocated > Math.round(input.cost_price * 100) / 100) {
+          throw new MobileRepoError(
+            `Total payment legs (${totalAllocated}) cannot exceed purchase cost_price (${input.cost_price})`,
+            400
+          );
+        }
+
+        for (const leg of input.payments) {
+          if (leg.method === 'CASH') {
+            const sessRes = await client.query<{ id: string }>(
+              `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' LIMIT 1`,
+              [input.branch_id]
+            );
+            const openSession = sessRes.rows[0];
+            if (!openSession) {
+              throw new MobileRepoError(
+                'An open branch cash session is required to record a CASH mobile purchase payout',
+                400
+              );
+            }
+            const cmId = this.newId();
+            await client.query(
+              `INSERT INTO cash_movements (
+                 id, session_id, branch_id, movement_type, direction,
+                 amount, reference_id, description, performed_by, created_at
+               ) VALUES ($1, $2, $3, 'MOBILE_PURCHASE', 'OUT', $4, $5, $6, $7, $8)`,
+              [
+                cmId,
+                openSession.id,
+                input.branch_id,
+                leg.amount,
+                deviceId,
+                `Mobile Purchase (${input.brand} ${input.model})`,
+                input.created_by,
+                now,
+              ]
+            );
+          } else if (leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA') {
+            if (!leg.account_id) {
+              throw new MobileRepoError(
+                `account_id is required for ${leg.method} mobile purchase payment`,
+                400
+              );
+            }
+            const accRes = await client.query<{ id: string; opening_balance: string }>(
+              `SELECT id, opening_balance
+               FROM business_accounts
+               WHERE id = $1 AND organization_id = $2
+               FOR UPDATE`,
+              [leg.account_id, orgId]
+            );
+            const acc = accRes.rows[0];
+            if (!acc) {
+              throw new MobileRepoError(
+                'Selected business account not found in this organization',
+                404
+              );
+            }
+            const lastLed = await client.query<{ balance_after: string }>(
+              `SELECT balance_after
+               FROM account_ledger_entries
+               WHERE account_id = $1
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1`,
+              [acc.id]
+            );
+            const currentBalance = lastLed.rows[0]
+              ? parseFloat(lastLed.rows[0].balance_after)
+              : parseFloat(acc.opening_balance);
+            const balanceAfter = Math.round((currentBalance - leg.amount) * 100) / 100;
+            await client.query(
+              `INSERT INTO account_ledger_entries (
+                 organization_id, account_id, branch_id, entry_type, direction,
+                 amount, balance_after, reference_type, description, performed_by
+               ) VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'MOBILE_PURCHASE', $6, $7)`,
+              [
+                orgId,
+                acc.id,
+                input.branch_id,
+                leg.amount,
+                balanceAfter,
+                `Mobile Purchase (${input.brand} ${input.model}) [${deviceId}] via ${leg.method}`,
+                input.created_by,
+              ]
+            );
+          } else if (leg.method === 'CREDIT') {
+            // F-BA-AUDIT-01: CREDIT leg requires a valid supplier and persists a supplier payable
+            if (!input.supplier_id) {
+              throw new MobileRepoError(
+                'supplier_id is required when recording a CREDIT mobile purchase payment leg',
+                400
+              );
+            }
+            const supRes = await client.query<{ id: string }>(
+              `SELECT id FROM suppliers WHERE id = $1 FOR UPDATE`,
+              [input.supplier_id]
+            );
+            if (!supRes.rows[0]) {
+              throw new MobileRepoError('Selected supplier not found', 404);
+            }
+            const lastSupLed = await client.query<{ balance_after: string }>(
+              `SELECT balance_after
+               FROM supplier_ledger_entries
+               WHERE supplier_id = $1
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1`,
+              [input.supplier_id]
+            );
+            const currentPayable = lastSupLed.rows[0] ? parseFloat(lastSupLed.rows[0].balance_after) : 0;
+            const payableAfter = Math.round((currentPayable + leg.amount) * 100) / 100;
+            const supLedId = this.newId();
+            const refNum = `MOB-${deviceId.slice(0, 8).toUpperCase()}`;
+            await client.query(
+              `INSERT INTO supplier_ledger_entries (
+                 id, supplier_id, reference_id, reference_number, entry_type,
+                 debit, credit, balance_after, description, performed_by, created_at
+               ) VALUES ($1, $2, $3, $4, 'PURCHASE', $5, 0, $6, $7, $8, $9)`,
+              [
+                supLedId,
+                input.supplier_id,
+                deviceId,
+                refNum,
+                leg.amount,
+                payableAfter,
+                `Mobile Purchase Credit (${input.brand} ${input.model})`,
+                input.created_by,
+                now,
+              ]
+            );
+          }
+        }
+      }
 
       // ── Audit — MOBILE_DEVICE_REGISTERED (no sensitive fields) ────────────
       await this.writeAuditEntry(client, {
@@ -1633,9 +1953,58 @@ export class MobileRepo {
   async checkImeiAvailability(
     organizationId: string,
     imei: string
-  ): Promise<{ available: boolean; imei: string }> {
-    const taken = await this.isImeiTaken(organizationId, imei);
-    return { available: !taken, imei };
+  ): Promise<{
+    available: boolean;
+    imei: string;
+    buybackEligible: boolean;
+    previousDeviceId: string | null;
+    previousBrand: string | null;
+    previousModel: string | null;
+  }> {
+    const res = await this.pool.query<{
+      device_id: string;
+      status: string;
+      brand: string;
+      model: string;
+    }>(
+      `SELECT mi.device_id, d.status, d.brand, d.model
+       FROM mobile_imei_identifiers mi
+       JOIN mobile_devices d ON d.id = mi.device_id
+       WHERE mi.organization_id = $1
+         AND mi.imei = $2
+         AND mi.is_active = TRUE
+       LIMIT 1`,
+      [organizationId, imei]
+    );
+    if (res.rows.length === 0) {
+      return {
+        available: true,
+        imei,
+        buybackEligible: false,
+        previousDeviceId: null,
+        previousBrand: null,
+        previousModel: null,
+      };
+    }
+    const row = res.rows[0];
+    if (row.status === 'SOLD') {
+      return {
+        available: false,
+        imei,
+        buybackEligible: true,
+        previousDeviceId: row.device_id,
+        previousBrand: row.brand,
+        previousModel: row.model,
+      };
+    }
+    return {
+      available: false,
+      imei,
+      buybackEligible: false,
+      previousDeviceId: null,
+      previousBrand: null,
+      previousModel: null,
+    };
   }
 
   /**

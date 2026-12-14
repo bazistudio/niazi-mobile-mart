@@ -147,8 +147,9 @@ export async function getProfitSummary(
 
   // ── Mobile-sale-items query params (Query 2b) ────────────────────────────
   // Serialized mobile devices record cost in mobile_sale_items rather than sale_lines.
-  // We query non-returned mobile sale items for the matching non-voided sales.
-  let mobileWhere = "WHERE is_return = FALSE AND sale_id IN (SELECT id FROM sales WHERE sale_status != 'VOIDED'";
+  // Keep original sale COGS in the original sale period; returns reverse COGS in the
+  // return period via mobile_returns (Query 6) so cross-period profit stays accurate.
+  let mobileWhere = "WHERE sale_id IN (SELECT id FROM sales WHERE sale_status != 'VOIDED'";
   const mobileParams: unknown[] = [];
   let mpIdx = 1;
 
@@ -297,9 +298,39 @@ export async function getProfitSummary(
     ${vrWhere}
   `;
 
+  // ── Serialized Mobile Returns (Migration 067: mobile_returns) ─────────────
+  // Attributes refund_amount and original COGS reversal (msi.cost_price_snapshot)
+  // to the return timestamp (mr.created_at) and branch (mr.branch_id).
+  let mrWhere = 'WHERE 1=1';
+  const mrParams: unknown[] = [];
+  let mrIdx = 1;
+  if (filter?.branch_id) {
+    mrWhere += ` AND mr.branch_id = $${mrIdx++}`;
+    mrParams.push(filter.branch_id);
+  }
+  if (filter?.start_date) {
+    const sDate = filter.start_date.length === 10 ? parseLocalDateStart(filter.start_date) : filter.start_date;
+    mrWhere += ` AND mr.created_at >= $${mrIdx++}`;
+    mrParams.push(sDate);
+  }
+  if (filter?.end_date) {
+    const eDate = filter.end_date.length === 10 ? parseLocalDateEnd(filter.end_date) : filter.end_date;
+    mrWhere += ` AND mr.created_at <= $${mrIdx++}`;
+    mrParams.push(eDate);
+  }
+  const mobileReturnsQuery = `
+    SELECT
+      COALESCE(SUM(mr.refund_amount), 0)::BIGINT AS mobile_returned_revenue,
+      COALESCE(SUM(msi.cost_price_snapshot), 0)::BIGINT AS mobile_returned_cogs,
+      COUNT(*)::BIGINT AS mobile_returns_count
+    FROM mobile_returns mr
+    JOIN mobile_sale_items msi ON msi.id = mr.mobile_sale_item_id
+    ${mrWhere}
+  `;
+
   try {
-    // Run all seven queries in parallel for minimal latency
-    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes, voucherRes, voucherRetRes] = await Promise.all([
+    // Run all eight queries in parallel for minimal latency
+    const [salesRes, linesRes, mobileRes, retRevRes, retCogsRes, voucherRes, voucherRetRes, mobileRetRes] = await Promise.all([
       pool.query(salesSummaryQuery, params),
       pool.query(linesSummaryQuery, lineParams),
       pool.query(mobileSummaryQuery, mobileParams),
@@ -307,6 +338,7 @@ export async function getProfitSummary(
       pool.query(returnsCogsQuery, retCogsParams),
       pool.query(voucherSummaryQuery, vParams).catch(() => ({ rows: [{}] })),
       pool.query(voucherReturnsQuery, vrParams).catch(() => ({ rows: [{}] })),
+      pool.query(mobileReturnsQuery, mrParams).catch(() => ({ rows: [{}] })),
     ]);
 
     const sRow = salesRes.rows[0] as Record<string, unknown>;
@@ -316,6 +348,7 @@ export async function getProfitSummary(
     const rcRow = retCogsRes.rows[0] as Record<string, unknown>;
     const vRow = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
     const vrRow = (voucherRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
+    const mrRow = (mobileRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
 
     // Gross figures from sales / sale_lines / mobile_sale_items / eligible vouchers
     const voucherGrossSales  = Number(vRow?.['voucher_gross_sales'] ?? 0);
@@ -335,10 +368,19 @@ export async function getProfitSummary(
     const grossCogs      = linesCogs + mobileCogs + voucherCogs;
     const totalItemsSold = linesItemsSold + mobileItemsSold + voucherItemsSold;
 
-    // DASHBOARD-KPI-PHASE3: Return deductions (sales_returns + pos_voucher_returns)
-    const returnedRevenue = Number(rrRow?.['returned_revenue'] ?? 0) + Number(vrRow?.['voucher_returned_revenue'] ?? 0);
-    const returnsCount    = Number(rrRow?.['returns_count']    ?? 0) + Number(vrRow?.['voucher_returns_count']    ?? 0);
-    const returnedCogs    = Number(rcRow?.['returned_cogs']    ?? 0) + Number(vrRow?.['voucher_returned_cogs']    ?? 0);
+    // DASHBOARD-KPI-PHASE3: Return deductions (sales_returns + pos_voucher_returns + mobile_returns)
+    const returnedRevenue =
+      Number(rrRow?.['returned_revenue'] ?? 0) +
+      Number(vrRow?.['voucher_returned_revenue'] ?? 0) +
+      Number(mrRow?.['mobile_returned_revenue'] ?? 0);
+    const returnsCount =
+      Number(rrRow?.['returns_count'] ?? 0) +
+      Number(vrRow?.['voucher_returns_count'] ?? 0) +
+      Number(mrRow?.['mobile_returns_count'] ?? 0);
+    const returnedCogs =
+      Number(rcRow?.['returned_cogs'] ?? 0) +
+      Number(vrRow?.['voucher_returned_cogs'] ?? 0) +
+      Number(mrRow?.['mobile_returned_cogs'] ?? 0);
 
     // Phase 3B Critical Accounting: Do NOT clamp net sales or COGS to zero,
     // as returns on a day without sales are valid negative financial events.

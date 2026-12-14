@@ -156,14 +156,13 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     ${linesClause}
   `;
 
-  // 3. COGS from mobile_sale_items
+  // 3. COGS from mobile_sale_items (original sale period; returns reverse COGS in return period via mobile_returns)
   const { clause: mobileClause, params: mobileParams } = buildSalesWhere(f, 1, 's');
   const mobileCogsQ = `
     SELECT COALESCE(SUM(msi.cost_price_snapshot), 0)::BIGINT AS mobile_cogs
     FROM mobile_sale_items msi
     JOIN sales s ON msi.sale_id = s.id
     ${mobileClause}
-      AND msi.is_return = FALSE
   `;
 
   // 4. Cash received from CASH sale_payments
@@ -328,7 +327,33 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     ${vrWhere}
   `;
 
-  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes, voucherRetRes] = await Promise.all([
+  // 10. Serialized Mobile Returns (Migration 067: mobile_returns)
+  let mrWhere = 'WHERE 1=1';
+  const mrParams: unknown[] = [];
+  let mrIdx = 1;
+  if (f.branch_id) {
+    mrWhere += ` AND mr.branch_id = $${mrIdx++}`;
+    mrParams.push(f.branch_id);
+  }
+  if (f.start_date) {
+    mrWhere += ` AND mr.created_at >= $${mrIdx++}`;
+    mrParams.push(f.start_date.length === 10 ? parseDateStart(f.start_date) : f.start_date);
+  }
+  if (f.end_date) {
+    mrWhere += ` AND mr.created_at <= $${mrIdx++}`;
+    mrParams.push(f.end_date.length === 10 ? parseDateEnd(f.end_date) : f.end_date);
+  }
+  const mobileReturnsQ = `
+    SELECT
+      COALESCE(SUM(mr.refund_amount), 0)::BIGINT       AS mobile_returned_revenue,
+      COALESCE(SUM(msi.cost_price_snapshot), 0)::BIGINT AS mobile_returned_cogs,
+      COUNT(*)::BIGINT                                  AS mobile_returns_count
+    FROM mobile_returns mr
+    JOIN mobile_sale_items msi ON msi.id = mr.mobile_sale_item_id
+    ${mrWhere}
+  `;
+
+  const [sRes, lcRes, mcRes, cashRes, creditRes, retRes, retCogsRes, voucherRes, voucherRetRes, mobileRetRes] = await Promise.all([
     pool.query(salesQ, salesParams),
     pool.query(linesCogsQ, linesParams),
     pool.query(mobileCogsQ, mobileParams),
@@ -338,10 +363,12 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
     pool.query(returnsCogsQ, retCogsParams),
     pool.query(voucherOverviewQ, vParams).catch(() => ({ rows: [{}] })),
     pool.query(voucherReturnsQ, vrParams).catch(() => ({ rows: [{}] })),
+    pool.query(mobileReturnsQ, mrParams).catch(() => ({ rows: [{}] })),
   ]);
 
   const vRow                = (voucherRes?.rows?.[0] ?? {}) as Record<string, unknown>;
   const vrRow               = (voucherRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
+  const mrRow               = (mobileRetRes?.rows?.[0] ?? {}) as Record<string, unknown>;
   const voucherGrossSales   = Number(vRow['voucher_gross_sales']   ?? 0);
   const voucherCogs         = Number(vRow['voucher_cogs']          ?? 0);
   const voucherInvoices     = Number(vRow['voucher_invoices']      ?? 0);
@@ -350,6 +377,9 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
   const voucherRetRevenue   = Number(vrRow['voucher_returned_revenue'] ?? 0);
   const voucherRetCogs      = Number(vrRow['voucher_returned_cogs']    ?? 0);
   const voucherRetCount     = Number(vrRow['voucher_returns_count']    ?? 0);
+  const mobileRetRevenue    = Number(mrRow['mobile_returned_revenue']  ?? 0);
+  const mobileRetCogs       = Number(mrRow['mobile_returned_cogs']     ?? 0);
+  const mobileRetCount      = Number(mrRow['mobile_returns_count']     ?? 0);
 
   const grossSales      = Number(sRes.rows[0]?.['gross_sales']      ?? 0) + voucherGrossSales;
   const totalInvoices   = Number(sRes.rows[0]?.['total_invoices']   ?? 0) + voucherInvoices;
@@ -357,9 +387,9 @@ export async function getAnalyticsOverview(pool: Pool, f: SaFilters): Promise<Sa
   const mobileCogs      = Number(mcRes.rows[0]?.['mobile_cogs']     ?? 0);
   const cashReceived    = Number(cashRes.rows[0]?.['cash_received']  ?? 0) + voucherCashReceived;
   const creditSales     = Number(creditRes.rows[0]?.['credit_sales'] ?? 0) + voucherCreditSales;
-  const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0) + voucherRetRevenue;
-  const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0) + voucherRetCount;
-  const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0) + voucherRetCogs;
+  const returnedRevenue = Number(retRes.rows[0]?.['returned_revenue'] ?? 0) + voucherRetRevenue + mobileRetRevenue;
+  const returnsCount    = Number(retRes.rows[0]?.['returns_count']    ?? 0) + voucherRetCount   + mobileRetCount;
+  const returnedCogs    = Number(retCogsRes.rows[0]?.['returned_cogs'] ?? 0) + voucherRetCogs    + mobileRetCogs;
 
   const grossCogs   = linesCogs + mobileCogs + voucherCogs;
   const totalCogs   = grossCogs - returnedCogs;
