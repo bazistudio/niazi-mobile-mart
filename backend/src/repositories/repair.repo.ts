@@ -297,10 +297,21 @@ async function getPartsForJob(pool: Pool, jobId: string, branchId?: string): Pro
        rp.stock_deducted,
        rp.stock_movement_id,
        rp.source_type,
-       COALESCE(s.quantity, 0) AS current_stock
+       COALESCE(s.quantity, 0) AS current_stock,
+       pt.name AS spec_category,
+       q.name AS spec_quality,
+       c.name AS spec_color,
+       br.name AS spec_brand,
+       cmp.name AS spec_company
      FROM repair_parts rp
      LEFT JOIN stock s ON s.product_id = rp.product_id
        AND s.branch_id = COALESCE(rp.branch_id, $2)
+     LEFT JOIN products p ON p.id = rp.product_id
+     LEFT JOIN product_types pt ON pt.id = p.type_id
+     LEFT JOIN qualities q ON q.id = p.quality_id
+     LEFT JOIN colors c ON c.id = p.color_id
+     LEFT JOIN brands br ON br.id = p.brand_id
+     LEFT JOIN companies cmp ON cmp.id = p.company_id
      WHERE rp.repair_job_id = $1
      ORDER BY rp.added_at ASC`,
     [jobId, branchId ?? null]
@@ -309,6 +320,11 @@ async function getPartsForJob(pool: Pool, jobId: string, branchId?: string): Pro
     _id: r['_id'],
     // BUG A FIX: always expose productName at top level (the saved custom name)
     productName: (r['product_name'] as string) || '',
+    category: (r['spec_category'] as string) || null,
+    quality: (r['spec_quality'] as string) || null,
+    color: (r['spec_color'] as string) || null,
+    brand: (r['spec_brand'] as string) || null,
+    company: (r['spec_company'] as string) || null,
     productId: r['product_id']
       ? {
           _id: r['product_id'],

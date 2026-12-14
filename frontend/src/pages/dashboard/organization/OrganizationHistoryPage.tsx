@@ -29,6 +29,7 @@ export function OrganizationHistoryPage() {
       title="Organization History"
       description="Consolidated historical business transactions, returns, and ledger movements across branches."
       badge={activeShop ? `Scope: ${activeShop.name}` : 'Scope: All Branches'}
+      fullWidth
     >
       {/* Tab Navigation */}
       <div className="flex items-center justify-between border-b border-gray-200 dark:border-gray-800 pb-2">

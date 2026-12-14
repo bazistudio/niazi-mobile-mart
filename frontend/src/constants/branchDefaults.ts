@@ -51,6 +51,7 @@ export const NON_MAIN_BRANCH_DEFAULT_HREFS: ReadonlySet<string> = new Set([
   '/dashboard/shop-admin/cash',         // Cash Management (backend enforces branch scope via canAccessBranch)
   '/dashboard/shop-admin/repairs',      // Repair Service Ticketing (backend enforces branch scope)
   '/dashboard/shop-admin/sales',        // Sales Analytics (backend enforces branch scope via resolveFilters)
+  '/dashboard/shop-admin/hr-reports',   // Staff/Cashier Self-Service HR & Reports (own-data scoped)
 ]);
 
 /**

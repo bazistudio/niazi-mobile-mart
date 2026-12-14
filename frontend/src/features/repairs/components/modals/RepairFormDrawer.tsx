@@ -4,6 +4,7 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query';
 import { repairApi } from '../../services/repair.api';
 import { productService } from '@/features/inventory/services/product.service';
+import { brandService } from '@/features/inventory/services/brand.service';
 import { usePrintStore } from '@/lib/printer';
 import { usePrinterStore } from '@/features/settings/printer/store/printer.store';
 import { printFormatter } from '@/features/settings/printer/utils/printFormatter';
@@ -45,6 +46,11 @@ interface PartItem {
   cost: number;
   price: number;
   sourceType: 'OWN_STOCK' | 'MARKET_PURCHASE';
+  category?: string | null;
+  quality?: string | null;
+  color?: string | null;
+  brand?: string | null;
+  company?: string | null;
 }
 
 const QUICK_CHIPS = [
@@ -109,6 +115,27 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
   };
 
   const [brand, setBrand] = useState('');
+  const [isAddingBrand, setIsAddingBrand] = useState(false);
+  const [newBrandName, setNewBrandName] = useState('');
+  const { data: brandOptions = [], refetch: refetchBrands } = useQuery({
+    queryKey: ['repair-brands'],
+    queryFn: () => brandService.getBrands(),
+    staleTime: 60_000,
+  });
+  const handleQuickAddBrand = async () => {
+    const trimmed = newBrandName.trim();
+    if (!trimmed) return;
+    try {
+      const created = await brandService.createBrand({ name: trimmed });
+      setBrand(created.name);
+      setNewBrandName('');
+      setIsAddingBrand(false);
+      void refetchBrands();
+      toast.success(`Brand "${created.name}" added`);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Failed to add brand');
+    }
+  };
   const [model, setModel] = useState('');
   const [imei1, setImei1] = useState('');
   const [imei2, setImei2] = useState('');
@@ -196,6 +223,11 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
               cost: Number(p.cost || 0),
               price: Number(p.price || 0),
               sourceType: resolvedSourceType,
+              category: p.category || null,
+              quality: p.quality || null,
+              color: p.color || null,
+              brand: p.brand || null,
+              company: p.company || null,
             };
           })
         );
@@ -322,6 +354,11 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
           cost: unitCost,
           price: unitPrice,
           sourceType: 'OWN_STOCK',
+          category: prod.categoryName ?? prod.category?.name ?? prod.type_name ?? prod.category ?? null,
+          quality: prod.qualityName ?? prod.quality?.name ?? prod.quality ?? null,
+          color: prod.colorName ?? prod.color?.name ?? prod.color ?? null,
+          brand: prod.brandName ?? prod.brand?.name ?? prod.brand ?? null,
+          company: prod.companyName ?? prod.company?.name ?? prod.company ?? null,
         },
       ]);
     }
@@ -683,16 +720,49 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-[10px] font-semibold text-text-secondary mb-0.5">
-                Brand <span className="text-danger font-bold">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-0.5">
+                <label className="block text-[10px] font-semibold text-text-secondary">
+                  Brand <span className="text-danger font-bold">*</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setIsAddingBrand((v) => !v)}
+                  className="text-[10px] font-semibold text-primary hover:underline"
+                >
+                  + Add Brand
+                </button>
+              </div>
               <input
                 type="text"
+                list="repair-brand-list"
                 value={brand}
                 onChange={(e) => setBrand(e.target.value)}
-                placeholder="e.g. Samsung, Apple, Infinix"
+                placeholder="Select or type brand..."
                 className="w-full h-7 px-2 rounded-lg bg-surface border border-border text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:border-primary transition-colors"
               />
+              <datalist id="repair-brand-list">
+                {brandOptions.map((b: { id: string; name: string }) => (
+                  <option key={b.id} value={b.name} />
+                ))}
+              </datalist>
+              {isAddingBrand && (
+                <div className="flex items-center gap-1 mt-1">
+                  <input
+                    type="text"
+                    value={newBrandName}
+                    onChange={(e) => setNewBrandName(e.target.value)}
+                    placeholder="New brand name"
+                    className="flex-1 h-6 px-2 rounded bg-surface border border-border text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickAddBrand()}
+                    className="h-6 px-2 rounded bg-primary text-white text-[10px] font-semibold"
+                  >
+                    Save
+                  </button>
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-[10px] font-semibold text-text-secondary mb-0.5">
@@ -890,23 +960,28 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
                   return (
                     <div key={part.id} className="grid grid-cols-12 items-center px-2 py-1 text-xs gap-1">
                       <div className="col-span-5 flex flex-col justify-center">
-                        <input
-                          type="text"
-                          value={part.name}
-                          onChange={(e) => handleUpdatePart(part.id, 'name', e.target.value)}
-                          className="w-full h-5 px-1 bg-transparent border-b border-transparent hover:border-border focus:border-primary text-xs text-text-primary focus:outline-none"
-                        />
-                        <div className="flex items-center gap-1 mt-0.5 px-1">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={part.name}
+                            onChange={(e) => handleUpdatePart(part.id, 'name', e.target.value)}
+                            className="flex-1 min-w-0 h-5 px-1 bg-transparent border-b border-transparent hover:border-border focus:border-primary text-xs text-text-primary focus:outline-none"
+                          />
                           <span
-                            className={`text-[9px] px-1 py-0.2 rounded font-bold uppercase ${
+                            className={`shrink-0 text-[9px] px-1 py-0.2 rounded font-bold uppercase ${
                               isMarket
                                 ? 'bg-warning/15 text-warning border border-warning/30'
                                 : 'bg-primary/15 text-primary border border-primary/30'
                             }`}
                           >
-                            {isMarket ? 'Market Purchase' : 'Branch Stock'}
+                            {isMarket ? 'Market' : 'Branch Stock'}
                           </span>
                         </div>
+                        {!isMarket && (
+                          <div className="text-[10px] text-text-muted px-1 mt-0.5 truncate">
+                            {[part.category, part.quality, part.color, part.brand, part.company].filter(Boolean).join(' • ') || '—'}
+                          </div>
+                        )}
                       </div>
                       <div className="col-span-2">
                         <input
@@ -1247,14 +1322,47 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
               <div className="space-y-2 overflow-y-auto custom-scrollbar pr-0.5 flex-1 min-h-0">
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block text-[11px] font-semibold text-text-secondary mb-0.5">Brand</label>
+                    <div className="flex items-center justify-between mb-0.5">
+                      <label className="block text-[11px] font-semibold text-text-secondary">Brand</label>
+                      <button
+                        type="button"
+                        onClick={() => setIsAddingBrand((v) => !v)}
+                        className="text-[10px] font-semibold text-primary hover:underline"
+                      >
+                        + Add Brand
+                      </button>
+                    </div>
                     <input
                       type="text"
+                      list="repair-brand-list-drawer"
                       value={brand}
                       onChange={(e) => setBrand(e.target.value)}
-                      placeholder="e.g. Samsung, Apple"
+                      placeholder="Select or type brand..."
                       className="w-full h-8 px-2.5 rounded-lg bg-surface border border-border text-xs text-text-primary placeholder:text-text-muted focus:outline-none focus:border-primary transition-colors"
                     />
+                    <datalist id="repair-brand-list-drawer">
+                      {brandOptions.map((b: { id: string; name: string }) => (
+                        <option key={b.id} value={b.name} />
+                      ))}
+                    </datalist>
+                    {isAddingBrand && (
+                      <div className="flex items-center gap-1 mt-1">
+                        <input
+                          type="text"
+                          value={newBrandName}
+                          onChange={(e) => setNewBrandName(e.target.value)}
+                          placeholder="New brand name"
+                          className="flex-1 h-6 px-2 rounded bg-surface border border-border text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickAddBrand()}
+                          className="h-6 px-2 rounded bg-primary text-white text-[10px] font-semibold"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-text-secondary mb-0.5">Model</label>
@@ -1473,15 +1581,33 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
                     <p className="text-[10px] text-slate-600 mt-1">Search inventory above or click &quot;Add Part&quot;</p>
                   </div>
                 ) : (
-                  partsList.map((part) => (
+                  partsList.map((part) => {
+                    const isMarket = part.sourceType === 'MARKET_PURCHASE' || !part.productId;
+                    return (
                     <div key={part.id} className="grid grid-cols-12 items-center px-2 py-1.5 text-xs hover:bg-slate-800/40 gap-1">
-                      <div className="col-span-5">
-                        <input
-                          type="text"
-                          value={part.name}
-                          onChange={(e) => handleUpdatePart(part.id, 'name', e.target.value)}
-                          className="w-full h-6 px-1.5 bg-transparent border-b border-transparent hover:border-slate-600 focus:border-teal-500 text-xs text-white focus:outline-none"
-                        />
+                      <div className="col-span-5 flex flex-col justify-center">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={part.name}
+                            onChange={(e) => handleUpdatePart(part.id, 'name', e.target.value)}
+                            className="flex-1 min-w-0 h-6 px-1.5 bg-transparent border-b border-transparent hover:border-slate-600 focus:border-teal-500 text-xs text-white focus:outline-none"
+                          />
+                          <span
+                            className={`shrink-0 text-[9px] px-1 py-0.2 rounded font-bold uppercase ${
+                              isMarket
+                                ? 'bg-warning/15 text-warning border border-warning/30'
+                                : 'bg-primary/15 text-primary border border-primary/30'
+                            }`}
+                          >
+                            {isMarket ? 'Market' : 'Branch Stock'}
+                          </span>
+                        </div>
+                        {!isMarket && (
+                          <div className="text-[10px] text-text-muted px-1.5 mt-0.5 truncate">
+                            {[part.category, part.quality, part.color, part.brand, part.company].filter(Boolean).join(' • ') || '—'}
+                          </div>
+                        )}
                       </div>
                       <div className="col-span-2">
                         <input
@@ -1521,7 +1647,8 @@ export const RepairFormDrawer: React.FC<RepairFormDrawerProps> = ({
                         </button>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 

@@ -91,7 +91,7 @@ export const HistoryTable: React.FC = () => {
                 <th className="px-4 py-4 font-semibold text-right">Amount</th>
                 <th className="px-4 py-4 font-semibold text-center">Status</th>
                 <th className="px-4 py-4 font-semibold text-center">Source</th>
-                <th className="px-4 py-4 font-semibold text-right">Actions</th>
+                <th className="px-4 py-4 font-semibold text-right sticky right-0 z-10 bg-gray-50 dark:bg-gray-900 shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.08)]">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
@@ -146,7 +146,7 @@ export const HistoryTable: React.FC = () => {
                     <td className="px-4 py-4 whitespace-nowrap text-center">
                       <span className="text-xs text-gray-500 uppercase tracking-wider">{item.source}</span>
                     </td>
-                    <td className="px-4 py-4 whitespace-nowrap text-right">
+                    <td className="px-4 py-4 whitespace-nowrap text-right sticky right-0 z-10 bg-white dark:bg-gray-800 group-hover:bg-gray-50 dark:group-hover:bg-gray-700/50 shadow-[-4px_0_8px_-4px_rgba(0,0,0,0.08)]">
                       <HistoryRowActions item={item} />
                     </td>
                   </tr>

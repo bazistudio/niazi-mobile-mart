@@ -859,7 +859,7 @@ export async function getCustomerStatement(
             b.name AS branch_name,
             b.code AS branch_code,
             COALESCE(si_agg.product_summary, sr_agg.product_summary, v.product_name) AS product_summary,
-            COALESCE(si_agg.products, sr_agg.products, '[]'::json) AS products,
+            COALESCE(si_agg.products, sr_agg.products, v_agg.products, '[]'::json) AS products,
             COALESCE(ex_ret_prods.products, '[]'::json) AS exchange_return_products,
             COALESCE(s.total_amount, (v.voucher_sale_price * v.delivered_qty)) AS sale_total,
             COALESCE(ex.exchange_return_number, ex_ret.exchange_return_number) AS exchange_return_number,
@@ -910,6 +910,33 @@ export async function getCustomerStatement(
        WHERE srl.return_id = ex.exchange_return_id
      ) ex_ret_prods ON ex.exchange_return_id IS NOT NULL
      LEFT JOIN pos_direct_vouchers v ON v.id = cle.reference_id OR (NULLIF(cle.reference_number, '') IS NOT NULL AND v.voucher_number = cle.reference_number)
+     LEFT JOIN LATERAL (
+       SELECT JSON_BUILD_ARRAY(
+                JSON_BUILD_OBJECT(
+                  'product_name', COALESCE(v.product_name, vp.name),
+                  'quantity', COALESCE(v.delivered_qty, v.voucher_qty, 1),
+                  'unit_price', COALESCE(v.voucher_sale_price, 0),
+                  'category', COALESCE(vpt.name, vpt_s.name, CASE WHEN v.spec_category ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN NULL ELSE NULLIF(v.spec_category, '') END),
+                  'quality', COALESCE(vq.name, vq_s.name, CASE WHEN v.spec_quality ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN NULL ELSE NULLIF(v.spec_quality, '') END),
+                  'color', COALESCE(vc.name, vc_s.name, CASE WHEN v.spec_color ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN NULL ELSE NULLIF(v.spec_color, '') END),
+                  'brand', COALESCE(vbr.name, vbr_s.name, CASE WHEN v.spec_brand ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN NULL ELSE NULLIF(v.spec_brand, '') END),
+                  'company', COALESCE(vcmp.name, vcmp_s.name, CASE WHEN v.spec_company ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN NULL ELSE NULLIF(v.spec_company, '') END)
+                )
+              ) AS products
+       FROM (SELECT 1) AS _v_once
+       LEFT JOIN products vp ON vp.id = v.product_id
+       LEFT JOIN product_types vpt ON vpt.id = vp.type_id
+       LEFT JOIN qualities vq ON vq.id = vp.quality_id
+       LEFT JOIN colors vc ON vc.id = vp.color_id
+       LEFT JOIN brands vbr ON vbr.id = vp.brand_id
+       LEFT JOIN companies vcmp ON vcmp.id = vp.company_id
+       LEFT JOIN product_types vpt_s ON vpt_s.id::text = v.spec_category
+       LEFT JOIN qualities vq_s ON vq_s.id::text = v.spec_quality
+       LEFT JOIN colors vc_s ON vc_s.id::text = v.spec_color
+       LEFT JOIN brands vbr_s ON vbr_s.id::text = v.spec_brand
+       LEFT JOIN companies vcmp_s ON vcmp_s.id::text = v.spec_company
+       LIMIT 1
+     ) v_agg ON v.id IS NOT NULL
      LEFT JOIN LATERAL (
        SELECT STRING_AGG(sl.product_name_snapshot, '<br/>' ORDER BY sl.created_at ASC, sl.id ASC) AS product_summary,
               COALESCE(
