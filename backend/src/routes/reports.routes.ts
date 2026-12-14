@@ -320,5 +320,205 @@ export function createReportsRouter(pool: Pool): Router {
     }
   });
 
+  // ── GET /api/v1/reports/me/activity — Staff/Cashier own daily activity (Phase D-2B) ─
+  const SELF_REPORT_ALLOWED_ROLES = new Set<string>([
+    'STAFF',
+    'CASHIER',
+    'SALESMAN',
+    'REPAIR_MECHANIC',
+    'ACCOUNTANT',
+    'MANAGER',
+    'SHOP_ADMIN',
+    'ADMIN',
+    'Cashier',
+    'Salesman',
+    'ShopAdmin',
+    'Admin',
+  ]);
+
+  const isValidCalendarDate = (s: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const [y, m, d] = s.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  };
+
+  const getTodayKarachi = (): string => {
+    const KARACHI_OFFSET_MS = 5 * 60 * 60 * 1000;
+    return new Date(Date.now() + KARACHI_OFFSET_MS).toISOString().slice(0, 10);
+  };
+
+  router.get('/me/activity', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!identity || !SELF_REPORT_ALLOWED_ROLES.has(String(identity.role || ''))) {
+      res.status(403).json({ error: 'Access denied: Self-service activity report requires an authorized staff role' });
+      return;
+    }
+
+    try {
+      const todayKarachi = getTodayKarachi();
+      const startDate = typeof req.query['start_date'] === 'string' && req.query['start_date'].trim()
+        ? req.query['start_date'].trim()
+        : todayKarachi;
+      const endDate = typeof req.query['end_date'] === 'string' && req.query['end_date'].trim()
+        ? req.query['end_date'].trim()
+        : todayKarachi;
+
+      if (!isValidCalendarDate(startDate)) {
+        res.status(400).json({ error: 'Invalid start_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (!isValidCalendarDate(endDate)) {
+        res.status(400).json({ error: 'Invalid end_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (startDate > endDate) {
+        res.status(400).json({ error: 'Invalid date range: start_date cannot exceed end_date' });
+        return;
+      }
+      const diffDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
+      if (diffDays > 90) {
+        res.status(400).json({ error: 'Invalid date range: maximum allowed span is 90 days' });
+        return;
+      }
+
+      const rawLimit = req.query['limit'] !== undefined ? Number(req.query['limit']) : 50;
+      const rawOffset = req.query['offset'] !== undefined ? Number(req.query['offset']) : 0;
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+        res.status(400).json({ error: 'Invalid limit: must be an integer between 1 and 100' });
+        return;
+      }
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+        res.status(400).json({ error: 'Invalid offset: must be a non-negative integer' });
+        return;
+      }
+
+      // Compute Asia/Karachi UTC bounds for timestamp comparisons
+      const startIso = new Date(`${startDate}T00:00:00+05:00`).toISOString();
+      const endIso = new Date(`${endDate}T23:59:59.999+05:00`).toISOString();
+
+      // Strictly bind to server-side req.identity.user_id, organization_id, and branch_id (if assigned)
+      const userId = identity.user_id;
+      const orgId = identity.organization_id;
+      const branchId = identity.branch_id;
+
+      const salesSummaryRes = await pool.query<{ cnt: string; total: string }>(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(s.total_amount), 0) AS total
+         FROM sales s
+         INNER JOIN branches b ON b.id = s.branch_id
+         WHERE s.performed_by = $1
+           AND b.organization_id = $2
+           AND ($3::text IS NULL OR s.branch_id = $3)
+           AND s.created_at >= $4 AND s.created_at <= $5`,
+        [userId, orgId, branchId, startIso, endIso]
+      );
+
+      const returnsSummaryRes = await pool.query<{ cnt: string; total: string }>(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(sr.total_amount), 0) AS total
+         FROM sales_returns sr
+         INNER JOIN branches b ON b.id = sr.branch_id
+         WHERE sr.performed_by = $1
+           AND b.organization_id = $2
+           AND ($3::text IS NULL OR sr.branch_id = $3)
+           AND sr.created_at >= $4 AND sr.created_at <= $5`,
+        [userId, orgId, branchId, startIso, endIso]
+      );
+
+      const vouchersSummaryRes = await pool.query<{ cnt: string; total: string }>(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(v.voucher_sale_price * v.voucher_qty), 0) AS total
+         FROM pos_direct_vouchers v
+         INNER JOIN branches b ON b.id = v.branch_id
+         WHERE v.performed_by = $1
+           AND b.organization_id = $2
+           AND ($3::text IS NULL OR v.branch_id = $3)
+           AND v.created_at >= $4 AND v.created_at <= $5`,
+        [userId, orgId, branchId, startIso, endIso]
+      );
+
+      const paymentsSummaryRes = await pool.query<{ cnt: string; total: string }>(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(cle.credit), 0) AS total
+         FROM customer_ledger_entries cle
+         INNER JOIN users u ON u.id = cle.performed_by
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE cle.performed_by = $1
+           AND (b.organization_id = $2 OR u.branch_id IS NULL)
+           AND ($3::text IS NULL OR u.branch_id = $3)
+           AND cle.entry_type = 'PAYMENT'
+           AND cle.created_at >= $4 AND cle.created_at <= $5`,
+        [userId, orgId, branchId, startIso, endIso]
+      );
+
+      const activitiesRes = await pool.query<{
+        id: string;
+        type: string;
+        reference: string;
+        amount: string;
+        created_at: string;
+      }>(
+        `SELECT * FROM (
+           SELECT s.id, 'SALE' AS type, COALESCE(s.invoice_number, s.id) AS reference,
+                  COALESCE(s.total_amount, 0)::numeric(14,2) AS amount, s.created_at
+           FROM sales s
+           INNER JOIN branches b ON b.id = s.branch_id
+           WHERE s.performed_by = $1 AND b.organization_id = $2
+             AND ($3::text IS NULL OR s.branch_id = $3)
+             AND s.created_at >= $4 AND s.created_at <= $5
+           UNION ALL
+           SELECT sr.id, 'RETURN' AS type, COALESCE(sr.return_number, sr.id) AS reference,
+                  COALESCE(sr.total_amount, 0)::numeric(14,2) AS amount, sr.created_at
+           FROM sales_returns sr
+           INNER JOIN branches b ON b.id = sr.branch_id
+           WHERE sr.performed_by = $1 AND b.organization_id = $2
+             AND ($3::text IS NULL OR sr.branch_id = $3)
+             AND sr.created_at >= $4 AND sr.created_at <= $5
+           UNION ALL
+           SELECT v.id, 'VOUCHER' AS type, COALESCE(v.voucher_number, v.id) AS reference,
+                  COALESCE(v.voucher_sale_price * v.voucher_qty, 0)::numeric(14,2) AS amount, v.created_at
+           FROM pos_direct_vouchers v
+           INNER JOIN branches b ON b.id = v.branch_id
+           WHERE v.performed_by = $1 AND b.organization_id = $2
+             AND ($3::text IS NULL OR v.branch_id = $3)
+             AND v.created_at >= $4 AND v.created_at <= $5
+           UNION ALL
+           SELECT cle.id, 'PAYMENT' AS type, COALESCE(cle.reference_number, cle.id) AS reference,
+                  COALESCE(cle.credit, 0)::numeric(14,2) AS amount, cle.created_at
+           FROM customer_ledger_entries cle
+           INNER JOIN users u ON u.id = cle.performed_by
+           LEFT JOIN branches b ON b.id = u.branch_id
+           WHERE cle.performed_by = $1 AND (b.organization_id = $2 OR u.branch_id IS NULL)
+             AND ($3::text IS NULL OR u.branch_id = $3)
+             AND cle.entry_type = 'PAYMENT'
+             AND cle.created_at >= $4 AND cle.created_at <= $5
+         ) combined
+         ORDER BY created_at DESC, id ASC
+         LIMIT $6 OFFSET $7`,
+        [userId, orgId, branchId, startIso, endIso, rawLimit, rawOffset]
+      );
+
+      res.status(200).json({
+        date_range: { start_date: startDate, end_date: endDate },
+        summary: {
+          sales_count: parseInt(salesSummaryRes.rows[0]?.cnt ?? '0', 10),
+          sales_total: Math.round(parseFloat(salesSummaryRes.rows[0]?.total ?? '0') * 100) / 100,
+          returns_count: parseInt(returnsSummaryRes.rows[0]?.cnt ?? '0', 10),
+          returns_total: Math.round(parseFloat(returnsSummaryRes.rows[0]?.total ?? '0') * 100) / 100,
+          vouchers_count: parseInt(vouchersSummaryRes.rows[0]?.cnt ?? '0', 10),
+          vouchers_total: Math.round(parseFloat(vouchersSummaryRes.rows[0]?.total ?? '0') * 100) / 100,
+          payments_collected_count: parseInt(paymentsSummaryRes.rows[0]?.cnt ?? '0', 10),
+          payments_collected_total: Math.round(parseFloat(paymentsSummaryRes.rows[0]?.total ?? '0') * 100) / 100,
+        },
+        activities: activitiesRes.rows.map((r) => ({
+          id: r.id,
+          type: r.type,
+          reference: r.reference,
+          amount: parseFloat(r.amount),
+          created_at: r.created_at,
+        })),
+      });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
   return router;
 }

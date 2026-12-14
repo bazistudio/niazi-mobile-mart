@@ -401,3 +401,110 @@ export async function getHRPolicyAuditLogs(params?: {
   const qStr = query.toString();
   return httpClient.get<HRPolicyAuditLog[]>(`/api/v1/hr/policies/audit${qStr ? `?${qStr}` : ''}`);
 }
+
+// ─── Phase D-2B: Staff/Cashier Self-Service HR & Reports API ─────────────────
+
+export interface SelfDailyAccrualItem {
+  id: string;
+  accrual_date: string;
+  attendance_status_snapshot: string;
+  actual_late_minutes: number;
+  deductible_late_minutes: number;
+  gross_daily_amount: string;
+  late_deduction_amount: string;
+  net_daily_amount: string;
+  status: 'ACCRUED' | 'REVERSED' | 'SKIPPED_UNSUPPORTED_CATEGORY';
+  correction_note: string | null;
+}
+
+export interface SelfHrSummaryResponse {
+  date_range: { start_date: string; end_date: string };
+  profile: {
+    user_id: string;
+    username: string;
+    full_name: string;
+    role: string;
+    branch_id: string | null;
+    branch_name: string | null;
+  } | null;
+  salary_config: {
+    salary_type: string;
+    monthly_salary: string | null;
+    daily_rate: string | null;
+    hourly_rate: string | null;
+    commission_percentage: string | null;
+    effective_from: string;
+  } | null;
+  attendance_summary: {
+    present_days: number;
+    absent_days: number;
+    late_days: number;
+    leave_days: number;
+    half_days: number;
+    weekly_off_days: number;
+  };
+  attendance_records: Array<{
+    id: string;
+    attendance_date: string;
+    first_login_at: string | null;
+    checked_out_at: string | null;
+    status: string;
+    late_minutes: number;
+    worked_minutes: number | null;
+  }>;
+  daily_accruals: SelfDailyAccrualItem[];
+  running_net_accrued: number;
+}
+
+export interface SelfActivityReportResponse {
+  date_range: { start_date: string; end_date: string };
+  summary: {
+    sales_count: number;
+    sales_total: number;
+    returns_count: number;
+    returns_total: number;
+    vouchers_count: number;
+    vouchers_total: number;
+    payments_collected_count: number;
+    payments_collected_total: number;
+  };
+  activities: Array<{
+    id: string;
+    type: string;
+    reference: string;
+    amount: number;
+    created_at: string;
+  }>;
+}
+
+export const hrApi = {
+  getSelfHrSummary: async (params?: {
+    start_date?: string;
+    end_date?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<SelfHrSummaryResponse> => {
+    const query = new URLSearchParams();
+    if (params?.start_date) query.set('start_date', params.start_date);
+    if (params?.end_date) query.set('end_date', params.end_date);
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    if (params?.offset !== undefined) query.set('offset', String(params.offset));
+    const qStr = query.toString();
+    return httpClient.get<SelfHrSummaryResponse>(`/api/v1/hr/me/summary${qStr ? `?${qStr}` : ''}`);
+  },
+
+  getSelfActivityReport: async (params?: {
+    start_date?: string;
+    end_date?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<SelfActivityReportResponse> => {
+    const query = new URLSearchParams();
+    if (params?.start_date) query.set('start_date', params.start_date);
+    if (params?.end_date) query.set('end_date', params.end_date);
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    if (params?.offset !== undefined) query.set('offset', String(params.offset));
+    const qStr = query.toString();
+    return httpClient.get<SelfActivityReportResponse>(`/api/v1/reports/me/activity${qStr ? `?${qStr}` : ''}`);
+  },
+};

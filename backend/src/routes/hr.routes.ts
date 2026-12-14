@@ -75,6 +75,11 @@ import {
   listStaffForOrg,
   getStaffAttendanceForMonth,
   getKarachiDate,
+  getYesterdayKarachiDate,
+  accrueDailySalariesForDate,
+  getDailyAccrualsForOrg,
+  reverseDailySalaryAccrual,
+  getSelfHrSummary,
 } from '../services/hr.service';
 
 function getParamStr(param: string | string[] | undefined): string {
@@ -1208,6 +1213,208 @@ export function buildHrRouter(pool: Pool): Router {
         branchId
       );
       res.status(200).json(logs);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  // ── GET /daily-accruals — list daily salary accruals (Phase D-1 / F-D1-04) ─
+  const isValidCalendarDate = (s: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const [y, m, d] = s.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  };
+
+  router.get('/daily-accruals', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isBranchAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Administrative privileges required' });
+      return;
+    }
+    try {
+      const requestedBranch = typeof req.query['branch_id'] === 'string' ? req.query['branch_id'].trim() : '';
+      const effectiveBranchId = isOrgAdmin(identity)
+        ? (requestedBranch || null)
+        : (identity.branch_id ?? null);
+
+      const userId = typeof req.query['user_id'] === 'string' ? req.query['user_id'].trim() : null;
+      const startDate = typeof req.query['start_date'] === 'string' ? req.query['start_date'].trim() : null;
+      const endDate = typeof req.query['end_date'] === 'string' ? req.query['end_date'].trim() : null;
+
+      if (startDate && !isValidCalendarDate(startDate)) {
+        res.status(400).json({ error: 'Invalid start_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (endDate && !isValidCalendarDate(endDate)) {
+        res.status(400).json({ error: 'Invalid end_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (startDate && endDate) {
+        if (startDate > endDate) {
+          res.status(400).json({ error: 'Invalid date range: start_date cannot exceed end_date' });
+          return;
+        }
+        const diffDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
+        if (diffDays > 366) {
+          res.status(400).json({ error: 'Invalid date range: maximum allowed span is 366 days' });
+          return;
+        }
+      }
+
+      const rawLimit = req.query['limit'] !== undefined ? Number(req.query['limit']) : 100;
+      const rawOffset = req.query['offset'] !== undefined ? Number(req.query['offset']) : 0;
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+        res.status(400).json({ error: 'Invalid limit: must be an integer between 1 and 500' });
+        return;
+      }
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+        res.status(400).json({ error: 'Invalid offset: must be a non-negative integer' });
+        return;
+      }
+
+      const rows = await getDailyAccrualsForOrg(pool, {
+        organization_id: identity.organization_id,
+        branch_id: effectiveBranchId,
+        user_id: userId || null,
+        start_date: startDate || null,
+        end_date: endDate || null,
+        limit: rawLimit,
+        offset: rawOffset,
+      });
+      res.status(200).json(rows);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  // ── POST /daily-accruals/run — trigger idempotent daily accrual (Org Admin) ─
+  router.post('/daily-accruals/run', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Only org admins can trigger daily accrual' });
+      return;
+    }
+    try {
+      const bodyDate = typeof (req.body as { accrual_date?: string })?.accrual_date === 'string'
+        ? (req.body as { accrual_date: string }).accrual_date.trim()
+        : '';
+      const accrualDate = /^\d{4}-\d{2}-\d{2}$/.test(bodyDate) ? bodyDate : getYesterdayKarachiDate();
+      const summary = await accrueDailySalariesForDate(
+        pool,
+        identity.organization_id,
+        accrualDate,
+        identity.user_id
+      );
+      res.status(200).json({ accrual_date: accrualDate, ...summary });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  // ── POST /daily-accruals/:id/reverse — immutable reversal (Org Admin) ─────
+  router.post('/daily-accruals/:id/reverse', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Only org admins can reverse daily accruals' });
+      return;
+    }
+    try {
+      const note = typeof (req.body as { correction_note?: string })?.correction_note === 'string'
+        ? (req.body as { correction_note: string }).correction_note.trim()
+        : '';
+      if (!note) {
+        res.status(400).json({ error: 'correction_note is required for reversal' });
+        return;
+      }
+      const reversed = await reverseDailySalaryAccrual(
+        pool,
+        getParamStr(req.params['id']),
+        identity.organization_id,
+        note,
+        identity.user_id
+      );
+      if (!reversed) {
+        res.status(404).json({ error: 'Accrual record not found or already reversed' });
+        return;
+      }
+      res.status(200).json(reversed);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  // ── GET /me/summary — Staff/Cashier self-service HR summary (Phase D-2B) ──
+  const SELF_SERVICE_ALLOWED_ROLES = new Set<string>([
+    'STAFF',
+    'CASHIER',
+    'SALESMAN',
+    'REPAIR_MECHANIC',
+    'ACCOUNTANT',
+    'MANAGER',
+    'SHOP_ADMIN',
+    'ADMIN',
+    'Cashier',
+    'Salesman',
+    'ShopAdmin',
+    'Admin',
+  ]);
+
+  router.get('/me/summary', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!identity || !SELF_SERVICE_ALLOWED_ROLES.has(String(identity.role || ''))) {
+      res.status(403).json({ error: 'Access denied: Self-service HR requires an authorized staff role' });
+      return;
+    }
+    try {
+      const todayKarachi = getKarachiDate();
+      const defaultStart = `${todayKarachi.slice(0, 7)}-01`;
+      const startDate = typeof req.query['start_date'] === 'string' && req.query['start_date'].trim()
+        ? req.query['start_date'].trim()
+        : defaultStart;
+      const endDate = typeof req.query['end_date'] === 'string' && req.query['end_date'].trim()
+        ? req.query['end_date'].trim()
+        : todayKarachi;
+
+      if (!isValidCalendarDate(startDate)) {
+        res.status(400).json({ error: 'Invalid start_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (!isValidCalendarDate(endDate)) {
+        res.status(400).json({ error: 'Invalid end_date: must be a valid YYYY-MM-DD calendar date' });
+        return;
+      }
+      if (startDate > endDate) {
+        res.status(400).json({ error: 'Invalid date range: start_date cannot exceed end_date' });
+        return;
+      }
+      const diffDays = (Date.parse(endDate) - Date.parse(startDate)) / 86_400_000;
+      if (diffDays > 366) {
+        res.status(400).json({ error: 'Invalid date range: maximum allowed span is 366 days' });
+        return;
+      }
+
+      const rawLimit = req.query['limit'] !== undefined ? Number(req.query['limit']) : 50;
+      const rawOffset = req.query['offset'] !== undefined ? Number(req.query['offset']) : 0;
+      if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+        res.status(400).json({ error: 'Invalid limit: must be an integer between 1 and 100' });
+        return;
+      }
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+        res.status(400).json({ error: 'Invalid offset: must be a non-negative integer' });
+        return;
+      }
+
+      // Strictly bind to server-side req.identity.user_id (ignore any client user_id/employee_id)
+      const summary = await getSelfHrSummary(pool, {
+        user_id: identity.user_id,
+        organization_id: identity.organization_id,
+        start_date: startDate,
+        end_date: endDate,
+        limit: rawLimit,
+        offset: rawOffset,
+      });
+      res.status(200).json(summary);
     } catch (err) {
       sendError(res, err);
     }

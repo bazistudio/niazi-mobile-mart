@@ -45,8 +45,14 @@ import {
   updateAdvanceBalance,
   listOrgActiveUsers,
   listAdvancesForOrg,
+  insertDailyPayrollAccrualIdempotent,
+  countUnaccruedLateAttendanceInPeriod,
+  getDailyAccrualSummaryForPeriod,
+  listDailyAccruals,
+  reverseDailyAccrual,
   StaffSalaryConfigRow,
   SalaryRecordRow,
+  StaffDailyPayrollAccrualRow,
 } from '../repositories/hr.repo';
 import { writeChangeLogEntry } from '../repositories/change_log.repo';
 import { resolveEffectivePolicyForCalculation } from './hr.policy.service';
@@ -472,10 +478,30 @@ export async function generatePayroll(
         const halfDayFactor = effectivePolicy.half_day_deduction_factor ?? 0.5;
         const standardShiftMins = effectivePolicy.standard_shift_minutes || DEFAULT_SHIFT_MINUTES;
 
-        lateAbsenceEquivalents = Math.floor(attendance.late_count / latesForAbsence);
+        // F-D1-01: Date-aware mixed-period reconciliation.
+        // - Unaccrued LATE days retain legacy `floor(unaccrued_late_count / latesForAbsence)`.
+        // - Accrued days contribute their snapshotted grace-based hourly `total_late_deduction`.
+        // - Preserves 26-day divisor and existing LEAVE / WEEKLY_OFF / HOLIDAY entitlements.
+        const dailySummary = await getDailyAccrualSummaryForPeriod(
+          client,
+          user.user_id,
+          period.period_start,
+          period.period_end
+        );
+        const unaccruedLateCount = await countUnaccruedLateAttendanceInPeriod(
+          client,
+          user.user_id,
+          period.period_start,
+          period.period_end
+        );
+
         const halfDayAbsenceEquivalents = (attendance.half_day_count ?? 0) * halfDayFactor;
-        const totalAbsences = attendance.absent_days + lateAbsenceEquivalents + halfDayAbsenceEquivalents;
-        absenceDeduction = Math.round(totalAbsences * (baseSalary / workingDaysDivisor) * 100) / 100;
+        lateAbsenceEquivalents = Math.floor(unaccruedLateCount / latesForAbsence);
+        const absenceAndLegacyLateDeduction =
+          (attendance.absent_days + lateAbsenceEquivalents + halfDayAbsenceEquivalents) *
+          (baseSalary / workingDaysDivisor);
+        absenceDeduction =
+          Math.round((absenceAndLegacyLateDeduction + dailySummary.total_late_deduction) * 100) / 100;
         grossSalary = baseSalary;
 
         if (effectivePolicy.overtime_eligible_monthly) {
@@ -816,4 +842,482 @@ export async function getStaffAttendanceForMonth(
   organizationId?: string
 ) {
   return getAttendanceForUserMonth(pool, userId, year, month, organizationId);
+}
+
+// ─── Phase D-1: Daily Salary Accrual Engine ──────────────────────────────────
+
+export interface DailyAccrualCalculationResult {
+  deductible_late_minutes: number;
+  gross_daily_amount: number;
+  late_deduction_amount: number;
+  net_daily_amount: number;
+  status: 'ACCRUED' | 'SKIPPED_UNSUPPORTED_CATEGORY';
+}
+
+/**
+ * Pure, deterministic daily accrual calculator.
+ *
+ * Owner-approved rules (Phase D-1):
+ * - MONTHLY:
+ *   - Preserves monthly_working_days = 26 (Daily Rate = Monthly Salary / 26).
+ *   - Hourly Rate = Daily Rate / (standardShiftMinutes / 60)  [default 11h].
+ *   - Deductible Late Minutes = MAX(0, actualLateMinutes - graceThresholdMinutes).
+ *   - Late Deduction = round2(Hourly Rate * Deductible Late Minutes / 60).
+ *   - Preserves existing LEAVE / WEEKLY_OFF / HOLIDAY entitlements (no deduction,
+ *     no 4-leave cap).
+ * - DAILY:
+ *   - Preserves existing daily_rate on PRESENT / LATE (no invented late deduction).
+ * - HOURLY & COMMISSION_PERCENTAGE:
+ *   - Preserves existing stub behavior (0, SKIPPED_UNSUPPORTED_CATEGORY).
+ */
+export function computeDailyAccrualAmounts(input: {
+  salary_type: 'MONTHLY' | 'DAILY' | 'HOURLY' | 'COMMISSION_PERCENTAGE';
+  base_salary: number;
+  working_days_divisor: number;
+  standard_shift_minutes: number;
+  grace_threshold_minutes: number;
+  half_day_deduction_factor: number;
+  attendance_status: string;
+  actual_late_minutes: number;
+}): DailyAccrualCalculationResult {
+  const {
+    salary_type,
+    base_salary,
+    working_days_divisor,
+    standard_shift_minutes,
+    grace_threshold_minutes,
+    half_day_deduction_factor,
+    attendance_status,
+    actual_late_minutes,
+  } = input;
+
+  if (salary_type === 'HOURLY' || salary_type === 'COMMISSION_PERCENTAGE') {
+    return {
+      deductible_late_minutes: 0,
+      gross_daily_amount: 0,
+      late_deduction_amount: 0,
+      net_daily_amount: 0,
+      status: 'SKIPPED_UNSUPPORTED_CATEGORY',
+    };
+  }
+
+  const normalizedStatus = (attendance_status || '').toUpperCase();
+
+  if (salary_type === 'DAILY') {
+    if (normalizedStatus === 'PRESENT' || normalizedStatus === 'LATE') {
+      const gross = Math.round(base_salary * 100) / 100;
+      return {
+        deductible_late_minutes: 0,
+        gross_daily_amount: gross,
+        late_deduction_amount: 0,
+        net_daily_amount: gross,
+        status: 'ACCRUED',
+      };
+    }
+    return {
+      deductible_late_minutes: 0,
+      gross_daily_amount: 0,
+      late_deduction_amount: 0,
+      net_daily_amount: 0,
+      status: 'ACCRUED',
+    };
+  }
+
+  // MONTHLY salary category
+  const divisor = working_days_divisor > 0 ? working_days_divisor : MONTHLY_WORKING_DAYS;
+  const shiftHours = (standard_shift_minutes > 0 ? standard_shift_minutes : DEFAULT_SHIFT_MINUTES) / 60;
+  const dailyRateRaw = base_salary / divisor;
+  const hourlyRateRaw = dailyRateRaw / shiftHours;
+  const grossDaily = Math.round(dailyRateRaw * 100) / 100;
+
+  if (normalizedStatus === 'ABSENT') {
+    return {
+      deductible_late_minutes: 0,
+      gross_daily_amount: 0,
+      late_deduction_amount: 0,
+      net_daily_amount: 0,
+      status: 'ACCRUED',
+    };
+  }
+
+  if (normalizedStatus === 'HALF_DAY') {
+    const earned = Math.round(dailyRateRaw * (1 - half_day_deduction_factor) * 100) / 100;
+    return {
+      deductible_late_minutes: 0,
+      gross_daily_amount: earned,
+      late_deduction_amount: 0,
+      net_daily_amount: earned,
+      status: 'ACCRUED',
+    };
+  }
+
+  if (normalizedStatus === 'LEAVE' || normalizedStatus === 'WEEKLY_OFF' || normalizedStatus === 'HOLIDAY') {
+    // Existing leave/weekly-off/holiday entitlement is preserved: zero absence deduction
+    // and zero late deduction. Gross/net daily recorded as 0 so 26 working days reconcile
+    // cleanly with baseSalary without over-crediting.
+    return {
+      deductible_late_minutes: 0,
+      gross_daily_amount: 0,
+      late_deduction_amount: 0,
+      net_daily_amount: 0,
+      status: 'ACCRUED',
+    };
+  }
+
+  // PRESENT or LATE
+  const rawLate = Math.max(0, Math.floor(actual_late_minutes || 0));
+  const threshold = Math.max(0, Math.floor(grace_threshold_minutes || 0));
+  const deductibleLate = Math.max(0, rawLate - threshold);
+  const lateDeduction =
+    deductibleLate > 0 ? Math.round((hourlyRateRaw * (deductibleLate / 60)) * 100) / 100 : 0;
+  const netDaily = Math.max(0, Math.round((grossDaily - lateDeduction) * 100) / 100);
+
+  return {
+    deductible_late_minutes: deductibleLate,
+    gross_daily_amount: grossDaily,
+    late_deduction_amount: lateDeduction,
+    net_daily_amount: netDaily,
+    status: 'ACCRUED',
+  };
+}
+
+/**
+ * Returns yesterday's calendar date (YYYY-MM-DD) in Asia/Karachi (UTC+5).
+ */
+export function getYesterdayKarachiDate(now: Date = new Date()): string {
+  const KARACHI_OFFSET_MS = 5 * 60 * 60 * 1000;
+  const karachiNow = new Date(now.getTime() + KARACHI_OFFSET_MS);
+  karachiNow.setUTCDate(karachiNow.getUTCDate() - 1);
+  return karachiNow.toISOString().slice(0, 10);
+}
+
+/**
+ * Idempotently accrues daily salary records for all active users in an organization
+ * for a given YYYY-MM-DD attendance date.
+ */
+export async function accrueDailySalariesForDate(
+  pool: Pool,
+  organizationId: string,
+  accrualDate: string,
+  triggeredBy: string | null = null
+): Promise<{ processed: number; inserted: number; skipped: number }> {
+  const users = await listOrgActiveUsers(pool, organizationId);
+  let processed = 0;
+  let inserted = 0;
+  let skipped = 0;
+
+  for (const user of users) {
+    processed++;
+    try {
+      const config = await getActiveSalaryConfig(pool, user.user_id);
+      if (!config) {
+        skipped++;
+        continue;
+      }
+
+      const attRes = await pool.query<{
+        id: string;
+        status: string;
+        late_minutes: number | null;
+      }>(
+        `SELECT id, status, late_minutes
+         FROM staff_attendance
+         WHERE user_id = $1 AND attendance_date = $2
+         LIMIT 1`,
+        [user.user_id, accrualDate]
+      );
+      const att = attRes.rows[0];
+      if (!att) {
+        skipped++;
+        continue;
+      }
+
+      const effectivePolicy = await resolveEffectivePolicyForCalculation(
+        pool,
+        organizationId,
+        user.branch_id,
+        accrualDate
+      );
+
+      const baseSalary = parseFloat(config.monthly_salary ?? config.daily_rate ?? config.hourly_rate ?? '0');
+      const divisor = effectivePolicy.monthly_working_days || MONTHLY_WORKING_DAYS;
+      const shiftMinutes = effectivePolicy.standard_shift_minutes || DEFAULT_SHIFT_MINUTES;
+      const graceThreshold = effectivePolicy.late_threshold_minutes ?? 20;
+      const halfDayFactor = effectivePolicy.half_day_deduction_factor ?? 0.5;
+      const actualLateMinutes = att.late_minutes ?? 0;
+
+      const calc = computeDailyAccrualAmounts({
+        salary_type: config.salary_type as 'MONTHLY' | 'DAILY' | 'HOURLY' | 'COMMISSION_PERCENTAGE',
+        base_salary: baseSalary,
+        working_days_divisor: divisor,
+        standard_shift_minutes: shiftMinutes,
+        grace_threshold_minutes: graceThreshold,
+        half_day_deduction_factor: halfDayFactor,
+        attendance_status: att.status,
+        actual_late_minutes: actualLateMinutes,
+      });
+
+      const created = await insertDailyPayrollAccrualIdempotent(pool, {
+        id: uuidv4(),
+        organization_id: organizationId,
+        branch_id: user.branch_id,
+        user_id: user.user_id,
+        accrual_date: accrualDate,
+        attendance_id: att.id,
+        salary_config_id: config.id,
+        policy_id: (effectivePolicy as { id?: string | null }).id ?? null,
+        salary_type_snapshot: config.salary_type as 'MONTHLY' | 'DAILY' | 'HOURLY' | 'COMMISSION_PERCENTAGE',
+        base_salary_snapshot: baseSalary,
+        working_days_divisor_snapshot: divisor,
+        standard_shift_minutes_snapshot: shiftMinutes,
+        grace_threshold_minutes_snapshot: graceThreshold,
+        attendance_status_snapshot: att.status,
+        actual_late_minutes: actualLateMinutes,
+        deductible_late_minutes: calc.deductible_late_minutes,
+        gross_daily_amount: calc.gross_daily_amount,
+        late_deduction_amount: calc.late_deduction_amount,
+        net_daily_amount: calc.net_daily_amount,
+        status: calc.status,
+        reversal_of_id: null,
+        correction_note: null,
+        created_by: triggeredBy,
+        now_utc: nowUtc(),
+      });
+
+      if (created) inserted++;
+      else skipped++;
+    } catch (err) {
+      console.error(`[hr.daily-accrual] Failed for user=${user.user_id} date=${accrualDate}:`, err);
+      skipped++;
+    }
+  }
+
+  return { processed, inserted, skipped };
+}
+
+/**
+ * Background next-day runner: accrues yesterday's (Asia/Karachi) daily salaries
+ * across all active organizations with per-organization failure isolation (F-D1-03).
+ * Idempotent across retries and multiple server instances.
+ */
+export async function accruePreviousDaySalariesForAllOrgs(
+  pool: Pool
+): Promise<{ accrualDate: string; orgsProcessed: number; orgsFailed: number; totalInserted: number }> {
+  const accrualDate = getYesterdayKarachiDate();
+  const orgRes = await pool.query<{ id: string }>(`SELECT id FROM organizations`);
+  let totalInserted = 0;
+  let orgsFailed = 0;
+
+  for (const org of orgRes.rows) {
+    try {
+      const res = await accrueDailySalariesForDate(pool, org.id, accrualDate, null);
+      totalInserted += res.inserted;
+    } catch (err) {
+      orgsFailed++;
+      console.error(`[hr.daily-accrual] Org isolation failure org=${org.id} date=${accrualDate}:`, err);
+    }
+  }
+
+  return { accrualDate, orgsProcessed: orgRes.rows.length, orgsFailed, totalInserted };
+}
+
+/**
+ * Immutable correction/reversal: marks an existing ACCRUED row REVERSED and
+ * optionally inserts a replacement ACCRUED row referencing `reversal_of_id`.
+ */
+export async function reverseDailySalaryAccrual(
+  pool: Pool,
+  accrualId: string,
+  organizationId: string,
+  correctionNote: string,
+  performedBy: string
+): Promise<StaffDailyPayrollAccrualRow | null> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const reversed = await reverseDailyAccrual(client, accrualId, organizationId, correctionNote, nowUtc());
+    await client.query('COMMIT');
+    return reversed;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getDailyAccrualsForOrg(
+  pool: Pool,
+  params: {
+    organization_id: string;
+    branch_id?: string | null;
+    user_id?: string | null;
+    start_date?: string | null;
+    end_date?: string | null;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<StaffDailyPayrollAccrualRow[]> {
+  return listDailyAccruals(pool, params);
+}
+
+// ─── Phase D-2B: Staff/Cashier Self-Service HR Summary ───────────────────────
+
+export interface SelfHrSummaryResult {
+  date_range: { start_date: string; end_date: string };
+  profile: {
+    user_id: string;
+    username: string;
+    full_name: string;
+    role: string;
+    branch_id: string | null;
+    branch_name: string | null;
+  } | null;
+  salary_config: {
+    salary_type: string;
+    monthly_salary: string | null;
+    daily_rate: string | null;
+    hourly_rate: string | null;
+    commission_percentage: string | null;
+    effective_from: string;
+  } | null;
+  attendance_summary: {
+    present_days: number;
+    absent_days: number;
+    late_days: number;
+    leave_days: number;
+    half_days: number;
+    weekly_off_days: number;
+  };
+  attendance_records: Array<{
+    id: string;
+    attendance_date: string;
+    first_login_at: string | null;
+    checked_out_at: string | null;
+    status: string;
+    late_minutes: number;
+    worked_minutes: number | null;
+  }>;
+  daily_accruals: StaffDailyPayrollAccrualRow[];
+  running_net_accrued: number;
+}
+
+/**
+ * Strictly server-side self-service HR summary for `authenticatedUserId`.
+ * Never exposes password/login hashes, internal flags, or any other employee's records.
+ */
+export async function getSelfHrSummary(
+  pool: Pool,
+  params: {
+    user_id: string;
+    organization_id: string;
+    start_date: string;
+    end_date: string;
+    limit: number;
+    offset: number;
+  }
+): Promise<SelfHrSummaryResult> {
+  const { user_id, organization_id, start_date, end_date, limit, offset } = params;
+
+  const profileRes = await pool.query<{
+    user_id: string;
+    username: string;
+    full_name: string;
+    role: string;
+    branch_id: string | null;
+    branch_name: string | null;
+  }>(
+    `SELECT u.id AS user_id, u.username, u.name AS full_name, u.role, u.branch_id, b.name AS branch_name
+     FROM users u
+     LEFT JOIN branches b ON b.id = u.branch_id
+     WHERE u.id = $1
+       AND (b.organization_id = $2 OR u.branch_id IS NULL)
+     LIMIT 1`,
+    [user_id, organization_id]
+  );
+
+  const salaryCfg = await getActiveSalaryConfig(pool, user_id);
+  const safeSalaryConfig = salaryCfg
+    ? {
+        salary_type: salaryCfg.salary_type,
+        monthly_salary: salaryCfg.monthly_salary,
+        daily_rate: salaryCfg.daily_rate,
+        hourly_rate: salaryCfg.hourly_rate,
+        commission_percentage: (salaryCfg as { commission_percentage?: string | null }).commission_percentage ?? null,
+        effective_from: salaryCfg.effective_from,
+      }
+    : null;
+
+  const attSummaryRes = await pool.query<{
+    present_days: string;
+    absent_days: string;
+    late_days: string;
+    leave_days: string;
+    half_days: string;
+    weekly_off_days: string;
+  }>(
+    `SELECT
+       COUNT(*) FILTER (WHERE status IN ('PRESENT', 'LATE')) AS present_days,
+       COUNT(*) FILTER (WHERE status = 'ABSENT')             AS absent_days,
+       COUNT(*) FILTER (WHERE status = 'LATE')               AS late_days,
+       COUNT(*) FILTER (WHERE status = 'LEAVE')              AS leave_days,
+       COUNT(*) FILTER (WHERE status = 'HALF_DAY')           AS half_days,
+       COUNT(*) FILTER (WHERE status = 'WEEKLY_OFF')         AS weekly_off_days
+     FROM staff_attendance
+     WHERE user_id = $1
+       AND organization_id = $2
+       AND attendance_date >= $3
+       AND attendance_date <= $4`,
+    [user_id, organization_id, start_date, end_date]
+  );
+  const sRow = attSummaryRes.rows[0];
+
+  const attRowsRes = await pool.query<{
+    id: string;
+    attendance_date: string;
+    first_login_at: string | null;
+    checked_out_at: string | null;
+    status: string;
+    late_minutes: number;
+    worked_minutes: number | null;
+  }>(
+    `SELECT id, attendance_date, first_login_at, checked_out_at, status,
+            COALESCE(late_minutes, 0) AS late_minutes, worked_minutes
+     FROM staff_attendance
+     WHERE user_id = $1
+       AND organization_id = $2
+       AND attendance_date >= $3
+       AND attendance_date <= $4
+     ORDER BY attendance_date DESC, id ASC
+     LIMIT $5 OFFSET $6`,
+    [user_id, organization_id, start_date, end_date, limit, offset]
+  );
+
+  const dailyAccruals = await listDailyAccruals(pool, {
+    organization_id,
+    user_id,
+    start_date,
+    end_date,
+    limit,
+    offset,
+  });
+
+  const periodSummary = await getDailyAccrualSummaryForPeriod(pool, user_id, start_date, end_date);
+
+  return {
+    date_range: { start_date, end_date },
+    profile: profileRes.rows[0] ?? null,
+    salary_config: safeSalaryConfig,
+    attendance_summary: {
+      present_days: parseInt(sRow?.present_days ?? '0', 10),
+      absent_days: parseInt(sRow?.absent_days ?? '0', 10),
+      late_days: parseInt(sRow?.late_days ?? '0', 10),
+      leave_days: parseInt(sRow?.leave_days ?? '0', 10),
+      half_days: parseInt(sRow?.half_days ?? '0', 10),
+      weekly_off_days: parseInt(sRow?.weekly_off_days ?? '0', 10),
+    },
+    attendance_records: attRowsRes.rows,
+    daily_accruals: dailyAccruals,
+    running_net_accrued: Math.round(periodSummary.total_net_daily * 100) / 100,
+  };
 }

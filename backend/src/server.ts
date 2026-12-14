@@ -1,4 +1,5 @@
 import { backfillMissingAbsences } from './services/absence.service';
+import { accruePreviousDaySalariesForAllOrgs } from './services/hr.service';
 /**
  * TypeScript Backend -- Entry Point
  *
@@ -375,6 +376,11 @@ async function main(): Promise<void> {
       await backfillMissingAbsences(pool, 3);
     } catch (err) {
       console.error('[absence.runner] Periodic absence check error:', err);
+    }
+    try {
+      await accruePreviousDaySalariesForAllOrgs(pool);
+    } catch (err) {
+      console.error('[hr.daily-accrual] Periodic daily payroll accrual error:', err);
     } finally {
       isAbsenceBackfillRunning = false;
     }

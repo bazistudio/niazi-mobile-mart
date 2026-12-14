@@ -22,6 +22,7 @@ import { StockPage } from '@/pages/dashboard/shop-admin/StockPage';
 import { ImportPage } from '@/pages/dashboard/shop-admin/ImportPage';
 import { SalesPage } from '@/pages/dashboard/shop-admin/SalesPage';
 import { HistoryPage } from '@/pages/dashboard/shop-admin/HistoryPage';
+import { StaffHRAndReportsPage } from '@/pages/dashboard/shop-admin/StaffHRAndReportsPage';
 import { CustomersPage } from '@/pages/dashboard/shop-admin/CustomersPage';
 import { CustomerDetailPage } from '@/pages/dashboard/shop-admin/CustomerDetailPage';
 import { SuppliersPage } from '@/pages/dashboard/shop-admin/SuppliersPage';
@@ -56,6 +57,9 @@ export const shopAdminCoreRoutes = (
   <>
     {/* Base Dashboard Overview — Accessible to all authenticated shop staff */}
     <Route index element={<ShopAdminDashboard />} />
+
+    {/* Staff/Cashier Self-Service HR & Reports (Phase D-2B) */}
+    <Route path="hr-reports" element={<StaffHRAndReportsPage />} />
 
     {/* POS Terminal */}
     <Route

@@ -1013,7 +1013,7 @@ export async function listOrgActiveUsers(
        u.id          AS user_id,
        u.username,
        u.name        AS full_name,
-       u.email,
+       NULL::text    AS email,
        u.role,
        u.branch_id,
        b.name        AS branch_name,
@@ -1031,4 +1031,275 @@ export async function listOrgActiveUsers(
     params
   );
   return result.rows;
+}
+
+// ─── Daily Payroll Accruals (Phase D-1) ──────────────────────────────────────
+
+export interface StaffDailyPayrollAccrualRow {
+  id: string;
+  organization_id: string;
+  branch_id: string | null;
+  user_id: string;
+  accrual_date: string;
+  attendance_id: string | null;
+  salary_config_id: string | null;
+  policy_id: string | null;
+  salary_type_snapshot: 'MONTHLY' | 'DAILY' | 'HOURLY' | 'COMMISSION_PERCENTAGE';
+  base_salary_snapshot: string;
+  working_days_divisor_snapshot: number;
+  standard_shift_minutes_snapshot: number;
+  grace_threshold_minutes_snapshot: number;
+  attendance_status_snapshot: string;
+  actual_late_minutes: number;
+  deductible_late_minutes: number;
+  gross_daily_amount: string;
+  late_deduction_amount: string;
+  net_daily_amount: string;
+  status: 'ACCRUED' | 'REVERSED' | 'SKIPPED_UNSUPPORTED_CATEGORY';
+  reversal_of_id: string | null;
+  correction_note: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InsertDailyPayrollAccrualParams {
+  id: string;
+  organization_id: string;
+  branch_id: string | null;
+  user_id: string;
+  accrual_date: string;
+  attendance_id: string | null;
+  salary_config_id: string | null;
+  policy_id: string | null;
+  salary_type_snapshot: 'MONTHLY' | 'DAILY' | 'HOURLY' | 'COMMISSION_PERCENTAGE';
+  base_salary_snapshot: number;
+  working_days_divisor_snapshot: number;
+  standard_shift_minutes_snapshot: number;
+  grace_threshold_minutes_snapshot: number;
+  attendance_status_snapshot: string;
+  actual_late_minutes: number;
+  deductible_late_minutes: number;
+  gross_daily_amount: number;
+  late_deduction_amount: number;
+  net_daily_amount: number;
+  status: 'ACCRUED' | 'REVERSED' | 'SKIPPED_UNSUPPORTED_CATEGORY';
+  reversal_of_id: string | null;
+  correction_note: string | null;
+  created_by: string | null;
+  now_utc: string;
+}
+
+/**
+ * Atomically & idempotently inserts a daily payroll accrual row.
+ * - Rejects automatic re-accrual if a REVERSED row already exists for (user_id, accrual_date)
+ *   (unless `allowAfterReversal` is explicitly true for an admin correction).
+ * - Uses `ON CONFLICT (user_id, accrual_date) WHERE status = 'ACCRUED' DO NOTHING`
+ *   to guarantee at most ONE active ACCRUED row under concurrent multi-instance execution.
+ */
+export async function insertDailyPayrollAccrualIdempotent(
+  db: Pool | PoolClient,
+  params: InsertDailyPayrollAccrualParams & { allowAfterReversal?: boolean }
+): Promise<StaffDailyPayrollAccrualRow | null> {
+  const reversalGuard = params.allowAfterReversal
+    ? ''
+    : `WHERE NOT EXISTS (
+         SELECT 1 FROM staff_daily_payroll_accruals existing
+         WHERE existing.user_id = $4
+           AND existing.accrual_date = $5
+           AND existing.status = 'REVERSED'
+       )`;
+
+  const result = await db.query<StaffDailyPayrollAccrualRow>(
+    `INSERT INTO staff_daily_payroll_accruals (
+       id, organization_id, branch_id, user_id, accrual_date,
+       attendance_id, salary_config_id, policy_id,
+       salary_type_snapshot, base_salary_snapshot,
+       working_days_divisor_snapshot, standard_shift_minutes_snapshot,
+       grace_threshold_minutes_snapshot, attendance_status_snapshot,
+       actual_late_minutes, deductible_late_minutes,
+       gross_daily_amount, late_deduction_amount, net_daily_amount,
+       status, reversal_of_id, correction_note,
+       created_by, created_at, updated_at
+     )
+     SELECT
+       $1,$2,$3,$4,$5,
+       $6,$7,$8,
+       $9,$10,
+       $11,$12,
+       $13,$14,
+       $15,$16,
+       $17,$18,$19,
+       $20,$21,$22,
+       $23,$24,$24
+     ${reversalGuard}
+     ON CONFLICT (user_id, accrual_date) WHERE status = 'ACCRUED' DO NOTHING
+     RETURNING *`,
+    [
+      params.id,
+      params.organization_id,
+      params.branch_id,
+      params.user_id,
+      params.accrual_date,
+      params.attendance_id,
+      params.salary_config_id,
+      params.policy_id,
+      params.salary_type_snapshot,
+      params.base_salary_snapshot,
+      params.working_days_divisor_snapshot,
+      params.standard_shift_minutes_snapshot,
+      params.grace_threshold_minutes_snapshot,
+      params.attendance_status_snapshot,
+      params.actual_late_minutes,
+      params.deductible_late_minutes,
+      params.gross_daily_amount,
+      params.late_deduction_amount,
+      params.net_daily_amount,
+      params.status,
+      params.reversal_of_id,
+      params.correction_note,
+      params.created_by,
+      params.now_utc,
+    ]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * Counts LATE attendance rows in a payroll period that do NOT have an active
+ * ACCRUED daily payroll record (F-D1-01 mixed-period reconciliation).
+ */
+export async function countUnaccruedLateAttendanceInPeriod(
+  db: Pool | PoolClient,
+  user_id: string,
+  period_start: string,
+  period_end: string
+): Promise<number> {
+  const result = await db.query<{ cnt: string }>(
+    `SELECT COUNT(*) AS cnt
+     FROM staff_attendance sa
+     WHERE sa.user_id = $1
+       AND sa.attendance_date >= $2
+       AND sa.attendance_date <= $3
+       AND sa.status = 'LATE'
+       AND NOT EXISTS (
+         SELECT 1 FROM staff_daily_payroll_accruals d
+         WHERE d.user_id = sa.user_id
+           AND d.accrual_date = sa.attendance_date
+           AND d.status = 'ACCRUED'
+       )`,
+    [user_id, period_start, period_end]
+  );
+  return parseInt(result.rows[0]?.cnt ?? '0', 10);
+}
+
+export interface DailyAccrualPeriodSummary {
+  accrual_count: number;
+  total_gross_daily: number;
+  total_late_deduction: number;
+  total_net_daily: number;
+  total_deductible_late_minutes: number;
+}
+
+export async function getDailyAccrualSummaryForPeriod(
+  db: Pool | PoolClient,
+  user_id: string,
+  period_start: string,
+  period_end: string
+): Promise<DailyAccrualPeriodSummary> {
+  const result = await db.query<{
+    accrual_count: string;
+    total_gross_daily: string;
+    total_late_deduction: string;
+    total_net_daily: string;
+    total_deductible_late_minutes: string;
+  }>(
+    `SELECT
+       COUNT(*)                                       AS accrual_count,
+       COALESCE(SUM(gross_daily_amount), 0)           AS total_gross_daily,
+       COALESCE(SUM(late_deduction_amount), 0)        AS total_late_deduction,
+       COALESCE(SUM(net_daily_amount), 0)             AS total_net_daily,
+       COALESCE(SUM(deductible_late_minutes), 0)      AS total_deductible_late_minutes
+     FROM staff_daily_payroll_accruals
+     WHERE user_id = $1
+       AND accrual_date >= $2
+       AND accrual_date <= $3
+       AND status = 'ACCRUED'`,
+    [user_id, period_start, period_end]
+  );
+  const row = result.rows[0];
+  return {
+    accrual_count: parseInt(row?.accrual_count ?? '0', 10),
+    total_gross_daily: parseFloat(row?.total_gross_daily ?? '0'),
+    total_late_deduction: parseFloat(row?.total_late_deduction ?? '0'),
+    total_net_daily: parseFloat(row?.total_net_daily ?? '0'),
+    total_deductible_late_minutes: parseInt(row?.total_deductible_late_minutes ?? '0', 10),
+  };
+}
+
+export async function listDailyAccruals(
+  pool: Pool,
+  params: {
+    organization_id: string;
+    branch_id?: string | null;
+    user_id?: string | null;
+    start_date?: string | null;
+    end_date?: string | null;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<StaffDailyPayrollAccrualRow[]> {
+  const conditions: string[] = ['organization_id = $1'];
+  const values: unknown[] = [params.organization_id];
+
+  if (params.branch_id) {
+    values.push(params.branch_id);
+    conditions.push(`branch_id = $${values.length}`);
+  }
+  if (params.user_id) {
+    values.push(params.user_id);
+    conditions.push(`user_id = $${values.length}`);
+  }
+  if (params.start_date) {
+    values.push(params.start_date);
+    conditions.push(`accrual_date >= $${values.length}`);
+  }
+  if (params.end_date) {
+    values.push(params.end_date);
+    conditions.push(`accrual_date <= $${values.length}`);
+  }
+
+  const limit = Math.min(500, Math.max(1, params.limit ?? 100));
+  const offset = Math.max(0, params.offset ?? 0);
+  values.push(limit, offset);
+
+  const result = await pool.query<StaffDailyPayrollAccrualRow>(
+    `SELECT * FROM staff_daily_payroll_accruals
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY accrual_date DESC, created_at DESC, id ASC
+     LIMIT $${values.length - 1} OFFSET $${values.length}`,
+    values
+  );
+  return result.rows;
+}
+
+export async function reverseDailyAccrual(
+  client: PoolClient,
+  id: string,
+  organization_id: string,
+  correction_note: string,
+  now_utc: string
+): Promise<StaffDailyPayrollAccrualRow | null> {
+  const result = await client.query<StaffDailyPayrollAccrualRow>(
+    `UPDATE staff_daily_payroll_accruals
+     SET status = 'REVERSED',
+         correction_note = $3,
+         updated_at = $4
+     WHERE id = $1
+       AND organization_id = $2
+       AND status = 'ACCRUED'
+     RETURNING *`,
+    [id, organization_id, correction_note, now_utc]
+  );
+  return result.rows[0] ?? null;
 }

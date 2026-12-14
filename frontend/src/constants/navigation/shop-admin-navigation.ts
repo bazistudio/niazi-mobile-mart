@@ -18,6 +18,7 @@ import {
   Building2,
   Smartphone,
   PackageCheck,
+  UserCheck,
 } from 'lucide-react';
 import { NavigationGroup } from '../../types/navigation';
 import { PERMISSIONS } from '../permissions';
@@ -65,6 +66,7 @@ export const shopAdminNavigation: NavigationGroup[] = [
     label: 'Reports',
     items: [
       { name: 'History', href: '/dashboard/shop-admin/history', icon: History, permission: PERMISSIONS.SALES_VIEW },
+      { name: 'HR & Reports', href: '/dashboard/shop-admin/hr-reports', icon: UserCheck },
     ],
   },
   {
