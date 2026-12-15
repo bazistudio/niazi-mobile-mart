@@ -1,25 +1,26 @@
 import React, { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate, useLocation } from 'react-router-dom';
-import { Users, BookOpen, BarChart3 } from 'lucide-react';
+import { Users, BookOpen, BarChart3, ClipboardList } from 'lucide-react';
 import { CustomersTab } from './CustomersTab';
 import { CreditLedgerTab } from './CreditLedgerTab';
 import { AnalyticsTab } from './AnalyticsTab';
+import { RecoveryListTab } from './RecoveryListTab';
 
 export const CustomersModuleShell = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
   const pathname = location.pathname;
-  const [activeTab, setActiveTab] = useState<'customers' | 'ledger' | 'analytics'>('customers');
+  const [activeTab, setActiveTab] = useState<'customers' | 'ledger' | 'analytics' | 'recovery'>('customers');
 
   useEffect(() => {
     const tab = searchParams.get('tab');
-    if (tab === 'ledger' || tab === 'analytics' || tab === 'customers') {
-      setActiveTab(tab as any);
+    if (tab === 'ledger' || tab === 'analytics' || tab === 'customers' || tab === 'recovery') {
+      setActiveTab(tab);
     }
   }, [searchParams]);
 
-  const handleTabChange = (tab: 'customers' | 'ledger' | 'analytics') => {
+  const handleTabChange = (tab: 'customers' | 'ledger' | 'analytics' | 'recovery') => {
     setActiveTab(tab);
     setSearchParams({ tab });
   };
@@ -66,6 +67,17 @@ export const CustomersModuleShell = () => {
             <BarChart3 className="w-4 h-4" />
             Analytics
           </button>
+          <button
+            onClick={() => handleTabChange('recovery')}
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all ${
+              activeTab === 'recovery'
+                ? 'bg-white dark:bg-gray-700 text-[#006970] dark:text-[#00B4BB] shadow-sm'
+                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/50'
+            }`}
+          >
+            <ClipboardList className="w-4 h-4" />
+            Recovery List
+          </button>
         </div>
       </div>
 
@@ -74,6 +86,7 @@ export const CustomersModuleShell = () => {
         {activeTab === 'customers' && <CustomersTab />}
         {activeTab === 'ledger' && <CreditLedgerTab />}
         {activeTab === 'analytics' && <AnalyticsTab />}
+        {activeTab === 'recovery' && <RecoveryListTab />}
       </div>
     </div>
   );

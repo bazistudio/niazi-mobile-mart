@@ -260,4 +260,29 @@ export const customerApi = {
       throw new Error(err?.toString() || 'Failed to get customer detail');
     }
   },
+
+  getRecoveryList: async (): Promise<DBCustomer[]> => {
+    const rows = await tauriClient.customerRecoveryList();
+    return rows.map((r) => ({
+      id: r.id,
+      _id: r.id,
+      accountCode: r.customer_code,
+      name: r.name,
+      mobile: r.phone,
+      phone: r.phone,
+      address: r.address ?? undefined,
+      currentBalance: r.outstanding_balance,
+      creditLimit: 0,
+      is_active: r.is_active ?? true,
+      createdAt: new Date(r.marked_at).getTime(),
+    } as DBCustomer));
+  },
+
+  markForRecovery: async (customerId: string) => {
+    return await tauriClient.customerRecoveryMark(customerId);
+  },
+
+  unmarkFromRecovery: async (customerId: string) => {
+    return await tauriClient.customerRecoveryUnmark(customerId);
+  },
 };

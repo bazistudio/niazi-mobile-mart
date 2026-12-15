@@ -1661,3 +1661,197 @@ export async function setCustomerOpeningBalance(
     client.release(rollbackErr);
   }
 }
+
+// ─── Persistent Organization-Wide Customer Recovery List (Migration 069) ─────
+
+export interface RecoveryListCustomerDto {
+  id: string;
+  customer_code: string;
+  name: string;
+  phone: string;
+  address: string | null;
+  outstanding_balance: number;
+  is_active: boolean;
+  membership_id: string;
+  marked_by_user_id: string;
+  marked_at: string;
+}
+
+/**
+ * Pure read-only retrieval of active organization-wide recovery list members
+ * whose authoritative ledger balance is strictly > 0 (includes Active & Blocked).
+ */
+export async function listRecoveryCustomers(pool: Pool): Promise<RecoveryListCustomerDto[]> {
+  try {
+    const result = await pool.query(
+      `SELECT
+         c.id,
+         c.customer_code,
+         c.name,
+         c.phone,
+         c.address,
+         c.is_active,
+         m.id AS membership_id,
+         m.marked_by_user_id,
+         m.marked_at,
+         COALESCE(SUM(l.debit) - SUM(l.credit), 0)::BIGINT AS outstanding_balance
+       FROM public.customer_recovery_memberships m
+       INNER JOIN public.customers c ON c.id = m.customer_id
+       LEFT JOIN public.customer_ledger_entries l ON l.customer_id = c.id
+       WHERE m.is_active = TRUE
+       GROUP BY c.id, c.customer_code, c.name, c.phone, c.address, c.is_active,
+                m.id, m.marked_by_user_id, m.marked_at
+       HAVING COALESCE(SUM(l.debit) - SUM(l.credit), 0) > 0
+       ORDER BY COALESCE(SUM(l.debit) - SUM(l.credit), 0) DESC, c.name ASC`
+    );
+
+    return result.rows.map((row) => ({
+      id: row['id'] as string,
+      customer_code: row['customer_code'] as string,
+      name: row['name'] as string,
+      phone: row['phone'] as string,
+      address: (row['address'] as string | null) ?? null,
+      outstanding_balance: Number(row['outstanding_balance'] ?? 0),
+      is_active: row['is_active'] === true || row['is_active'] === 1,
+      membership_id: row['membership_id'] as string,
+      marked_by_user_id: row['marked_by_user_id'] as string,
+      marked_at: row['marked_at'] instanceof Date
+        ? row['marked_at'].toISOString()
+        : String(row['marked_at']),
+    }));
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CustomerRepoError(`Failed to list recovery customers: ${msg}`, 500);
+  }
+}
+
+/**
+ * Persistently marks a customer for the organization-wide Recovery List.
+ * Acquires the shared transaction-scoped advisory lock BEFORE reading
+ * authoritative balance so concurrent balance-clearing payments serialize cleanly.
+ */
+export async function markCustomerForRecovery(
+  pool: Pool,
+  customerId: string,
+  markedByUserId: string
+): Promise<{ customer_id: string; is_active: boolean; already_marked: boolean; outstanding_balance: number }> {
+  const client = await pool.connect();
+  let rollbackErr: Error | undefined;
+  try {
+    await client.query('BEGIN');
+
+    // Acquire shared advisory lock FIRST (matches trigger in migration 069)
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('nmm_recovery'), hashtext($1))`,
+      [customerId]
+    );
+
+    // Verify customer exists
+    const custRes = await client.query(
+      `SELECT id FROM public.customers WHERE id = $1`,
+      [customerId]
+    );
+    if (custRes.rows.length === 0) {
+      throw new CustomerRepoError(`Customer '${customerId}' not found`, 404);
+    }
+
+    // Fresh authoritative balance read after lock acquisition
+    const balRes = await client.query(
+      `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance
+       FROM public.customer_ledger_entries
+       WHERE customer_id = $1`,
+      [customerId]
+    );
+    const balance = Number(balRes.rows[0]?.['balance'] ?? 0);
+    if (balance <= 0) {
+      throw new CustomerRepoError(
+        'Cannot mark customer for recovery when outstanding balance is zero or negative',
+        400
+      );
+    }
+
+    // Idempotent insert guarded by uq_customer_recovery_active partial unique index
+    const insertRes = await client.query(
+      `INSERT INTO public.customer_recovery_memberships (
+         customer_id, is_active, marked_by_user_id, marked_at, created_at, updated_at
+       ) VALUES ($1, TRUE, $2, NOW(), NOW(), NOW())
+       ON CONFLICT (customer_id) WHERE is_active = TRUE DO NOTHING
+       RETURNING id`,
+      [customerId, markedByUserId]
+    );
+
+    await client.query('COMMIT');
+
+    return {
+      customer_id: customerId,
+      is_active: true,
+      already_marked: insertRes.rows.length === 0,
+      outstanding_balance: balance,
+    };
+  } catch (err: unknown) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
+    if (err instanceof CustomerRepoError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CustomerRepoError(`Failed to mark customer for recovery: ${msg}`, 500);
+  } finally {
+    client.release(rollbackErr);
+  }
+}
+
+/**
+ * Explicitly unmarks a customer from the Recovery List (unmark_reason = 'MANUAL').
+ * Preserves historical membership rows; acquires the same advisory lock.
+ */
+export async function unmarkCustomerForRecovery(
+  pool: Pool,
+  customerId: string,
+  unmarkedByUserId: string
+): Promise<{ customer_id: string; is_active: boolean; unmarked: boolean }> {
+  const client = await pool.connect();
+  let rollbackErr: Error | undefined;
+  try {
+    await client.query('BEGIN');
+
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('nmm_recovery'), hashtext($1))`,
+      [customerId]
+    );
+
+    const updRes = await client.query(
+      `UPDATE public.customer_recovery_memberships
+       SET
+         is_active = FALSE,
+         unmarked_by_user_id = $2,
+         unmarked_at = NOW(),
+         unmark_reason = 'MANUAL',
+         updated_at = NOW()
+       WHERE customer_id = $1
+         AND is_active = TRUE
+       RETURNING id`,
+      [customerId, unmarkedByUserId]
+    );
+
+    await client.query('COMMIT');
+
+    return {
+      customer_id: customerId,
+      is_active: false,
+      unmarked: updRes.rows.length > 0,
+    };
+  } catch (err: unknown) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
+    if (err instanceof CustomerRepoError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CustomerRepoError(`Failed to unmark customer from recovery: ${msg}`, 500);
+  } finally {
+    client.release(rollbackErr);
+  }
+}

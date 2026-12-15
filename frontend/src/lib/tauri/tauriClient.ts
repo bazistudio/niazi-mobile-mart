@@ -1286,6 +1286,56 @@ export const tauriClient = {
     throw new Error('API endpoint required');
   },
 
+  async customerRecoveryList(): Promise<Array<{
+    id: string;
+    customer_code: string;
+    name: string;
+    phone: string;
+    address: string | null;
+    outstanding_balance: number;
+    is_active: boolean;
+    membership_id: string;
+    marked_by_user_id: string;
+    marked_at: string;
+  }>> {
+    if (getApiBaseUrl()) {
+      const res = await httpFetch<{ success: boolean; data: any[] }>('/api/customers/recovery-list');
+      return Array.isArray(res) ? res : (res?.data ?? []);
+    }
+    throw new Error('API endpoint required');
+  },
+
+  async customerRecoveryMark(customerId: string): Promise<{
+    customer_id: string;
+    is_active: boolean;
+    already_marked: boolean;
+    outstanding_balance: number;
+  }> {
+    if (getApiBaseUrl()) {
+      const res = await httpFetch<{ success: boolean; data: any }>(
+        `/api/customers/recovery-list/${encodeURIComponent(customerId)}`,
+        { method: 'POST' }
+      );
+      return res?.data ?? res;
+    }
+    throw new Error('API endpoint required');
+  },
+
+  async customerRecoveryUnmark(customerId: string): Promise<{
+    customer_id: string;
+    is_active: boolean;
+    unmarked: boolean;
+  }> {
+    if (getApiBaseUrl()) {
+      const res = await httpFetch<{ success: boolean; data: any }>(
+        `/api/customers/recovery-list/${encodeURIComponent(customerId)}`,
+        { method: 'DELETE' }
+      );
+      return res?.data ?? res;
+    }
+    throw new Error('API endpoint required');
+  },
+
   async customerSearch(
     query: string,
     options?: { includeInactive?: boolean }

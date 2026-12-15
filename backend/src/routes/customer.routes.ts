@@ -47,6 +47,9 @@ import {
   RecordCustomerPaymentDto,
   setCustomerOpeningBalance,
   SetOpeningBalanceDto,
+  listRecoveryCustomers,
+  markCustomerForRecovery,
+  unmarkCustomerForRecovery,
 } from '../repositories/customer.repo';
 
 // ─── Error Response Helper ────────────────────────────────────────────────────
@@ -208,6 +211,102 @@ export function createCustomerRouter(pool: Pool): Router {
 
   // Apply authentication + active-account middleware to all customer routes
   router.use(buildAuthMiddleware(pool));
+
+  // Canonical roles authorized for organization-wide Customer Recovery List
+  const RECOVERY_ALLOWED_ROLES = new Set<string>([
+    'ADMIN',
+    'SHOP_ADMIN',
+    'MANAGER',
+    'CASHIER',
+    'SALESMAN',
+    'Admin',
+    'ShopAdmin',
+    'Cashier',
+    'Salesman',
+  ]);
+
+  function requireRecoveryAccess(identity: RequestIdentity, res: Response): boolean {
+    const denied = authorizePermission(identity, 'customers', null);
+    if (denied) {
+      res.status(403).json({ error: 'FORBIDDEN', message: denied });
+      return false;
+    }
+    if (!RECOVERY_ALLOWED_ROLES.has(identity.role)) {
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'Your role is not authorized to access the Customer Recovery List',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  // ── GET /api/customers/recovery-list (BEFORE /:id) ─────────────────────────
+  // Pure read-only: returns active recovery members with authoritative balance > 0.
+  router.get('/recovery-list', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!requireRecoveryAccess(identity, res)) return;
+
+    try {
+      const data = await listRecoveryCustomers(pool);
+      res.status(200).json({ success: true, data });
+    } catch (err: unknown) {
+      if (err instanceof CustomerRepoError) {
+        res.status(err.statusCode).json({ error: 'RECOVERY_ERROR', message: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: 'SERVER_ERROR', message: msg });
+    }
+  });
+
+  // ── POST /api/customers/recovery-list/:customerId ──────────────────────────
+  router.post('/recovery-list/:customerId', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!requireRecoveryAccess(identity, res)) return;
+
+    const customerId = String(req.params['customerId'] ?? '').trim();
+    if (!customerId) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'customerId is required' });
+      return;
+    }
+
+    try {
+      const result = await markCustomerForRecovery(pool, customerId, identity.user_id);
+      res.status(200).json({ success: true, data: result });
+    } catch (err: unknown) {
+      if (err instanceof CustomerRepoError) {
+        res.status(err.statusCode).json({ error: 'RECOVERY_ERROR', message: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: 'SERVER_ERROR', message: msg });
+    }
+  });
+
+  // ── DELETE /api/customers/recovery-list/:customerId ────────────────────────
+  router.delete('/recovery-list/:customerId', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!requireRecoveryAccess(identity, res)) return;
+
+    const customerId = String(req.params['customerId'] ?? '').trim();
+    if (!customerId) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'customerId is required' });
+      return;
+    }
+
+    try {
+      const result = await unmarkCustomerForRecovery(pool, customerId, identity.user_id);
+      res.status(200).json({ success: true, data: result });
+    } catch (err: unknown) {
+      if (err instanceof CustomerRepoError) {
+        res.status(err.statusCode).json({ error: 'RECOVERY_ERROR', message: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: 'SERVER_ERROR', message: msg });
+    }
+  });
 
   // ── GET /api/customers ─────────────────────────────────────────────────────
   // Mirrors list_customers_handler in server.rs.
