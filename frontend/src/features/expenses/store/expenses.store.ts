@@ -33,7 +33,7 @@ interface ExpensesState {
   setFilters: (filters: Partial<ExpenseFilterState>) => void;
   fetchCategories: () => Promise<void>;
   fetchExpenses: () => Promise<void>;
-  addExpense: (dto: CreateExpenseDto) => Promise<void>;
+  addExpense: (dto: CreateExpenseDto) => Promise<Expense>;
   cancelExpense: (id: string, reason?: string) => Promise<void>;
   updateExpense: (id: string, dto: import('@/lib/tauri/tauriClient').UpdateExpenseDto) => Promise<void>;
 }
@@ -95,11 +95,12 @@ export const useExpensesStore = create<ExpensesState>((set, get) => ({
   addExpense: async (dto) => {
     try {
       set({ isAdding: true, error: null });
-      await expensesApi.createExpense(dto);
+      const created = await expensesApi.createExpense(dto);
       await get().fetchExpenses();
       // DEFECT-03 FIX: increment mutationRevision so stats cards re-fetch
       set((s) => ({ isAdding: false, mutationRevision: s.mutationRevision + 1 }));
       toast.success('Expense recorded successfully');
+      return created;
     } catch (error: any) {
       const errorMsg = error?.message || 'Failed to record expense';
       set({ error: errorMsg, isAdding: false });
