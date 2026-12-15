@@ -74,18 +74,20 @@ export const Topbar = () => {
   });
 
   return (
-    <header className="sticky top-0 z-30 flex h-12 flex-shrink-0 bg-surface/95 backdrop-blur-md border-b border-border transition-colors duration-fast">
-      <div className="flex flex-1 items-center justify-between px-4 lg:px-6 gap-3 min-w-0">
+    <header className="sticky top-0 z-30 flex min-h-12 h-auto lg:h-12 flex-shrink-0 bg-surface/95 backdrop-blur-md border-b border-border transition-colors duration-fast">
+      <div className="flex flex-1 flex-wrap lg:flex-nowrap items-center justify-between pl-14 pr-3 py-1.5 lg:py-0 lg:px-6 gap-2 lg:gap-3 min-w-0">
         {/* Left: Search + ShopSwitcher */}
-        <div className="flex flex-1 min-w-0 max-w-2xl items-center gap-3">
-          <SearchInput placeholder="Search products, customers, invoices…" />
-          <div className="block">
+        <div className="flex flex-1 min-w-0 w-full sm:w-auto max-w-2xl items-center gap-2 lg:gap-3">
+          <div className="flex-1 min-w-0">
+            <SearchInput placeholder="Search products, customers, invoices…" />
+          </div>
+          <div className="shrink-0">
             <ShopSwitcher />
           </div>
         </div>
 
         {/* Right: Action cluster */}
-        <div className="flex flex-shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap lg:flex-nowrap flex-shrink-0 items-center gap-1.5">
           {/* New Sale CTA */}
           <Link
             to="/dashboard/shop-admin/pos"

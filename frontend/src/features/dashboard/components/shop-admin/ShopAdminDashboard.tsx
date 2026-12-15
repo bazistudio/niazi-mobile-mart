@@ -3,6 +3,7 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useSearchParams, useNavigate, useLocation } from 'react-router-dom';
 import { Receipt } from 'lucide-react';
+import { NmmButton } from '@/components/nmm-ui';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { DailySalesModal } from './DailySalesModal';
@@ -97,14 +98,14 @@ export const ShopAdminDashboard = () => {
         onNavigate={(href) => navigate(href)}
         extraAction={
           cc.perms.canViewSales ? (
-            <button
-              type="button"
+            <NmmButton
+              variant="outline"
+              size="sm"
               onClick={() => setIsDailySalesModalOpen(true)}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border bg-surface text-xs font-semibold text-text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+              leadingIcon={<Receipt className="w-3.5 h-3.5 text-primary" />}
             >
-              <Receipt className="w-3.5 h-3.5 text-primary" />
-              <span>Daily Invoices</span>
-            </button>
+              Daily Invoices
+            </NmmButton>
           ) : undefined
         }
       />
