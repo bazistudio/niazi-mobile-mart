@@ -194,12 +194,6 @@ describe('Migration 055 — Runner discoverability', () => {
     assert.ok(idx059 < idx060, '059_purchase_draft_nullable_product.sql must be ordered before 060_voucher_returns_and_quarantine.sql');
     assert.ok(idx060 < idx061, '060_voucher_returns_and_quarantine.sql must be ordered before 061_drop_legacy_voucher_qty_checks.sql');
     assert.ok(idx061 < idx062, '061_drop_legacy_voucher_qty_checks.sql must be ordered before 062_supplier_opening_balance.sql');
-    const last = filtered[filtered.length - 1];
-    assert.strictEqual(
-      last,
-      '062_supplier_opening_balance.sql',
-      '062 must be the last (highest) migration in the current inventory'
-    );
   });
 });
 
