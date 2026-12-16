@@ -104,6 +104,36 @@ export function createSaleRouter(pool: Pool): Router {
     }
   });
 
+  // ── POST /api/sales/accessories ──────────────────────────────────────────
+  // Server-enforced Accessories POS checkout (requiredDomain: 'accessories').
+  // Reuses the shared completeSale transaction, pricing floor, stock lock, and ledger engine.
+  router.post('/accessories', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+
+    const denied = authorizePermission(identity, 'pos', 'pos:sale');
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+
+    try {
+      const dto = req.body as CompleteSaleDto;
+      const callerIsOrgAdmin = isOrgAdmin(identity);
+
+      if (dto.branch_id && !canAccessBranch(identity, dto.branch_id)) {
+        res.status(403).json({ error: 'Access denied: You do not have permission to sell on behalf of another branch' });
+        return;
+      }
+
+      const result = await completeSale(pool, dto, identity.user_id, identity.branch_id, callerIsOrgAdmin, {
+        requiredDomain: 'accessories',
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
   // ── POST /api/sales/exchange ─────────────────────────────────────────────
   router.post('/exchange', async (req: Request, res: Response): Promise<void> => {
     const identity = req.identity as RequestIdentity;
@@ -156,6 +186,12 @@ export function createSaleRouter(pool: Pool): Router {
         effectiveBranchId = identity.branch_id;
       }
 
+      const rawDomain = (req.query['domain'] as string | undefined)?.trim().toLowerCase();
+      if (rawDomain && rawDomain !== 'accessories') {
+        res.status(400).json({ error: `Unsupported domain filter '${rawDomain}'. Supported value: 'accessories'.` });
+        return;
+      }
+
       const filter: SaleFilterDto = {
         customer_id: (req.query['customer_id'] as string) || null,
         branch_id: effectiveBranchId,
@@ -165,6 +201,7 @@ export function createSaleRouter(pool: Pool): Router {
         end_date: (req.query['end_date'] as string) || null,
         limit: req.query['limit'] ? parseInt(req.query['limit'] as string, 10) : 50,
         offset: req.query['offset'] ? parseInt(req.query['offset'] as string, 10) : null,
+        domain: rawDomain === 'accessories' ? 'accessories' : null,
       };
 
       const sales = await listSales(pool, filter);

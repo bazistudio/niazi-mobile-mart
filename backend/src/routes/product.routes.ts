@@ -22,11 +22,20 @@ import { AuthRepo } from '../repositories/auth.repo';
 import { verifyArgon2 } from '../services/argon2.service';
 import { writeChangeLogEntry } from '../repositories/change_log.repo';
 import {
+  listAccessoryCategories,
+  createAccessoryCategory,
+  updateAccessoryCategory,
+  validateAccessoryCategoryAssignment,
+  AccessoriesRepoError,
+} from '../repositories/accessories.repo';
+import {
   createProduct,
   createProductWithInitialStock,
   listProducts,
   getProductById,
   updateProduct,
+  setProductAccessoryCategory,
+  getProductTypeCodeByTypeId,
   deactivateProduct,
   RepoError,
   ProductListFilter,
@@ -59,6 +68,10 @@ export function sendError(_req: Request, res: Response, err: unknown): void {
     return;
   }
   if (err instanceof RepoError) {
+    res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+  if (err instanceof AccessoriesRepoError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
@@ -152,6 +165,10 @@ export function createProductRouter(pool: Pool): Router {
         branchId = (req.query['branch_id'] as string) || (req.query['branchId'] as string) || null;
       }
 
+      const rawDomain = (req.query['domain'] as string | undefined)?.toLowerCase();
+      const domain: 'accessories' | 'products' | null =
+        rawDomain === 'accessories' ? 'accessories' : rawDomain === 'products' ? 'products' : null;
+
       const filter: ProductListFilter = {
         search: (req.query['search'] as string) || null,
         category_id: (req.query['category_id'] as string) || null,
@@ -164,6 +181,8 @@ export function createProductRouter(pool: Pool): Router {
             ? req.query['is_active'] === 'true' || req.query['is_active'] === '1'
             : null,
         branch_id: branchId,
+        domain,
+        accessory_category_id: (req.query['accessory_category_id'] as string) || null,
       };
 
       const products = await listProducts(pool, filter);
@@ -171,6 +190,78 @@ export function createProductRouter(pool: Pool): Router {
       const sanitizedProducts = callerCanViewCost ? products : products.map(p => sanitizeProductCost(p, false));
       res.status(200).json(sanitizedProducts);
     } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── Accessories Subcategories CRUD (Organization-Scoped) ─────────────────
+  router.get('/accessory-categories', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const denied = authorizePermission(identity, 'products', null);
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+    if (!identity.organization_id) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+    try {
+      const includeInactive = req.query['include_inactive'] === 'true';
+      const categories = await listAccessoryCategories(pool, identity.organization_id, includeInactive);
+      res.status(200).json(categories);
+    } catch (err) {
+      if (err instanceof AccessoriesRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      sendError(req, res, err);
+    }
+  });
+
+  router.post('/accessory-categories', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Admin privileges required to manage accessory categories' });
+      return;
+    }
+    if (!identity.organization_id) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+    try {
+      const created = await createAccessoryCategory(pool, identity.organization_id, String(req.body?.name ?? ''));
+      res.status(201).json(created);
+    } catch (err) {
+      if (err instanceof AccessoriesRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      sendError(req, res, err);
+    }
+  });
+
+  router.put('/accessory-categories/:catId', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Admin privileges required to manage accessory categories' });
+      return;
+    }
+    if (!identity.organization_id) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+    try {
+      const updated = await updateAccessoryCategory(pool, identity.organization_id, String(req.params.catId), {
+        name: req.body?.name !== undefined ? String(req.body.name) : undefined,
+        is_active: req.body?.is_active !== undefined ? Boolean(req.body.is_active) : undefined,
+      });
+      res.status(200).json(updated);
+    } catch (err) {
+      if (err instanceof AccessoriesRepoError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       sendError(req, res, err);
     }
   });
@@ -237,6 +328,20 @@ export function createProductRouter(pool: Pool): Router {
         return;
       }
 
+      // GAP-3D-01: Validate Accessories subcategory assignment before persisting
+      if (dto.accessory_category_id !== undefined && dto.accessory_category_id !== null) {
+        if (!identity.organization_id) {
+          res.status(403).json({ error: 'Access denied: Missing organization scope' });
+          return;
+        }
+        const productTypeCode = await getProductTypeCodeByTypeId(pool, dto.category_id);
+        await validateAccessoryCategoryAssignment(pool, {
+          productTypeCode,
+          accessoryCategoryId: dto.accessory_category_id,
+          organizationId: identity.organization_id,
+        });
+      }
+
       const id = uuidv4();
       const initialQty = Number(
         dto.initial_quantity ??
@@ -301,6 +406,11 @@ export function createProductRouter(pool: Pool): Router {
         product = await createProduct(pool, id, dtoWithBranch);
       }
 
+      if (dto.accessory_category_id !== undefined) {
+        await setProductAccessoryCategory(pool, (product as any).id ?? id, dto.accessory_category_id ?? null);
+        (product as any).accessory_category_id = dto.accessory_category_id ?? null;
+      }
+
       res.status(201).json(product);
       // Write change_log + pg_notify (best-effort, after commit)
       setImmediate(() => {
@@ -345,9 +455,46 @@ export function createProductRouter(pool: Pool): Router {
     try {
       const id = req.params['id'] as string;
       const dto = req.body as UpdateProductDto;
+
+      // GAP-3D-01 & FIX-B-02: Resolve authoritative resulting product type before persisting
+      let effectiveTypeCode: string | null = null;
+      const needsTypeCheck = dto.accessory_category_id !== undefined || dto.category_id !== undefined;
+      if (needsTypeCheck) {
+        const existingProd = await getProductById(pool, id);
+        if (!existingProd) {
+          res.status(404).json({ error: 'Product not found' });
+          return;
+        }
+        const effectiveTypeId = dto.category_id ?? existingProd.category_id;
+        effectiveTypeCode = (await getProductTypeCodeByTypeId(pool, effectiveTypeId))?.toUpperCase() ?? null;
+
+        if (dto.accessory_category_id !== undefined && dto.accessory_category_id !== null) {
+          if (!identity.organization_id) {
+            res.status(403).json({ error: 'Access denied: Missing organization scope' });
+            return;
+          }
+          await validateAccessoryCategoryAssignment(pool, {
+            productTypeCode: effectiveTypeCode,
+            accessoryCategoryId: dto.accessory_category_id,
+            organizationId: identity.organization_id,
+          });
+        }
+      }
+
+      const shouldUpdateAccCat =
+        (needsTypeCheck && effectiveTypeCode !== 'ACC') || dto.accessory_category_id !== undefined;
+      const resolvedAccCatId =
+        needsTypeCheck && effectiveTypeCode !== 'ACC' ? null : (dto.accessory_category_id ?? null);
+
       const product = await updateProduct(pool, id, dto, {
         clearPendingReview: isOrgAdmin(identity),
+        updateAccessoryCategory: shouldUpdateAccCat,
+        accessoryCategoryId: resolvedAccCatId,
       });
+
+      if (shouldUpdateAccCat) {
+        (product as any).accessory_category_id = resolvedAccCatId;
+      }
       res.status(200).json(product);
       // Write change_log + pg_notify (best-effort, after commit)
       setImmediate(() => {

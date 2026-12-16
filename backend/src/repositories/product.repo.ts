@@ -70,6 +70,7 @@ export interface CreateProductDto {
   sku: string;
   barcode?: string | null;
   category_id: string;
+  accessory_category_id?: string | null;
   brand_id?: string | null;
   company_id?: string | null;
   quality_id?: string | null;
@@ -90,6 +91,7 @@ export interface UpdateProductDto {
   sku?: string | null;
   barcode?: string | null;
   category_id?: string | null;
+  accessory_category_id?: string | null;
   brand_id?: string | null;
   company_id?: string | null;
   quality_id?: string | null;
@@ -113,6 +115,8 @@ export interface ProductListFilter {
   color_id?: string | null;
   is_active?: boolean | null;
   branch_id?: string | null;
+  domain?: 'accessories' | 'products' | null;
+  accessory_category_id?: string | null;
 }
 
 // --- Repository Errors ---
@@ -823,6 +827,18 @@ export async function listProducts(pool: Pool, filter: ProductListFilter): Promi
     idx++;
   }
 
+  if (filter.domain === 'accessories') {
+    conditions.push(`UPPER(COALESCE(c.code, '')) = 'ACC'`);
+  } else if (filter.domain === 'products') {
+    conditions.push(`UPPER(COALESCE(c.code, '')) <> 'ACC'`);
+  }
+
+  if (filter.accessory_category_id != null) {
+    conditions.push(`p.accessory_category_id = $${idx}`);
+    params.push(filter.accessory_category_id);
+    idx++;
+  }
+
   if (filter.color_id != null) {
     conditions.push(`p.color_id = $${idx}`);
     params.push(filter.color_id);
@@ -1022,7 +1038,11 @@ export async function updateProduct(
   pool: Pool,
   id: string,
   dto: UpdateProductDto,
-  opts?: { clearPendingReview?: boolean }
+  opts?: {
+    clearPendingReview?: boolean;
+    updateAccessoryCategory?: boolean;
+    accessoryCategoryId?: string | null;
+  }
 ): Promise<Product> {
   const caps = await getSchemaCaps(pool);
   const selectCols = getSelectCols(caps);
@@ -1156,6 +1176,7 @@ export async function updateProduct(
          description = $15,
          is_active = $16,
          pending_admin_review = CASE WHEN $18::boolean THEN FALSE ELSE pending_admin_review END,
+         accessory_category_id = CASE WHEN $20::boolean THEN $21 ELSE accessory_category_id END,
          updated_at = $17
        WHERE id = $19
        RETURNING ${selectCols}`,
@@ -1179,6 +1200,8 @@ export async function updateProduct(
         now,
         Boolean(opts?.clearPendingReview),
         id,
+        Boolean(opts?.updateAccessoryCategory),
+        opts?.accessoryCategoryId ?? null,
       ]
     );
 
@@ -1227,6 +1250,30 @@ export async function updateProduct(
  * Mirrors deactivate_product() in postgres_product_repo.rs.
  * Returns 404 if product does not exist (rows_affected == 0).
  */
+export async function setProductAccessoryCategory(
+  pool: Pool,
+  productId: string,
+  accessoryCategoryId: string | null
+): Promise<void> {
+  await pool.query(
+    `UPDATE products SET accessory_category_id = $1, updated_at = $2 WHERE id = $3`,
+    [accessoryCategoryId, new Date().toISOString(), productId]
+  );
+}
+
+export async function getProductTypeCodeByTypeId(
+  pool: Pool,
+  typeId: string | null | undefined
+): Promise<string | null> {
+  if (!typeId) return null;
+  const caps = await getSchemaCaps(pool);
+  const res = await pool.query<{ code: string | null }>(
+    `SELECT code FROM ${caps.catTable} WHERE id = $1 LIMIT 1`,
+    [typeId]
+  );
+  return res.rows[0]?.code ?? null;
+}
+
 export async function deactivateProduct(pool: Pool, id: string): Promise<void> {
   const caps = await getSchemaCaps(pool);
   const activeVal = caps.isActiveBool ? false : 0;

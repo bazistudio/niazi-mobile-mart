@@ -121,6 +121,7 @@ export interface SaleFilterDto {
   end_date?: string | null;
   limit?: number | null;
   offset?: number | null;
+  domain?: 'accessories' | null;
 }
 
 // ─── Error Class ──────────────────────────────────────────────────────────────
@@ -235,13 +236,18 @@ function mapSaleRow(row: Record<string, unknown>): Sale {
  * For non-admins this MUST be set and will override any client-supplied dto.branch_id.
  * For admins, dto.branch_id is accepted if present, otherwise identityBranchId is used.
  */
+export interface SaleDomainOptions {
+  requiredDomain?: 'accessories' | 'products';
+}
+
 export async function completeSaleTx(
   client: PoolClient,
   dto: CompleteSaleDto,
   userId: string | null,
   saleIdOverride?: string | null,
   identityBranchId?: string | null,
-  callerIsAdmin?: boolean
+  callerIsAdmin?: boolean,
+  options?: SaleDomainOptions
 ): Promise<SaleResultDto> {
   // Step 1: Empty cart check
   if (!dto.items || dto.items.length === 0) {
@@ -352,6 +358,9 @@ export async function completeSaleTx(
     quantity: number;
     discount: number;
     line_total: number;
+    product_type_code_snapshot: string | null;
+    accessory_category_id_snapshot: string | null;
+    accessory_category_name_snapshot: string | null;
   }
 
   const preparedLines: PreparedLine[] = [];
@@ -362,7 +371,14 @@ export async function completeSaleTx(
     }
 
     const prodRow = await client.query(
-      'SELECT id, name, sku, purchase_price, average_cost, sale_price, is_active FROM products WHERE id = $1',
+      `SELECT p.id, p.name, p.sku, p.purchase_price, p.average_cost, p.sale_price, p.is_active,
+              UPPER(COALESCE(pt.code, '')) AS product_type_code,
+              p.accessory_category_id,
+              ac.name AS accessory_category_name
+       FROM products p
+       LEFT JOIN product_types pt ON pt.id = p.type_id
+       LEFT JOIN accessory_categories ac ON ac.id = p.accessory_category_id
+       WHERE p.id = $1`,
       [item.product_id]
     );
 
@@ -378,6 +394,25 @@ export async function completeSaleTx(
         400
       );
     }
+
+    const productTypeCode = String(prod['product_type_code'] || '').toUpperCase() || null;
+    if (options?.requiredDomain === 'accessories' && productTypeCode !== 'ACC') {
+      throw new SaleRepoError(
+        `Product '${prod['name']}' is not an Accessories (ACC) product and cannot be sold in Accessories POS.`,
+        400
+      );
+    }
+    if (options?.requiredDomain === 'products' && productTypeCode === 'ACC') {
+      throw new SaleRepoError(
+        `Product '${prod['name']}' is an Accessories (ACC) product and must be sold in Accessories POS.`,
+        400
+      );
+    }
+    const accCatId = (prod['accessory_category_id'] as string | null) ?? null;
+    const accCatName =
+      productTypeCode === 'ACC'
+        ? ((prod['accessory_category_name'] as string | null) || 'Uncategorized')
+        : null;
 
     const salePrice = Number(prod['sale_price'] ?? 0);
     const purchasePrice = Number(prod['purchase_price'] ?? 0);
@@ -436,6 +471,9 @@ export async function completeSaleTx(
       quantity: item.quantity,
       discount: lineDisc,
       line_total: lineTotal,
+      product_type_code_snapshot: productTypeCode,
+      accessory_category_id_snapshot: accCatId,
+      accessory_category_name_snapshot: accCatName,
     });
   }
 
@@ -925,10 +963,12 @@ export async function completeSaleTx(
     await client.query(
       `INSERT INTO sale_lines (
          id, sale_id, product_id, product_name_snapshot, sku_snapshot,
-         unit_price, cost_price_snapshot, quantity, discount, line_total, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+         unit_price, cost_price_snapshot, quantity, discount, line_total, created_at,
+         product_type_code_snapshot, accessory_category_id_snapshot, accessory_category_name_snapshot
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
       [lineId, saleId, line.product_id, line.product_name, line.sku,
-       line.unit_price, line.cost_price, line.quantity, line.discount, line.line_total, now]
+       line.unit_price, line.cost_price, line.quantity, line.discount, line.line_total, now,
+       line.product_type_code_snapshot, line.accessory_category_id_snapshot, line.accessory_category_name_snapshot]
     );
 
     // P1 fix: Use atomic relative UPDATE (quantity = quantity - $1) instead of read-then-write.
@@ -1210,7 +1250,8 @@ export async function completeSale(
   dto: CompleteSaleDto,
   userId: string | null,
   identityBranchId?: string | null,
-  callerIsAdmin?: boolean
+  callerIsAdmin?: boolean,
+  options?: SaleDomainOptions
 ): Promise<SaleResultDto> {
   const rawIdempotencyKey = dto.idempotency_key?.trim() ?? null;
 
@@ -1343,7 +1384,7 @@ export async function completeSale(
     }
 
     // Only the winning transaction executes completeSaleTx() — writes sale, decrements stock, etc.
-    result = await completeSaleTx(client, dto, userId, null, identityBranchId, callerIsAdmin);
+    result = await completeSaleTx(client, dto, userId, null, identityBranchId, callerIsAdmin, options);
 
     // Step 16: Durable change_log record + pg_notify atomic with sale transaction
     const targetBranchId = result.sale.branch_id;
@@ -1661,6 +1702,13 @@ export async function listSales(pool: Pool, filter?: SaleFilterDto | null): Prom
     const eDate = filter.end_date.length === 10 ? parseLocalDateEnd(filter.end_date) : filter.end_date;
     query += ` AND s.created_at <= $${paramIndex++}`;
     params.push(eDate);
+  }
+  if (filter?.domain === 'accessories') {
+    query += ` AND EXISTS (
+      SELECT 1 FROM sale_lines sl_dom
+      WHERE sl_dom.sale_id = s.id
+        AND sl_dom.product_type_code_snapshot = 'ACC'
+    )`;
   }
 
   query += ' ORDER BY s.created_at DESC, s.id DESC';
