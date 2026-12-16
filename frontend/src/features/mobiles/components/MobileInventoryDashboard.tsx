@@ -281,6 +281,7 @@ export const MobileInventoryDashboard: React.FC = () => {
       documentType: 'Generic',
       referenceId: `INV-PRINT-${Date.now()}`,
       title: `Mobile Inventory Audit (${filteredItems.length} Handsets)`,
+      paperSize: 'A4',
     });
   }, [filteredItems, activeShop, branchId, activeTab, ptaFilter, getDateRangeLabel, searchTerm, user, openPrintPreview]);
 
@@ -321,6 +322,7 @@ export const MobileInventoryDashboard: React.FC = () => {
       documentType: 'Generic',
       referenceId: profile.device.id,
       title: `Purchase Receipt — Sr No ${profile.paperwork?.voucher_no ?? profile.device.id.slice(0, 8)}`,
+      paperSize: 'A4',
     });
   }, [openPrintPreview]);
 

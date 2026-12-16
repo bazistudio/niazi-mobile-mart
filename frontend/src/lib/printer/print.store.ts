@@ -1,12 +1,15 @@
 import { create } from 'zustand';
 
 export type PrintDocumentType = 'SaleInvoice' | 'MobileSaleInvoice' | 'PurchaseInvoice' | 'ExpenseVoucher' | 'PaymentReceipt' | 'Generic';
+export type PrintPaperSize = 'A4' | '80mm' | '58mm';
 
 interface PrintPayload {
   html: string;
   documentType: PrintDocumentType;
   referenceId: string; // The ID of the order/expense/etc.
   title: string;
+  paperSize?: PrintPaperSize;
+  orientation?: 'portrait' | 'landscape';
 }
 
 interface PrintState {

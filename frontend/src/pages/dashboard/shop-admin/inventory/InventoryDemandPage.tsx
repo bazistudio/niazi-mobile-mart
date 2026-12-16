@@ -233,6 +233,7 @@ export function InventoryDemandPage() {
         documentType: 'PurchaseInvoice',
         referenceId: `demand_${Date.now()}`,
         title: `Supplier Demand Order (${reportItems.length} Products)`,
+        paperSize: 'A4',
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to generate Demand A4 print preview';
@@ -359,6 +360,7 @@ export function InventoryDemandPage() {
         documentType: 'PurchaseInvoice',
         referenceId: result.demand.id,
         title: `Demand Order ${result.demand.demand_number} — ${supplierLabel}`,
+        paperSize: 'A4',
       });
 
       toast.success(`Demand ${result.demand.demand_number} sent to ${supplierLabel}. Print/PDF ready.`);
@@ -409,6 +411,7 @@ export function InventoryDemandPage() {
       documentType: 'PurchaseInvoice',
       referenceId: demand.id,
       title: `Demand Order ${demand.demand_number}`,
+      paperSize: 'A4',
     });
   }, [currentUser, canViewCost]);
 

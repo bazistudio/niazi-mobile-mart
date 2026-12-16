@@ -325,6 +325,8 @@ export const MobileSaleHistoryDashboard: React.FC = () => {
         documentType: 'MobileSaleInvoice',
         referenceId: row.invoiceNumber,
         title: `Mobile Sale Invoice - ${row.invoiceNumber}`,
+        paperSize: 'A4',
+        orientation: 'landscape',
       });
     } catch (err: any) {
       toast.error(err?.message || 'Failed to generate print preview.');

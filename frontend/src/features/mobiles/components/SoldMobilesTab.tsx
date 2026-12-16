@@ -315,6 +315,8 @@ export const SoldMobilesTab: React.FC<SoldMobilesTabProps> = ({
       title: `Sold Mobiles Report (${filteredItems.length} Handsets)`,
       documentType: 'Generic',
       referenceId: 'sold-mobiles-report',
+      paperSize: 'A4',
+      orientation: 'landscape',
     });
   }, [filteredItems, branchName, datePreset, customStartDate, customEndDate, searchTerm, user, canViewFinancials, openPrintPreview]);
 

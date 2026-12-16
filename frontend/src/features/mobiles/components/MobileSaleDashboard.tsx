@@ -712,6 +712,8 @@ export const MobileSaleDashboard: React.FC = () => {
           documentType: 'MobileSaleInvoice',
           referenceId: res.invoiceNumber,
           title: "Mobile Sale Invoice (A4 Dual-Copy) - " + res.invoiceNumber,
+          paperSize: 'A4',
+          orientation: 'landscape',
         });
 
         await DocumentService.logPrint(res.invoiceNumber, "PRINT");

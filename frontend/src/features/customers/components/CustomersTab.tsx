@@ -131,7 +131,7 @@ export const CustomersTab = () => {
       return;
     }
     const html = buildCustomersReportHtml();
-    openPreview({ html, documentType: 'Generic', referenceId: 'customers-list', title: 'Customers Directory & Balances' });
+    openPreview({ html, documentType: 'Generic', referenceId: 'customers-list', title: 'Customers Directory & Balances', paperSize: 'A4' });
   };
 
   const handleExportCustomersPdf = async () => {

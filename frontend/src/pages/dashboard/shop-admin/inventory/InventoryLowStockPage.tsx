@@ -184,6 +184,7 @@ export function InventoryLowStockPage() {
         documentType: 'Generic',
         referenceId: `low_stock_${Date.now()}`,
         title: `Low Stock Report (${items.length} Records)`,
+        paperSize: 'A4',
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to generate A4 print preview';

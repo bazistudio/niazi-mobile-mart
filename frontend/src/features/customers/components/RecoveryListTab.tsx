@@ -342,6 +342,7 @@ export const RecoveryListTab: React.FC = () => {
       documentType: 'Generic',
       referenceId: `RECOVERY-${Date.now()}`,
       title: `Customer Recovery List (${selectedCustomers.length} Customers)`,
+      paperSize: 'A4',
     });
   };
 

@@ -75,9 +75,25 @@ export const GlobalPrintPreviewModal: React.FC = () => {
 
   if (!isPreviewOpen || !currentPayload) return null;
 
+  const resolvedPaperSize = currentPayload.paperSize ?? '80mm';
+  const isA4 = resolvedPaperSize === 'A4';
+  const isA4Landscape = isA4 && currentPayload.orientation === 'landscape';
+  const modalMaxWidthClass = isA4Landscape
+    ? 'max-w-[95vw] xl:max-w-6xl'
+    : isA4
+      ? 'max-w-[95vw] lg:max-w-4xl'
+      : 'max-w-lg';
+  const iframeSizeClass = isA4Landscape
+    ? 'w-[1123px] min-h-[794px] shrink-0'
+    : resolvedPaperSize === 'A4'
+      ? 'w-[794px] min-h-[600px] shrink-0'
+      : resolvedPaperSize === '58mm'
+        ? 'w-[220px] min-h-[480px]'
+        : 'w-[320px] min-h-[480px]';
+
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
-      <div className="bg-surface border border-border rounded-2xl shadow-2xl w-full max-w-lg flex flex-col max-h-[92vh] overflow-hidden">
+      <div className={`bg-surface border border-border rounded-2xl shadow-2xl w-full ${modalMaxWidthClass} flex flex-col max-h-[92vh] overflow-hidden`}>
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-border bg-surface-hover/50">
           <div className="flex items-center gap-2.5">
@@ -88,7 +104,9 @@ export const GlobalPrintPreviewModal: React.FC = () => {
               <h3 className="font-bold text-text-primary text-base leading-tight">
                 {currentPayload.title || 'Print Preview'}
               </h3>
-              <p className="text-xs text-text-muted">Review receipt before sending to printer</p>
+              <p className="text-xs text-text-muted">
+                {isA4 ? 'Review A4 document before printing' : 'Review receipt before sending to printer'}
+              </p>
             </div>
           </div>
           <button
@@ -99,12 +117,12 @@ export const GlobalPrintPreviewModal: React.FC = () => {
           </button>
         </div>
 
-        {/* Modal Body / Visible Receipt Preview */}
-        <div className="flex-1 overflow-y-auto p-4 bg-neutral-100 dark:bg-neutral-900 flex justify-center">
+        {/* Modal Body / Visible Document Preview */}
+        <div className={`flex-1 overflow-auto p-4 bg-neutral-100 dark:bg-neutral-900 flex ${isA4 ? 'justify-start lg:justify-center' : 'justify-center'}`}>
           <iframe
             ref={printIframeRef}
-            title="Receipt Preview"
-            className="w-[320px] min-h-[480px] bg-white shadow-md border border-neutral-200 rounded-sm"
+            title={isA4 ? 'A4 Document Preview' : 'Receipt Preview'}
+            className={`${iframeSizeClass} bg-white shadow-md border border-neutral-200 rounded-sm`}
           />
         </div>
 
@@ -123,7 +141,7 @@ export const GlobalPrintPreviewModal: React.FC = () => {
             className="flex items-center gap-2 px-6 py-2.5 bg-primary hover:bg-primary-hover text-white text-sm font-bold rounded-xl shadow-md hover:shadow-lg transition-all"
           >
             <Printer className="w-4 h-4" />
-            Print to BIXOLON
+            {isA4 ? 'Print Document' : 'Print to BIXOLON'}
           </button>
         </div>
       </div>

@@ -83,6 +83,7 @@ export function OrganizationMobileInventoryPage() {
       documentType: 'Generic',
       referenceId: profile.device.id,
       title: `Purchase Receipt — Sr No ${profile.paperwork?.voucher_no ?? profile.device.id.slice(0, 8)}`,
+      paperSize: 'A4',
     });
   }, [openPrintPreview]);
 

@@ -888,6 +888,7 @@ export const AddMobileForm: React.FC = () => {
               documentType: 'Generic',
               referenceId: fullProfileRes.profile.device.id,
               title: `Purchase Receipt — Sr No ${fullProfileRes.profile.paperwork?.voucher_no ?? fullProfileRes.profile.device.id.slice(0, 8)}`,
+              paperSize: 'A4',
             });
           }
         } catch (printErr) {

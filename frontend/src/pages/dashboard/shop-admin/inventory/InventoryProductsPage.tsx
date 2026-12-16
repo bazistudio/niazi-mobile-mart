@@ -204,6 +204,7 @@ export function InventoryProductsPage({ mode = 'products' }: InventoryProductsPa
         documentType: 'Generic',
         referenceId: `prod_inv_${Date.now()}`,
         title: `Product Inventory Report (${items.length} Records)`,
+        paperSize: 'A4',
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to generate A4 print preview';
