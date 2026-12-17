@@ -11,13 +11,18 @@ import toast from 'react-hot-toast';
 interface ProductCardGridProps {
   selectedCategoryId: string | null;
   searchQuery?: string;
+  productsOverride?: InventoryProduct[];
 }
 
 export const ProductCardGrid: React.FC<ProductCardGridProps> = ({
   selectedCategoryId,
   searchQuery = '',
+  productsOverride,
 }) => {
-  const products = useInventoryStore((s) => s.products);
+  const storeProducts = useInventoryStore((s) => s.products);
+  const posDomain = usePosStore((s) => s.posDomain);
+  const domainProducts = usePosStore((s) => s.domainProducts);
+  const products = productsOverride ?? (posDomain === 'accessories' ? (domainProducts ?? []) : storeProducts);
   const status = useInventoryStore((s) => s.status);
   const addToCart = usePosStore((s) => s.addToCart);
   const activeSession = usePosStore((s) => s.saleTabs.find(t => t.id === s.activeTabId));

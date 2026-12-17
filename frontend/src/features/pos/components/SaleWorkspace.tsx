@@ -7,6 +7,8 @@ import { CartPanel } from './CartPanel';
 import { PosCustomerLedgerPanel } from './PosCustomerLedgerPanel';
 import { InvoiceLookupModal } from './modals/InvoiceLookupModal';
 import { useInventoryStore } from '@/features/inventory/core/inventory.store';
+import { productService } from '@/features/inventory/services/product.service';
+import type { InventoryProduct } from '@/features/inventory/types';
 import { usePosStore } from '../store/usePosStore';
 import { DBInventory } from '@/types/db.types';
 import { useBarcodeScanner } from '../hooks/useBarcodeScanner';
@@ -16,7 +18,11 @@ import { tauriClient } from '@/lib/tauri/tauriClient';
 import { useInventoryRealtimeSync } from '@/features/inventory/hooks/useInventoryRealtimeSync';
 import toast from 'react-hot-toast';
 
-export const SaleWorkspace: React.FC = () => {
+export interface SaleWorkspaceProps {
+  domain?: 'products' | 'accessories';
+}
+
+export const SaleWorkspace: React.FC<SaleWorkspaceProps> = ({ domain = 'products' }) => {
   const [isInvoiceLookupOpen, setInvoiceLookupOpen] = useState(false);
   const [invoiceLookupHeading, setInvoiceLookupHeading] = useState<string | undefined>(undefined);
   const [isSaleSuccess, setIsSaleSuccess] = useState(false);
@@ -24,9 +30,16 @@ export const SaleWorkspace: React.FC = () => {
   const [mobilePanel, setMobilePanel] = useState<'cart' | 'customer'>('cart');
 
   const activeShopId = useOrganizationStore((s) => s.activeShop?._id || s.activeShopId);
-  const products = useInventoryStore((s) => s.products);
-  const inventoryStatus = useInventoryStore((s) => s.status);
+  const storeProducts = useInventoryStore((s) => s.products);
+  const storeInventoryStatus = useInventoryStore((s) => s.status);
   const fetchProducts = useInventoryStore((s) => s.fetchProducts);
+  const setDomainProducts = usePosStore((s) => s.setDomainProducts);
+
+  const [accessoriesProducts, setAccessoriesProducts] = useState<InventoryProduct[]>([]);
+  const [accessoriesStatus, setAccessoriesStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+
+  const products = domain === 'accessories' ? accessoriesProducts : storeProducts;
+  const inventoryStatus = domain === 'accessories' ? accessoriesStatus : storeInventoryStatus;
 
   // O(1) barcode/SKU lookup index — rebuilt only when products array changes
   const barcodeIndex = useMemo(() => {
@@ -281,13 +294,39 @@ export const SaleWorkspace: React.FC = () => {
     return () => window.removeEventListener('pos:sale-completed', handleSaleDone);
   }, []);
 
-  // Reload inventory on initial mount and when activeShopId changes
+  // Reload inventory on initial mount and when activeShopId or domain changes
   useEffect(() => {
-    // Clear pending scanner queue when branch/shop changes to avoid cross-branch replay
+    // Clear pending scanner queue when branch/shop or domain changes to avoid cross-branch/domain replay
     pendingScanQueueRef.current = [];
     isDrainingRef.current = false;
+
+    if (domain === 'accessories') {
+      let cancelled = false;
+      setAccessoriesStatus('loading');
+      setAccessoriesProducts([]);
+      setDomainProducts([]);
+      productService
+        .getProducts({ page: 1, limit: 500, domain: 'accessories' })
+        .then((res) => {
+          if (cancelled) return;
+          setAccessoriesProducts(res.products);
+          setDomainProducts(res.products);
+          setAccessoriesStatus('success');
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setAccessoriesProducts([]);
+          setDomainProducts([]);
+          setAccessoriesStatus('error');
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setDomainProducts(null);
     fetchProducts();
-  }, [fetchProducts, activeShopId]);
+  }, [fetchProducts, activeShopId, domain, setDomainProducts]);
 
   // PERF-D: Subscribe to WebSocket realtime hints for live stock updates
   useInventoryRealtimeSync();

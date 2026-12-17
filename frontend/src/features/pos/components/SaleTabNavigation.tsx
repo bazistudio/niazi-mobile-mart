@@ -5,7 +5,8 @@ import { usePosStore } from '../store/usePosStore';
 import { Plus, X } from 'lucide-react';
 
 export const SaleTabNavigation: React.FC = () => {
-  const { saleTabs, activeTabId, switchSaleTab, closeSaleTab, createSaleTab } = usePosStore();
+  const { saleTabs, activeTabId, posDomain, switchSaleTab, closeSaleTab, createSaleTab } = usePosStore();
+  const visibleTabs = saleTabs.filter((tab) => (tab.domain ?? 'products') === posDomain);
 
   const handleCloseTab = (e: React.MouseEvent, tabId: string) => {
     e.stopPropagation();
@@ -14,7 +15,7 @@ export const SaleTabNavigation: React.FC = () => {
 
   return (
     <div className="flex items-center gap-1.5 shrink-0 select-none">
-      {saleTabs.map((tab) => {
+      {visibleTabs.map((tab) => {
         const isActive = activeTabId === tab.id;
         const itemCount = (tab.cart?.length || 0) + (tab.returnedItems?.length || 0);
 
@@ -39,7 +40,7 @@ export const SaleTabNavigation: React.FC = () => {
                 {itemCount}
               </span>
             )}
-            {saleTabs.length > 1 && (
+            {visibleTabs.length > 1 && (
               <button
                 type="button"
                 onClick={(e) => handleCloseTab(e, tab.id)}
@@ -57,7 +58,7 @@ export const SaleTabNavigation: React.FC = () => {
         );
       })}
 
-      {saleTabs.length < 3 && (
+      {visibleTabs.length < 3 && (
         <button
           type="button"
           onClick={createSaleTab}

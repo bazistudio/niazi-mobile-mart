@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import toast from 'react-hot-toast';
 import { DBInventory } from '@/types/db.types';
+import type { InventoryProduct } from '@/features/inventory/types';
 import { salesApi } from '@/services/sales.api';
 import { customerApi } from '@/services/customer.api';
 import { shopApi } from '@/services/shop.api';
@@ -44,6 +45,7 @@ export interface CartItem {
   maxStock: number;
   quantity: number;
   specs?: string;
+  domain?: 'products' | 'accessories';
 }
 
 // Phase 1B/F: Per-line return metadata populated by getSaleReturnableInfo().
@@ -138,6 +140,7 @@ export interface LinkedVoucherMetadata {
 export interface SaleSession {
   id: string;
   name: string;
+  domain?: 'products' | 'accessories';
   status: 'draft' | 'processing' | 'completed';
   mode: 'sale' | 'replace';
   transactionType: 'sale' | 'replace_exchange' | 'return_only';
@@ -176,10 +179,16 @@ export interface SaleSession {
 
 interface PosStore {
   activeTabId: string;
+  posDomain: 'products' | 'accessories';
+  domainProducts: InventoryProduct[] | null;
   saleTabs: SaleSession[];
   isWholesaleMode: boolean;
   transactions: Transaction[];
   lastInvoice: InvoiceDocument | null;
+
+  // Domain Management
+  selectPosDomain: (domain: 'products' | 'accessories') => void;
+  setDomainProducts: (products: InventoryProduct[] | null) => void;
   
   // Tab Management Actions
   createSaleTab: () => void;
@@ -257,9 +266,14 @@ interface PosStore {
   getActiveSession: () => SaleSession | undefined;
 }
 
-const createDefaultSession = (id: string, name: string): SaleSession => ({
+const createDefaultSession = (
+  id: string,
+  name: string,
+  domain: 'products' | 'accessories' = 'products'
+): SaleSession => ({
   id,
   name,
+  domain,
   status: 'draft',
   mode: 'sale',
   transactionType: 'sale',
@@ -283,10 +297,12 @@ export const usePosStore = create<PosStore>()(
   persist(
     (set, get) => ({
       activeTabId: 'sale-1',
+      posDomain: 'products',
+      domainProducts: null,
       saleTabs: [
-        createDefaultSession('sale-1', 'Sale #1'),
-        createDefaultSession('sale-2', 'Sale #2'),
-        createDefaultSession('sale-3', 'Sale #3')
+        createDefaultSession('sale-1', 'Sale #1', 'products'),
+        createDefaultSession('sale-2', 'Sale #2', 'products'),
+        createDefaultSession('sale-3', 'Sale #3', 'products')
       ],
       isWholesaleMode: false,
       transactions: [],
@@ -294,25 +310,52 @@ export const usePosStore = create<PosStore>()(
       lastActionMessage: null,
       returnOverflowState: null,
       lastExchangeResult: null,
+
+      setDomainProducts: (products) => set({ domainProducts: products }),
+
+      selectPosDomain: (domain) => {
+        const { saleTabs, activeTabId } = get();
+        const currentTab = saleTabs.find((t) => t.id === activeTabId);
+        const currentTabDomain = currentTab?.domain ?? 'products';
+        if (currentTab && currentTabDomain === domain) {
+          set({ posDomain: domain });
+          return;
+        }
+        const existingForDomain = saleTabs.find((t) => (t.domain ?? 'products') === domain);
+        if (existingForDomain) {
+          set({ posDomain: domain, activeTabId: existingForDomain.id });
+          return;
+        }
+        const newId = domain === 'accessories' ? `acc-sale-${Date.now()}` : `sale-${Date.now()}`;
+        const newName = domain === 'accessories' ? 'Accessories #1' : 'Sale #1';
+        const newTab = createDefaultSession(newId, newName, domain);
+        set({
+          posDomain: domain,
+          saleTabs: [...saleTabs, newTab],
+          activeTabId: newId,
+        });
+      },
       
       setLastActionMessage: (msg) => set({ lastActionMessage: msg }),
       setReturnOverflowState: (state) => set({ returnOverflowState: state }),
 
       createSaleTab: () => {
-        const { saleTabs } = get();
-        if (saleTabs.length >= 3) {
+        const { saleTabs, posDomain } = get();
+        const domainTabs = saleTabs.filter((t) => (t.domain ?? 'products') === posDomain);
+        if (domainTabs.length >= 3) {
           toast.error("Maximum 3 tabs allowed");
           return;
         }
         
-        const usedNumbers = saleTabs.map(t => parseInt(t.name.replace('Sale #', ''), 10));
+        const prefix = posDomain === 'accessories' ? 'Accessories #' : 'Sale #';
+        const usedNumbers = domainTabs.map((t) => parseInt(t.name.replace(prefix, ''), 10));
         let nextNum = 1;
         while (usedNumbers.includes(nextNum)) {
           nextNum++;
         }
         
-        const newId = `sale-${Date.now()}`;
-        const newTab = createDefaultSession(newId, `Sale #${nextNum}`);
+        const newId = posDomain === 'accessories' ? `acc-sale-${Date.now()}` : `sale-${Date.now()}`;
+        const newTab = createDefaultSession(newId, `${prefix}${nextNum}`, posDomain);
         
         set({
           saleTabs: [...saleTabs, newTab],
@@ -324,18 +367,22 @@ export const usePosStore = create<PosStore>()(
         const { saleTabs, activeTabId } = get();
         
         const tabToClose = saleTabs.find(t => t.id === id);
-        if (tabToClose?.status === 'processing') {
+        if (!tabToClose) return;
+        if (tabToClose.status === 'processing') {
           toast.error("Cannot close a tab that is currently processing.");
           return;
         }
 
-        if (saleTabs.length <= 1) return; 
+        const tabDomain = tabToClose.domain ?? 'products';
+        const sameDomainTabs = saleTabs.filter((t) => (t.domain ?? 'products') === tabDomain);
+        if (sameDomainTabs.length <= 1) return; 
         
         const newTabs = saleTabs.filter(t => t.id !== id);
         let newActiveId = activeTabId;
         
         if (activeTabId === id) {
-          newActiveId = newTabs[newTabs.length - 1].id;
+          const sameDomainRemaining = newTabs.filter((t) => (t.domain ?? 'products') === tabDomain);
+          newActiveId = sameDomainRemaining[sameDomainRemaining.length - 1].id;
         }
         
         set({
@@ -345,6 +392,10 @@ export const usePosStore = create<PosStore>()(
       },
       
       switchSaleTab: (id) => {
+        const { saleTabs, posDomain } = get();
+        const targetTab = saleTabs.find((t) => t.id === id);
+        if (!targetTab) return;
+        if ((targetTab.domain ?? 'products') !== posDomain) return;
         set({ activeTabId: id });
       },
 
@@ -496,6 +547,7 @@ export const usePosStore = create<PosStore>()(
               maxStock: product.stock,
               quantity: 1,
               specs: product.specs || undefined,
+              domain: tab.domain ?? 'products',
             };
             
             return isReturn 
@@ -982,9 +1034,30 @@ export const usePosStore = create<PosStore>()(
 
           let result;
 
+          const sessionDomain = session.domain ?? 'products';
+          const currentPosDomain = get().posDomain;
+          if (sessionDomain !== currentPosDomain) {
+            const mismatchMsg = `POS session domain mismatch (${sessionDomain} vs ${currentPosDomain}). Please reload the POS tab.`;
+            toast.error(mismatchMsg);
+            throw new Error(mismatchMsg);
+          }
+          if (sessionDomain === 'accessories') {
+            const invalidDomainItem = session.cart.find(
+              (item) => (item.domain ?? 'products') !== 'accessories'
+            );
+            if (invalidDomainItem) {
+              const msg = `Cannot checkout non-Accessories item "${invalidDomainItem.productName}" in Accessories POS.`;
+              toast.error(msg);
+              throw new Error(msg);
+            }
+          }
+
           try {
-            // Send order creation to API
-            result = await salesApi.createOrder(payload);
+            // Send order creation to API based on active session domain
+            result =
+              sessionDomain === 'accessories'
+                ? await salesApi.createAccessoriesOrder(payload)
+                : await salesApi.createOrder(payload);
           } catch (apiError: any) {
             const errorMessage =
               apiError.response?.data?.error ||

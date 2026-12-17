@@ -6,13 +6,22 @@ import { InvoiceReceipt } from '@/features/pos/components/invoice/InvoiceReceipt
 import { usePosStore } from '@/features/pos/store/usePosStore';
 import { toast } from 'react-hot-toast';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
-import { Store } from 'lucide-react';
+import { Store, Headphones } from 'lucide-react';
 
-export function POSPage() {
-  const { saleTabs } = usePosStore();
+export interface POSPageProps {
+  domain?: 'products' | 'accessories';
+}
+
+export function POSPage({ domain = 'products' }: POSPageProps) {
+  const { saleTabs, selectPosDomain } = usePosStore();
   const { viewMode } = useOrganizationStore();
   const [mounted, setMounted] = useState(false);
   const notified = useRef(false);
+
+  // Sync POS store domain & isolated session on mount or domain change
+  useEffect(() => {
+    selectPosDomain(domain);
+  }, [domain, selectPosDomain]);
 
   // Fix hydration mismatch by only rendering after mount, and handle recovery toast
   // Global POS Keyboard Shortcuts
@@ -75,8 +84,17 @@ export function POSPage() {
 
   return (
     <div className="flex flex-col flex-1 h-full w-full min-h-0 relative">
+      {domain === 'accessories' && (
+        <div className="flex items-center justify-between px-4 py-1.5 bg-[#006970] text-white text-xs font-semibold shrink-0">
+          <div className="flex items-center gap-2">
+            <Headphones className="w-3.5 h-3.5" />
+            <span>Accessories POS — Accessories-Only Catalog &amp; Checkout</span>
+          </div>
+          <span className="opacity-85">Domain: ACC</span>
+        </div>
+      )}
       <PosHeader />
-      <SaleWorkspace />
+      <SaleWorkspace domain={domain} />
       <ReturnOverflowModal />
       <InvoiceReceipt />
     </div>

@@ -4,8 +4,13 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Search, ArrowDownToLine, ArrowUpFromLine } from 'lucide-react';
 import { usePosStore } from '../store/usePosStore';
 import { useInventoryStore } from '@/features/inventory/core/inventory.store';
+import type { InventoryProduct } from '@/features/inventory/types';
 
-export const ProductSearch = () => {
+export interface ProductSearchProps {
+  productsOverride?: InventoryProduct[];
+}
+
+export const ProductSearch: React.FC<ProductSearchProps> = ({ productsOverride }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedTerm, setDebouncedTerm] = useState('');
   const [results, setResults] = useState<any[]>([]);
@@ -15,7 +20,10 @@ export const ProductSearch = () => {
 
   const activeSession = usePosStore(state => state.saleTabs.find(t => t.id === state.activeTabId));
   const addToCart = usePosStore(state => state.addToCart);
-  const products = useInventoryStore((s) => s.products);
+  const posDomain = usePosStore(state => state.posDomain);
+  const domainProducts = usePosStore(state => state.domainProducts);
+  const storeProducts = useInventoryStore((s) => s.products);
+  const products = productsOverride ?? (posDomain === 'accessories' ? (domainProducts ?? []) : storeProducts);
 
   const isReplaceMode = activeSession?.mode === 'replace';
   const [targetBucket, setTargetBucket] = useState<'new' | 'return'>('return');

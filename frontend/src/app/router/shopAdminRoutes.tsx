@@ -113,6 +113,14 @@ export const shopAdminCoreRoutes = (
         </PermissionGuard>
       }
     />
+    <Route
+      path="accessories/pos"
+      element={
+        <PermissionGuard requiredPermission={PERMISSIONS.POS_USE} fallbackPath="/dashboard/shop-admin/accessories">
+          <POSPage domain="accessories" />
+        </PermissionGuard>
+      }
+    />
 
     {/* Dedicated Mobile Inventory & Serialized Asset Management */}
     <Route
