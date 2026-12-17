@@ -15,6 +15,7 @@ import { OrganizationLedgerPage } from '@/pages/dashboard/organization/Organizat
 import { OrganizationSocialPage } from '@/pages/dashboard/organization/OrganizationSocialPage';
 import { OrganizationProductsPage } from '@/pages/dashboard/organization/OrganizationProductsPage';
 import { OrganizationMobileInventoryPage } from '@/pages/dashboard/organization/OrganizationMobileInventoryPage';
+import { OrganizationAccessoriesPage } from '@/pages/dashboard/organization/OrganizationAccessoriesPage';
 import { OrganizationCustomersPage } from '@/pages/dashboard/organization/OrganizationCustomersPage';
 import { OrganizationSuppliersPage } from '@/pages/dashboard/organization/OrganizationSuppliersPage';
 import { OrganizationProfilePage } from '@/pages/dashboard/organization/OrganizationProfilePage';
@@ -78,6 +79,9 @@ export const organizationRoutes = (
 
       {/* Mobile Inventory */}
       <Route path="mobile-inventory" element={<OrganizationMobileInventoryPage />} />
+
+      {/* Accessories */}
+      <Route path="accessories" element={<OrganizationAccessoriesPage />} />
       
       {/* 14. Customers */}
       <Route path="customers" element={<OrganizationCustomersPage />} />
