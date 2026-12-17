@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useExpensesStore } from '../store/expenses.store';
 import { expensesApi } from '@/services/expenses.api';
+import { accountsApi, SelectableAccount } from '@/services/accounts.api';
+import { queryKeys } from '@/lib/react-query/queryKeys';
+import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { usePrintStore } from '@/lib/printer';
 import {
@@ -217,7 +221,29 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const [quantity, setQuantity] = useState('1');
   const [unitPrice, setUnitPrice] = useState('');
   const [amount, setAmount] = useState('');
+  const queryClient = useQueryClient();
+  const currentUser = useAuthStore((s) => s.user);
+  const isOrgAdmin = String(currentUser?.role || '').toUpperCase() === 'ADMIN';
   const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'BANK_TRANSFER' | 'EASYPAISA' | 'JAZZCASH' | 'CARD' | 'OTHER'>('CASH');
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [selectableAccounts, setSelectableAccounts] = useState<SelectableAccount[]>([]);
+  const isDigitalMethod = paymentMethod === 'BANK_TRANSFER' || paymentMethod === 'EASYPAISA' || paymentMethod === 'JAZZCASH' || paymentMethod === 'CARD';
+
+  useEffect(() => {
+    if (!isOrgAdmin || !isDigitalMethod) return;
+    let cancelled = false;
+    accountsApi
+      .listSelectableAccounts()
+      .then((accs) => {
+        if (!cancelled) setSelectableAccounts(accs);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectableAccounts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOrgAdmin, isDigitalMethod]);
   const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
   // FIX-01: PKT-safe date initialisation — not .toISOString() which returns UTC
@@ -244,6 +270,7 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
     setUnitPrice('');
     setAmount('');
     setPaymentMethod('CASH');
+    setSelectedAccountId('');
     setDescription('');
     setNotes('');
     setReferenceNo('');
@@ -508,10 +535,11 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
         quantity: single.quantity,
         unit_price: single.unitPrice,
         payment_method: paymentMethod,
+        account_id: isDigitalMethod ? selectedAccountId || null : null,
         description: finalDescription || null,
         notes: combinedNotes ? combinedNotes : null,
         expense_date: expenseDate || null,
-      });
+      } as any);
     } else {
       // Multi-item single invoice: 1 EXP-XXXXXX row + 1 atomic cash_movements OUT
       // Preserve quantity=1 and unit_price=invoiceTotal to satisfy amount invariant
@@ -529,10 +557,16 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
         quantity: 1,
         unit_price: invoiceTotal,
         payment_method: paymentMethod,
+        account_id: isDigitalMethod ? selectedAccountId || null : null,
         description: itemsBreakdown,
         notes: combinedNotes ? combinedNotes : null,
         expense_date: expenseDate || null,
-      });
+      } as any);
+    }
+
+    if (createdExpense) {
+      queryClient.invalidateQueries({ queryKey: ['cash'] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.accounts.all });
     }
 
     if (shouldPrint) {
@@ -938,17 +972,24 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
               {(
                 [
                   { method: 'CASH', label: 'Cash', Icon: Banknote },
-                  { method: 'BANK_TRANSFER', label: 'Bank', Icon: CreditCard },
-                  { method: 'EASYPAISA', label: 'EasyPaisa', Icon: Smartphone },
-                  { method: 'JAZZCASH', label: 'JazzCash', Icon: Smartphone },
-                  { method: 'CARD', label: 'Card', Icon: CreditCard },
-                  { method: 'OTHER', label: 'Other', Icon: Banknote },
+                  ...(isOrgAdmin
+                    ? ([
+                        { method: 'BANK_TRANSFER', label: 'Bank', Icon: CreditCard },
+                        { method: 'EASYPAISA', label: 'EasyPaisa', Icon: Smartphone },
+                        { method: 'JAZZCASH', label: 'JazzCash', Icon: Smartphone },
+                        { method: 'CARD', label: 'Card', Icon: CreditCard },
+                        { method: 'OTHER', label: 'Other', Icon: Banknote },
+                      ] as const)
+                    : []),
                 ] as const
               ).map(({ method, label, Icon }) => (
                 <button
                   key={method}
                   type="button"
-                  onClick={() => setPaymentMethod(method)}
+                  onClick={() => {
+                    setPaymentMethod(method);
+                    if (method === 'CASH') setSelectedAccountId('');
+                  }}
                   className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl border text-center transition-all cursor-pointer ${
                     paymentMethod === method
                       ? 'bg-primary/10 border-primary text-primary font-bold shadow-2xs'
@@ -960,6 +1001,26 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
                 </button>
               ))}
             </div>
+            {isOrgAdmin && isDigitalMethod && (
+              <div className="mt-2">
+                <label className="block text-[11px] font-bold text-text-secondary uppercase tracking-wider mb-1">
+                  Business Account *
+                </label>
+                <select
+                  value={selectedAccountId}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 border border-border rounded-xl bg-surface text-xs font-bold text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
+                >
+                  <option value="">Select active business account...</option>
+                  {selectableAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.account_type} • {acc.account_number_masked})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {/* 5. Expense Date & Reference Number */}

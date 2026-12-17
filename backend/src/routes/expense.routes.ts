@@ -132,14 +132,31 @@ export function buildExpenseRouter(pool: Pool): Router {
     const requested = requestedBranchId?.trim() ?? null;
 
     if (requested) {
-      if (!orgAdmin && identity.branch_id && identity.branch_id !== requested) {
-        res.status(403).json({
-          error: 'FORBIDDEN',
-          message: 'Access to this branch is not authorized',
-        });
-        return 'UNAUTHORIZED';
+      if (!orgAdmin) {
+        if (!identity.branch_id) {
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'No branch assigned to your account',
+          });
+          return 'UNAUTHORIZED';
+        }
+        if (identity.branch_id !== requested) {
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Access to this branch is not authorized',
+          });
+          return 'UNAUTHORIZED';
+        }
       }
       return requested;
+    }
+
+    if (!orgAdmin && !identity.branch_id) {
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'No branch assigned to your account',
+      });
+      return 'UNAUTHORIZED';
     }
 
     // Fall back to JWT branch
@@ -280,16 +297,40 @@ export function buildExpenseRouter(pool: Pool): Router {
   // -------------------------------------------------------------------------
 
   router.post('/', async (req: Request, res: Response): Promise<void> => {
-    if (!requireExpenseCreatePermission(req, res)) return;
+    const identity = req.identity;
+    if (!identity) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
 
-    const identity = req.identity!;
     const body = req.body as Record<string, unknown>;
+    const rawMethod = typeof body['payment_method'] === 'string' && body['payment_method'].trim()
+      ? body['payment_method'].trim().toUpperCase()
+      : 'CASH';
+    const DIGITAL_METHODS = new Set(['BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH', 'CARD']);
+    const isDigital = DIGITAL_METHODS.has(rawMethod);
 
-    // Resolve branch — mirrors Rust resolve_branch(payload.branch_id)
+    // EXP-FIX-1 Authorization Rules:
+    // - Digital/account expenses: Organization ADMIN only (403 for all non-ADMIN roles)
+    // - CASH expenses: All active authenticated branch-assigned users (own branch only)
+    if (isDigital) {
+      if (!isOrgAdmin(identity)) {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Only organization administrators can record digital/account expenses.',
+        });
+        return;
+      }
+    } else if (rawMethod !== 'CASH') {
+      // Non-CASH, non-digital (e.g. OTHER) retains existing expense:create permission check
+      if (!requireExpenseCreatePermission(req, res)) return;
+    }
+
+    // Resolve branch — non-ADMIN strictly locked to identity.branch_id (fails closed if null)
     const requestedBranchId =
       (body['branch_id'] as string | null | undefined) ?? null;
     const effectiveBranchId = resolveBranch(req, res, requestedBranchId);
-    // Validate branch resolution — every expense must belong to a valid branch
+    if (effectiveBranchId === 'UNAUTHORIZED') return;
     if (!effectiveBranchId) {
       res.status(400).json({ error: 'branch_id is required' });
       return;
@@ -302,6 +343,18 @@ export function buildExpenseRouter(pool: Pool): Router {
     }
     if (body['amount'] === undefined || body['amount'] === null) {
       res.status(400).json({ error: 'amount is required' });
+      return;
+    }
+
+    const accountId =
+      typeof body['account_id'] === 'string' && body['account_id'].trim()
+        ? body['account_id'].trim()
+        : null;
+
+    if (isDigital && !accountId) {
+      res.status(400).json({
+        error: `account_id is required for ${rawMethod} expenses.`,
+      });
       return;
     }
 
@@ -321,8 +374,8 @@ export function buildExpenseRouter(pool: Pool): Router {
           amount: Number(body['amount']),
           quantity: body['quantity'] !== undefined && body['quantity'] !== null ? Number(body['quantity']) : null,
           unit_price: body['unit_price'] !== undefined && body['unit_price'] !== null ? Number(body['unit_price']) : null,
-          payment_method:
-            (body['payment_method'] as string | null | undefined) ?? null,
+          payment_method: rawMethod,
+          account_id: isDigital ? accountId : null,
           description,
           notes: (body['notes'] as string | null | undefined) ?? null,
           expense_date: (body['expense_date'] as string | null | undefined) ?? null,
