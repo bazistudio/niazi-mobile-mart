@@ -238,9 +238,19 @@ describe('REL-3 / REL-4C: Product Cost Data Protection & HTTP Endpoint Tests', (
       // Mock pool interface (Node.js 24 ESM-safe: serves product fixtures via SQL query matching)
       const mockPool: any = {
         query: async (sql: string, params: any[] = []) => {
-          if (sql.includes('SELECT is_active, status, role FROM users')) {
+          if (sql.includes('FROM users u') && sql.includes('LEFT JOIN branches b')) {
+            const brId = activeTestIdentity?.branch_id ?? null;
             return {
-              rows: [{ is_active: true, status: 'ACTIVE', role: activeTestIdentity?.role || 'STAFF' }],
+              rows: [
+                {
+                  is_active: true,
+                  status: 'ACTIVE',
+                  role: activeTestIdentity?.role || 'STAFF',
+                  branch_id: brId,
+                  resolved_branch_id: brId,
+                  branch_organization_id: brId ? (activeTestIdentity?.organization_id || '00000000-0000-0000-0000-000000000001') : null,
+                },
+              ],
             };
           }
           if (sql.includes('FROM products')) {
