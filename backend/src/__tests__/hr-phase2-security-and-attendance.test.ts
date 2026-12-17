@@ -175,12 +175,21 @@ function createMockPool(capturedQueries: Array<{ sql: string; params: unknown[] 
     }
 
     // buildAuthMiddleware active account check
-    if (sql.includes('SELECT is_active, status, role FROM users WHERE id = $1')) {
+    if (sql.includes('SELECT u.is_active, u.status, u.role, u.branch_id')) {
       const uid = String(params[0]);
       const u = MOCK_USERS[uid];
       if (!u) return { rows: [], rowCount: 0 };
       return {
-        rows: [{ is_active: u.is_active, status: u.status, role: u.role }],
+        rows: [
+          {
+            is_active: u.is_active,
+            status: u.status,
+            role: u.role,
+            branch_id: u.branch_id,
+            resolved_branch_id: u.branch_id,
+            branch_organization_id: u.branch_id ? u.organization_id : null,
+          },
+        ],
         rowCount: 1,
       };
     }
