@@ -1,4 +1,4 @@
-import { tauriClient } from '@/lib/tauri/tauriClient';
+import { tauriClient, AccessoryCategory, UpdateAccessoryCategoryDto } from '@/lib/tauri/tauriClient';
 import { shopApi } from '@/services/shop.api';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
@@ -34,7 +34,12 @@ function getActiveBranchId(): string | null {
 }
 
 export const productService = {
-  getProducts: async (params: PaginationParams): Promise<{ products: InventoryProduct[], total: number }> => {
+  getProducts: async (
+    params: PaginationParams & {
+      domain?: 'accessories' | 'products';
+      accessoryCategoryId?: string;
+    }
+  ): Promise<{ products: InventoryProduct[], total: number }> => {
     const isOrgScope = params.scope === 'organization';
     const branchId = isOrgScope ? null : getActiveBranchId();
 
@@ -46,6 +51,8 @@ export const productService = {
         company_id: params.companyId,
         color_id: params.colorId,
         quality_id: params.qualityId,
+        domain: params.domain,
+        accessory_category_id: params.accessoryCategoryId,
         is_active: true,
         branch_id: branchId || undefined,
       }).catch(() => []),
@@ -95,6 +102,8 @@ export const productService = {
         colorId: p.color_id || undefined,
         quality: qualityName,
         qualityId: p.quality_id || undefined,
+        accessoryCategoryId: p.accessory_category_id ?? null,
+        accessoryCategoryName: p.accessory_category_name ?? null,
         compatibleModels: p.compatible_models || [],
         stock: currentStock,
         minStockThreshold: minStock,
@@ -103,7 +112,7 @@ export const productService = {
         averageCost: p.average_cost,
         status,
         updatedAt: p.updated_at,
-      };
+      } as InventoryProduct;
     });
 
     let filtered = mapped;
@@ -144,6 +153,7 @@ export const productService = {
     const colorId = parseValueOrNull(productData.colorId || productData.color_id);
     const qualityId = parseValueOrNull(productData.qualityId || productData.quality_id);
     const unitId = parseValueOrNull(productData.unitId || productData.unit_id);
+    const accessoryCategoryId = parseValueOrNull(productData.accessoryCategoryId || productData.accessory_category_id);
 
     const created = await tauriClient.productCreate({
       name: productData.name,
@@ -155,6 +165,7 @@ export const productService = {
       color_id: colorId,
       quality_id: qualityId,
       unit_id: unitId,
+      accessory_category_id: accessoryCategoryId,
       purchase_price: Math.round(Number(productData.purchasePrice || productData.purchase_price || 0)),
       sale_price: Math.round(Number(productData.price || productData.sale_price || 0)),
       low_stock_threshold: Number(productData.lowStockThreshold || productData.minStock || 5),
@@ -228,6 +239,15 @@ export const productService = {
     const rawUnitId = productData.unitId || productData.unit_id;
     const unitId = parseValueOrUndefined(rawUnitId);
 
+    const hasAccessoryCategoryField =
+      'accessoryCategoryId' in productData || 'accessory_category_id' in productData;
+    const rawAccessoryCategoryId = productData.accessoryCategoryId ?? productData.accessory_category_id;
+    const accessoryCategoryId = hasAccessoryCategoryField
+      ? (typeof rawAccessoryCategoryId === 'string' && rawAccessoryCategoryId.trim().length > 0
+          ? rawAccessoryCategoryId.trim()
+          : null)
+      : undefined;
+
     // NOTE: Stock quantity adjustments are intentionally NOT performed here.
     // Master product editing (name, price, category, compatible models) must never
     // cause stock changes. Use explicit Intake / Adjust workflows for stock changes.
@@ -242,6 +262,7 @@ export const productService = {
       color_id: colorId,
       quality_id: qualityId,
       unit_id: unitId,
+      ...(hasAccessoryCategoryField ? { accessory_category_id: accessoryCategoryId } : {}),
       purchase_price: productData.purchasePrice !== undefined ? Math.round(Number(productData.purchasePrice)) : undefined,
       sale_price: productData.price !== undefined ? Math.round(Number(productData.price)) : undefined,
       low_stock_threshold: productData.minStockThreshold !== undefined ? Number(productData.minStockThreshold) : productData.lowStockThreshold !== undefined ? Number(productData.lowStockThreshold) : undefined,
@@ -291,6 +312,21 @@ export const productService = {
       purchasePrice: updated.purchase_price,
       status: currentStock > 0 ? StockStatus.HEALTHY : StockStatus.OUT_OF_STOCK,
     };
+  },
+
+  getAccessoryCategories: async (includeInactive = false): Promise<AccessoryCategory[]> => {
+    return tauriClient.accessoryCategoriesList(includeInactive);
+  },
+
+  createAccessoryCategory: async (name: string): Promise<AccessoryCategory> => {
+    return tauriClient.accessoryCategoryCreate(name);
+  },
+
+  updateAccessoryCategory: async (
+    catId: string,
+    dto: UpdateAccessoryCategoryDto
+  ): Promise<AccessoryCategory> => {
+    return tauriClient.accessoryCategoryUpdate(catId, dto);
   },
 
   deleteProduct: async (id: string, credential?: { admin_password?: string; admin_pin?: string }): Promise<void> => {

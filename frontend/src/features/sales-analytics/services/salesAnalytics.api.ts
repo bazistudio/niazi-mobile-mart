@@ -14,11 +14,18 @@ export interface SaRequestFilters {
   end_date?: string | null;
 }
 
-function toQuery(f: SaRequestFilters): string {
+export interface SaAccessoriesFilters extends SaRequestFilters {
+  brand_id?: string | null;
+  accessory_category_id?: string | null;
+}
+
+function toQuery(f: SaAccessoriesFilters): string {
   const parts: string[] = [];
-  if (f.branch_id)  parts.push(`branch_id=${encodeURIComponent(f.branch_id)}`);
-  if (f.start_date) parts.push(`start_date=${encodeURIComponent(f.start_date)}`);
-  if (f.end_date)   parts.push(`end_date=${encodeURIComponent(f.end_date)}`);
+  if (f.branch_id)             parts.push(`branch_id=${encodeURIComponent(f.branch_id)}`);
+  if (f.start_date)            parts.push(`start_date=${encodeURIComponent(f.start_date)}`);
+  if (f.end_date)              parts.push(`end_date=${encodeURIComponent(f.end_date)}`);
+  if (f.brand_id)              parts.push(`brand_id=${encodeURIComponent(f.brand_id)}`);
+  if (f.accessory_category_id) parts.push(`accessory_category_id=${encodeURIComponent(f.accessory_category_id)}`);
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
@@ -95,6 +102,48 @@ export interface SaException {
   created_at: string;
 }
 
+export interface SaAccessoriesAnalyticsReport {
+  scope: {
+    organization_id: string;
+    branch_id: string | null;
+    start_date: string | null;
+    end_date: string | null;
+  };
+  current_inventory: {
+    total_skus: number;
+    total_stock_quantity: number;
+    total_stock_valuation: number;
+    low_stock_count: number;
+  };
+  period_sales: {
+    total_revenue: number;
+    total_cogs: number;
+    gross_profit: number;
+    gross_margin_percent: number;
+    units_sold: number;
+    legacy_unverified_revenue: number;
+    legacy_unverified_units: number;
+  };
+  period_returns: {
+    total_return_amount: number;
+    units_returned: number;
+  };
+  subcategory_breakdown: Array<{
+    category_label: string;
+    units_sold: number;
+    revenue: number;
+    gross_profit: number;
+  }>;
+  branch_comparison: Array<{
+    branch_id: string;
+    branch_name: string;
+    stock_quantity: number;
+    stock_valuation: number;
+    period_revenue: number;
+    period_gross_profit: number;
+  }>;
+}
+
 export interface SaFullReport {
   overview: SaOverview;
   products: SaProductRow[];
@@ -123,6 +172,10 @@ export const salesAnalyticsApi = {
 
   fetchMobiles(f: SaRequestFilters = {}): Promise<SaMobileSummary> {
     return httpClient.get<SaMobileSummary>(`${BASE}/mobiles${toQuery(f)}`);
+  },
+
+  fetchAccessories(f: SaAccessoriesFilters = {}): Promise<SaAccessoriesAnalyticsReport> {
+    return httpClient.get<SaAccessoriesAnalyticsReport>(`${BASE}/accessories${toQuery(f)}`);
   },
 
   fetchReconciliation(f: SaRequestFilters = {}): Promise<SaAnomaly[]> {

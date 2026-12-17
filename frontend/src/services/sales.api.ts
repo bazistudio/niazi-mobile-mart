@@ -263,6 +263,77 @@ export const salesApi = {
     }
   },
 
+  createAccessoriesOrder: async (
+    payload: CreateOrderPayload
+  ): Promise<{
+    success: boolean;
+    order: any;
+    saleResult: SaleResultDto;
+    message: string;
+  }> => {
+    const invalidItem = payload.items.find((i) => !Number.isInteger(i.quantity) || i.quantity <= 0);
+    if (invalidItem) {
+      throw new Error(
+        'Invalid sale quantity. Returns and exchanges must be processed through the sales-return flow, not as a sale.',
+      );
+    }
+
+    try {
+      const saleResult = await tauriClient.saleCompleteAccessories({
+        branch_id: payload.branchId || null,
+        customer_id: payload.customerId || null,
+        items: payload.items.map((i) => ({
+          product_id: i.productId,
+          quantity: i.quantity,
+          unit_price: i.price,
+          price: i.price,
+          discount: i.discount || 0,
+        })),
+        discount: payload.discount ?? null,
+        paid_amount: payload.paidAmount !== undefined ? payload.paidAmount : null,
+        payment_method: payload.paymentMethod || 'cash',
+        payments: payload.payments
+          ? payload.payments.map((p) => ({
+              method: p.method,
+              amount: p.amount,
+              reference_number: p.referenceNumber || null,
+              notes: p.notes || null,
+            }))
+          : null,
+        notes: payload.notes || null,
+        idempotency_key: payload.idempotencyKey || null,
+      });
+
+      if (Array.isArray(saleResult.lines)) {
+        saleResult.lines.forEach((line) => {
+          if (!line.specs) {
+            const clientItem = payload.items.find(pi => pi.productId === line.product_id);
+            if (clientItem?.specs) {
+              line.specs = clientItem.specs;
+            }
+          }
+        });
+      }
+
+      const order = mapSaleToOrder(saleResult.sale, saleResult.lines, saleResult.payments);
+      order.creditAmount = saleResult.credit_amount;
+      order.remainingDue = saleResult.credit_amount;
+      order.due = saleResult.credit_amount;
+      order.customerBalanceAfter = saleResult.customer_balance_after;
+
+      return {
+        success: true,
+        order,
+        saleResult,
+        message: 'Accessories sale completed successfully',
+      };
+    } catch (err: any) {
+      const msg = err?.message || err?.toString() || 'Failed to complete accessories sale';
+      console.error('Failed to complete accessories sale:', msg);
+      throw (err instanceof Error ? err : new Error(msg));
+    }
+  },
+
   processExchange: async (payload: {
     originalSaleId: string;
     returnLines: { saleLineId: string; quantity: number }[];
@@ -337,6 +408,7 @@ export const salesApi = {
     customerId?: string;
     paymentStatus?: string;
     branchId?: string | null;
+    domain?: 'accessories';
   }): Promise<{
     success: boolean;
     data: any[];
@@ -379,6 +451,7 @@ export const salesApi = {
         payment_status: params?.paymentStatus || null,
         start_date: params?.startDate || null,
         end_date: params?.endDate || null,
+        domain: params?.domain || null,
         limit: params?.limit || 100,
       });
 

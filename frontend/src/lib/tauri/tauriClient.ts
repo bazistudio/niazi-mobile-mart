@@ -1041,9 +1041,36 @@ export const tauriClient = {
       if (filter.limit !== undefined && filter.limit !== null) params.set('limit', String(filter.limit));
       if (filter.offset !== undefined && filter.offset !== null) params.set('offset', String(filter.offset));
       if (filter.branch_id) params.set('branch_id', filter.branch_id);
+      if (filter.domain) params.set('domain', filter.domain);
+      if (filter.accessory_category_id) params.set('accessory_category_id', filter.accessory_category_id);
     }
     const qs = params.toString();
     return await httpFetch<Product[]>(`/api/products${qs ? '?' + qs : ''}`);
+  },
+
+  async accessoryCategoriesList(includeInactive = false): Promise<AccessoryCategory[]> {
+    const qs = includeInactive ? '?include_inactive=true' : '';
+    return await httpFetch<AccessoryCategory[]>(`/api/products/accessory-categories${qs}`);
+  },
+
+  async accessoryCategoryCreate(name: string): Promise<AccessoryCategory> {
+    return await httpFetch<AccessoryCategory>('/api/products/accessory-categories', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  async accessoryCategoryUpdate(
+    catId: string,
+    dto: UpdateAccessoryCategoryDto
+  ): Promise<AccessoryCategory> {
+    return await httpFetch<AccessoryCategory>(
+      `/api/products/accessory-categories/${encodeURIComponent(catId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(dto),
+      }
+    );
   },
 
   async productDeactivate(id: string, credential?: { admin_password?: string; admin_pin?: string }): Promise<void> {
@@ -1578,6 +1605,13 @@ export const tauriClient = {
     });
   },
 
+  async saleCompleteAccessories(dto: CompleteSaleDto): Promise<SaleResultDto> {
+    return await httpFetch<SaleResultDto>('/api/sales/accessories', {
+      method: 'POST',
+      body: JSON.stringify(dto),
+    });
+  },
+
   async salesExchange(dto: ProcessExchangeDto): Promise<ExchangeResultDto> {
     return await httpFetch<ExchangeResultDto>('/api/sales/exchange', {
       method: 'POST',
@@ -1634,6 +1668,7 @@ export const tauriClient = {
       if (filter.start_date) params.set('start_date', filter.start_date);
       if (filter.end_date) params.set('end_date', filter.end_date);
       if (filter.search) params.set('search', filter.search);
+      if (filter.domain) params.set('domain', filter.domain);
       if (filter.limit !== undefined && filter.limit !== null) params.set('limit', String(filter.limit));
       if (filter.offset !== undefined && filter.offset !== null) params.set('offset', String(filter.offset));
     }
@@ -2383,6 +2418,8 @@ export interface Product {
   color_name?: string | null;
   unit_name?: string | null;
   category_name?: string | null;
+  accessory_category_id?: string | null;
+  accessory_category_name?: string | null;
   is_active: boolean;
   description: string | null;
   created_at: string;
@@ -2408,6 +2445,7 @@ export interface CreateProductDto {
   initial_quantity?: number | null;
   branch_id?: string | null;
   compatible_models?: string[] | null;
+  accessory_category_id?: string | null;
 }
 
 export interface UpdateProductDto {
@@ -2427,6 +2465,22 @@ export interface UpdateProductDto {
   is_active?: boolean | null;
   description?: string | null;
   compatible_models?: string[] | null;
+  accessory_category_id?: string | null;
+}
+
+export interface AccessoryCategory {
+  id: string;
+  organization_id: string;
+  name: string;
+  slug: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpdateAccessoryCategoryDto {
+  name?: string;
+  is_active?: boolean;
 }
 
 export interface ProductFilter {
@@ -2435,6 +2489,8 @@ export interface ProductFilter {
   company_id?: string | null;
   color_id?: string | null;
   quality_id?: string | null;
+  domain?: 'accessories' | 'products' | null;
+  accessory_category_id?: string | null;
   search?: string | null;
   is_active?: boolean | null;
   limit?: number | null;
@@ -2491,6 +2547,7 @@ export interface TransferStockDto {
   quantity: number;
   reason?: string | null;
   reference_id?: string | null;
+  domain?: 'accessories' | null;
 }
 
 export interface LowStockItemDto {
@@ -2769,6 +2826,7 @@ export interface SaleFilterDto {
   start_date?: string | null;
   end_date?: string | null;
   search?: string | null;
+  domain?: 'accessories' | null;
   limit?: number | null;
   offset?: number | null;
 }
