@@ -3,6 +3,7 @@ import { Smartphone, Landmark, ChevronRight, Plus, RefreshCw, AlertCircle, Build
 import { useQuery } from '@tanstack/react-query';
 import { accountsApi, BusinessAccount } from '@/services/accounts.api';
 import { queryKeys } from '@/lib/react-query/queryKeys';
+import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { RegisterAccountModal } from './RegisterAccountModal';
 import { AccountTransactionsModal } from './AccountTransactionsModal';
 
@@ -108,6 +109,7 @@ export const BusinessAccountsStrip: React.FC<BusinessAccountsStripProps> = ({
   isAdminAllBranchesMode,
   // currentBranchId and currentBranchName reserved for Phase 2 branch-scoped filtering
 }) => {
+  const isOrgAdmin = useAuthStore((s) => String(s.user?.role || '').toUpperCase() === 'ADMIN');
   const [selectedAccount, setSelectedAccount] = useState<BusinessAccount | null>(null);
   const [showRegisterModal, setShowRegisterModal] = useState(false);
 
@@ -122,8 +124,12 @@ export const BusinessAccountsStrip: React.FC<BusinessAccountsStripProps> = ({
     queryKey: queryKeys.accounts.all,
     queryFn: () => accountsApi.listAccounts(),
     staleTime: 60_000,
-    enabled: isAdminAllBranchesMode === true || isAdminAllBranchesMode === undefined,
+    enabled: isOrgAdmin && (isAdminAllBranchesMode === true || isAdminAllBranchesMode === undefined),
   });
+
+  if (!isOrgAdmin) {
+    return null;
+  }
 
   return (
     <>

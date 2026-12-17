@@ -186,9 +186,9 @@ export const CartSummary: React.FC = () => {
     if (!isVoucherSession) return;
     let cancelled = false;
     accountsApi
-      .listAccounts()
+      .listSelectableAccounts()
       .then((accs) => {
-        if (!cancelled && Array.isArray(accs)) setDigitalAccounts(accs);
+        if (!cancelled && Array.isArray(accs)) setDigitalAccounts(accs as any);
       })
       .catch(() => {
         // Non-fatal if cashier role does not have accounts list permission

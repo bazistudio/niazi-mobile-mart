@@ -95,3 +95,76 @@ export const accountsApi = {
     );
   },
 };
+
+export type BranchOnlinePaymentMethod = 'EASYPAISA' | 'JAZZCASH' | 'BANK_TRANSFER';
+export type BranchOnlinePaymentStatus = 'PENDING' | 'RECONCILED';
+
+export interface BranchSafeOnlinePayment {
+  id: string;
+  branch_id: string;
+  cash_session_id: string;
+  recorded_by: string;
+  payment_method: BranchOnlinePaymentMethod;
+  amount: number;
+  reference_number: string | null;
+  notes: string | null;
+  status: BranchOnlinePaymentStatus;
+  created_at: string;
+}
+
+export interface AdminBranchOnlinePayment extends BranchSafeOnlinePayment {
+  organization_id: string;
+  reconciled_by: string | null;
+  reconciled_at: string | null;
+  reconciled_account_id: string | null;
+  reconciled_ledger_entry_id: string | null;
+  updated_at: string;
+}
+
+export interface RecordBranchOnlinePaymentPayload {
+  payment_method: BranchOnlinePaymentMethod;
+  amount: number;
+  cash_session_id?: string;
+  reference_number?: string;
+  notes?: string;
+  idempotency_key?: string;
+}
+
+export const branchOnlinePaymentsApi = {
+  async list(params?: {
+    branch_id?: string;
+    status?: BranchOnlinePaymentStatus;
+    limit?: number;
+  }): Promise<Array<BranchSafeOnlinePayment | AdminBranchOnlinePayment>> {
+    const qs = new URLSearchParams();
+    if (params?.branch_id) qs.set('branch_id', params.branch_id);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const query = qs.toString() ? `?${qs.toString()}` : '';
+    const data = await httpClient.get<{
+      payments: Array<BranchSafeOnlinePayment | AdminBranchOnlinePayment>;
+    }>(`/api/cash/online-payments${query}`);
+    return Array.isArray(data?.payments) ? data.payments : [];
+  },
+
+  async record(payload: RecordBranchOnlinePaymentPayload): Promise<BranchSafeOnlinePayment> {
+    const data = await httpClient.post<{ payment: BranchSafeOnlinePayment }>(
+      '/api/cash/online-payments',
+      payload
+    );
+    return data.payment;
+  },
+
+  async reconcile(
+    paymentId: string,
+    accountId: string
+  ): Promise<{ payment: AdminBranchOnlinePayment; ledger_entry_id: string; balance_after: number }> {
+    return httpClient.post<{
+      payment: AdminBranchOnlinePayment;
+      ledger_entry_id: string;
+      balance_after: number;
+    }>(`/api/cash/online-payments/${encodeURIComponent(paymentId)}/reconcile`, {
+      account_id: accountId,
+    });
+  },
+};

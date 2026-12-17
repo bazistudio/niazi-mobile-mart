@@ -14,6 +14,8 @@ import {
 } from 'lucide-react';
 import { useCashStore } from '../store/cash.store';
 import { BusinessAccountsStrip } from './BusinessAccountsStrip';
+import { BranchOnlinePaymentsPanel } from './BranchOnlinePaymentsPanel';
+import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { usePermissions } from '@/lib/auth/usePermissions';
 import { PERMISSIONS } from '@/constants/permissions';
 
@@ -124,12 +126,22 @@ export const CashSessionActiveCard: React.FC<CashSessionActiveCardProps> = ({
           )}
         </div>
 
-        {/* Digital Business Accounts Strip (EasyPaisa, JazzCash, Bank) */}
+        {/* Organization Admin sees Business Accounts; Branch Users see own-branch Online Payments */}
         <div className="lg:col-span-8 flex flex-col justify-between">
-          <BusinessAccountsStrip
-            currentBranchId={currentBranchId}
-            currentBranchName={currentBranchName}
-          />
+          {String(useAuthStore.getState().user?.role || '').toUpperCase() === 'ADMIN' ? (
+            <BusinessAccountsStrip
+              currentBranchId={currentBranchId}
+              currentBranchName={currentBranchName}
+            />
+          ) : (
+            <BranchOnlinePaymentsPanel
+              mode="branch"
+              branchId={currentBranchId}
+              branchName={currentBranchName}
+              cashSessionId={session?.id ?? null}
+              sessionIsOpen={isOpen}
+            />
+          )}
         </div>
       </div>
 

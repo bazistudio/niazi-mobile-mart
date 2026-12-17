@@ -12,6 +12,7 @@ import {
 } from '@/features/cash';
 import { CashVoucherModal } from '@/features/cash/components/CashVoucherModal';
 import { BusinessAccountsStrip } from '@/features/cash/components/BusinessAccountsStrip';
+import { BranchOnlinePaymentsPanel } from '@/features/cash/components/BranchOnlinePaymentsPanel';
 import { ExpenseCreateModal } from '@/features/expenses/components/ExpenseCreateModal';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
@@ -409,6 +410,17 @@ const OrgCashOverview: React.FC<{
           </span>
         </div>
         <BusinessAccountsStrip isAdminAllBranchesMode={true} />
+      </div>
+
+      {/* Organization All-Branch Online Payments & Reconciliation */}
+      <div>
+        <BranchOnlinePaymentsPanel
+          mode="admin"
+          branches={(orgSummary?.branches ?? []).map((b) => ({
+            branch_id: b.branch_id,
+            branch_name: b.branch_name,
+          }))}
+        />
       </div>
 
       {/* Organization-wide totals summary strip */}
