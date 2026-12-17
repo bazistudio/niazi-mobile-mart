@@ -1,20 +1,27 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Loader2, Save } from 'lucide-react';
 import { useInventoryUIStore } from '@/features/inventory/store/inventory-ui.store';
 import toast from 'react-hot-toast';
 import { InventoryProduct } from '@/features/inventory/types';
 import { DynamicMasterSelect } from '@/features/inventory/components/master-data/DynamicMasterSelect';
 import { useProducts } from '@/features/inventory/hooks/useProducts';
+import { productService } from '@/features/inventory/services/product.service';
+import { categoryService } from '@/features/inventory/services/category.service';
+import type { AccessoryCategory } from '@/lib/tauri/tauriClient';
 
 export interface ProductEditModalProps {
   product: InventoryProduct;
   onClose: () => void;
+  onSuccess?: () => void;
 }
 
-export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
+export function ProductEditModal({ product, onClose, onSuccess }: ProductEditModalProps) {
   const { updateProduct, isUpdating } = useProducts({ page: 1, limit: 10 }, { enabled: false });
+  const [accessoryCategories, setAccessoryCategories] = useState<AccessoryCategory[]>([]);
+  const [accTypeIds, setAccTypeIds] = useState<Set<string>>(new Set());
+  const [accessoryCategoryDirty, setAccessoryCategoryDirty] = useState(false);
 
   const [formData, setFormData] = useState({
     name: product.name || '',
@@ -27,6 +34,7 @@ export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
     companyId: product.companyId || '',
     colorId: product.colorId || '',
     qualityId: product.qualityId || '',
+    accessoryCategoryId: (product as any).accessoryCategoryId || (product as any).accessory_category_id || '',
 
     // NOTE: quantity is intentionally NOT submitted — use Intake/Adjust for stock changes.
     minStockThreshold: product.minStockThreshold !== undefined ? String(product.minStockThreshold) : '2',
@@ -41,6 +49,34 @@ export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
   const [compatibleModelsInput, setCompatibleModelsInput] = useState(
     Array.isArray(product.compatibleModels) ? product.compatibleModels.join(', ') : ''
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      categoryService.getCategories().catch(() => []),
+      productService.getAccessoryCategories(false).catch(() => []),
+    ]).then(([cats, accCats]) => {
+      if (cancelled) return;
+      const accIds = new Set<string>();
+      for (const c of cats as any[]) {
+        const code = String(c.code || '').toUpperCase();
+        const name = String(c.name || '').toLowerCase();
+        if (code === 'ACC' || name.includes('accessor')) {
+          accIds.add(c.id);
+        }
+      }
+      setAccTypeIds(accIds);
+      setAccessoryCategories(accCats);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const isAccessoryType =
+    accTypeIds.has(formData.categoryId) ||
+    (formData.categoryId === product.categoryId &&
+      String(product.category || '').toLowerCase().includes('accessor'));
 
   // Gate 2 — F-01: Derived price-floor validation.
   // Sale price must be >= purchase price. Equal-to-cost (zero-margin) is valid.
@@ -92,11 +128,15 @@ export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
           purchasePrice: Number(formData.purchasePrice) || 0,
           price: Number(formData.price) || 0,
           compatible_models: parsedModels,
+          ...(isAccessoryType && accessoryCategoryDirty
+            ? { accessoryCategoryId: formData.accessoryCategoryId || null }
+            : {}),
         },
       });
 
       useInventoryUIStore.getState().clearVoucherProductPending(product.id);
       toast.success(`${formData.name} updated successfully!`);
+      onSuccess?.();
       onClose();
     } catch (err) {
       console.error('Failed to update product', err);
@@ -279,6 +319,29 @@ export function ProductEditModal({ product, onClose }: ProductEditModalProps) {
                   onChange={(v) => handleChange('qualityId', v)}
                 />
               </div>
+
+              {isAccessoryType && (
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                    Accessory Subcategory
+                  </label>
+                  <select
+                    value={formData.accessoryCategoryId}
+                    onChange={(e) => {
+                      setAccessoryCategoryDirty(true);
+                      handleChange('accessoryCategoryId', e.target.value);
+                    }}
+                    className="block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:ring-[#006970] focus:border-[#006970] dark:bg-gray-800 dark:text-white sm:text-sm"
+                  >
+                    <option value="">Uncategorized / Clear</option>
+                    {accessoryCategories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div>
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">

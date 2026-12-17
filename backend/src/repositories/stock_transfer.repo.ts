@@ -24,6 +24,7 @@ export interface StockTransferDto {
   quantity: number;
   reason?: string | null;
   notes?: string | null;
+  domain?: 'accessories' | null;
 }
 
 export interface StockTransferResult {
@@ -167,7 +168,11 @@ export async function transferStock(
 
       // 3. Validate product exists
       const prodRes = await client.query(
-        'SELECT id, name, is_active FROM products WHERE id = $1',
+        `SELECT p.id, p.name, p.is_active, UPPER(COALESCE(pt.code, '')) AS type_code
+         FROM products p
+         LEFT JOIN product_types pt ON pt.id = p.type_id
+         WHERE p.id = $1
+         FOR SHARE OF p`,
         [productId]
       );
       if (prodRes.rows.length === 0) {
@@ -176,6 +181,12 @@ export async function transferStock(
       const prod = prodRes.rows[0] as Record<string, unknown>;
       if (prod['is_active'] === false || prod['is_active'] === 0) {
         throw new StockTransferRepoError(`Product '${prod['name']}' is inactive`, 400);
+      }
+      if (dto.domain === 'accessories' && String(prod['type_code'] ?? '') !== 'ACC') {
+        throw new StockTransferRepoError(
+          `Product '${prod['name']}' is not an Accessories item and cannot be transferred in the Accessories workflow`,
+          400
+        );
       }
       const productName = prod['name'] as string;
 
@@ -363,6 +374,7 @@ export interface StockTransferBatchDto {
   items: BatchTransferItem[];
   reason?: string | null;
   notes?: string | null;
+  domain?: 'accessories' | null;
 }
 
 export interface StockTransferBatchItemResult {

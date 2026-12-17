@@ -17,6 +17,7 @@ import {
   Coins,
   Building2,
   Smartphone,
+  Headphones,
   PackageCheck,
   UserCheck,
 } from 'lucide-react';
@@ -41,6 +42,7 @@ export const shopAdminNavigation: NavigationGroup[] = [
     label: 'Inventory',
     items: [
       { name: 'Mobile Inventory', href: '/dashboard/shop-admin/mobiles', icon: Smartphone, permission: PERMISSIONS.INVENTORY_VIEW },
+      { name: 'Accessories', href: '/dashboard/shop-admin/accessories', icon: Headphones, permission: PERMISSIONS.INVENTORY_VIEW },
       { name: 'Products & Stock', href: '/dashboard/shop-admin/inventory', icon: Tags, permission: PERMISSIONS.PRODUCTS_VIEW },
     ],
   },

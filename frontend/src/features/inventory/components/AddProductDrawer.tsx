@@ -9,14 +9,18 @@ import { useInventoryStore } from '@/features/inventory/core/inventory.store';
 import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { useOrganizationStore } from '@/store/useOrganizationStore';
 import { httpClient } from '@/lib/http/httpClient';
-import type { Branch } from '@/lib/tauri/tauriClient';
+import { productService } from '@/features/inventory/services/product.service';
+import { categoryService } from '@/features/inventory/services/category.service';
+import type { Branch, AccessoryCategory } from '@/lib/tauri/tauriClient';
 
 export interface AddProductDrawerProps {
   isOpen: boolean;
   onClose: () => void;
+  defaultDomain?: 'accessories' | 'products';
+  onSuccess?: () => void;
 }
 
-export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
+export function AddProductDrawer({ isOpen, onClose, defaultDomain, onSuccess }: AddProductDrawerProps) {
   const { createProduct, isCreating } = useProducts({ page: 1, limit: 10 }, { enabled: false });
   const fetchProducts = useInventoryStore((state) => state.fetchProducts);
   const user = useAuthStore((s) => s.user);
@@ -36,6 +40,8 @@ export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [isLoadingBranches, setIsLoadingBranches] = useState<boolean>(false);
   const [branchLoadError, setBranchLoadError] = useState<string | null>(null);
+  const [accessoryCategories, setAccessoryCategories] = useState<AccessoryCategory[]>([]);
+  const [accTypeIds, setAccTypeIds] = useState<Set<string>>(new Set());
 
   const [formData, setFormData] = useState({
     name: '',
@@ -49,6 +55,7 @@ export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
     companyId: '',
     colorId: '',
     qualityId: '',
+    accessoryCategoryId: '',
     
     quantity: '',
     branchId: '',
@@ -157,6 +164,38 @@ export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
     }
   }, [isOpen]);
 
+  // Load product types (to identify ACC) and active Accessories subcategories when open
+  useEffect(() => {
+    let cancelled = false;
+    if (!isOpen) return;
+    Promise.all([
+      categoryService.getCategories().catch(() => []),
+      productService.getAccessoryCategories(false).catch(() => []),
+    ]).then(([cats, accCats]) => {
+      if (cancelled) return;
+      const accIds = new Set<string>();
+      let firstAccId = '';
+      for (const c of cats as any[]) {
+        const code = String(c.code || '').toUpperCase();
+        const name = String(c.name || '').toLowerCase();
+        if (code === 'ACC' || name.includes('accessor')) {
+          accIds.add(c.id);
+          if (!firstAccId) firstAccId = c.id;
+        }
+      }
+      setAccTypeIds(accIds);
+      setAccessoryCategories(accCats);
+      if (defaultDomain === 'accessories' && firstAccId) {
+        setFormData((prev) => ({ ...prev, categoryId: firstAccId }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, defaultDomain]);
+
+  const isAccessoryType = accTypeIds.has(formData.categoryId);
+
   // Add ESC key listener
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
@@ -201,9 +240,11 @@ export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
         branch_id: formData.branchId || undefined,
         lowStockThreshold: Number(formData.minStockThreshold) || 2,
         compatible_models: formData.compatibleModels,
+        accessoryCategoryId: isAccessoryType && formData.accessoryCategoryId ? formData.accessoryCategoryId : undefined,
       });
       
-      toast.success('Product created! Ready for next product.');
+      toast.success(defaultDomain === 'accessories' ? 'Accessory created! Ready for next item.' : 'Product created! Ready for next product.');
+      onSuccess?.();
 
       // Refresh products table in background so new item appears immediately
       try {
@@ -437,6 +478,23 @@ export function AddProductDrawer({ isOpen, onClose }: AddProductDrawerProps) {
                       <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Quality</label>
                       <DynamicMasterSelect tabIndex={8} showAddButton hideAllOption entity="quality" value={formData.qualityId} onChange={(v) => handleChange('qualityId', v)} />
                     </div>
+                    {isAccessoryType && (
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Accessory Subcategory</label>
+                        <select
+                          value={formData.accessoryCategoryId}
+                          onChange={(e) => handleChange('accessoryCategoryId', e.target.value)}
+                          className="block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm focus:ring-[#006970] focus:border-[#006970] dark:bg-gray-800 dark:text-white sm:text-sm"
+                        >
+                          <option value="">Uncategorized</option>
+                          {accessoryCategories.map((cat) => (
+                            <option key={cat.id} value={cat.id}>
+                              {cat.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
               </section>

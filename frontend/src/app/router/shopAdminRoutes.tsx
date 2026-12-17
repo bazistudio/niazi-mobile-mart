@@ -14,6 +14,7 @@ import { InventoryLowStockPage } from '@/pages/dashboard/shop-admin/inventory/In
 import { InventoryDemandPage } from '@/pages/dashboard/shop-admin/inventory/InventoryDemandPage';
 import { InventoryPurchasesPage } from '@/pages/dashboard/shop-admin/inventory/InventoryPurchasesPage';
 import { MobileInventoryPage } from '@/pages/dashboard/shop-admin/MobileInventoryPage';
+import { AccessoriesPage } from '@/pages/dashboard/shop-admin/AccessoriesPage';
 import { AddMobilePage } from '@/pages/dashboard/shop-admin/AddMobilePage';
 import { MobileSalePage } from '@/pages/dashboard/shop-admin/MobileSalePage';
 import { MobileSaleHistoryPage } from '@/pages/dashboard/shop-admin/MobileSaleHistoryPage';
@@ -102,6 +103,16 @@ export const shopAdminCoreRoutes = (
       <Route path="purchases" element={<InventoryPurchasesPage />} />
       <Route path="import" element={<Navigate to="/dashboard/shop-admin/inventory/demand" replace />} />
     </Route>
+
+    {/* Dedicated Accessories Inventory */}
+    <Route
+      path="accessories"
+      element={
+        <PermissionGuard requiredPermission={PERMISSIONS.INVENTORY_VIEW} fallbackPath="/dashboard/shop-admin">
+          <AccessoriesPage />
+        </PermissionGuard>
+      }
+    />
 
     {/* Dedicated Mobile Inventory & Serialized Asset Management */}
     <Route

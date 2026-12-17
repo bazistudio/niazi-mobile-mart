@@ -1073,6 +1073,16 @@ async function main(): Promise<void> {
         const quantity = Number(req.body?.quantity ?? 0);
         const reason = req.body?.reason as string | undefined;
         const notes = req.body?.notes as string | undefined;
+        const rawDomain = req.body?.domain;
+        let domain: 'accessories' | null = null;
+        if (rawDomain !== undefined && rawDomain !== null && rawDomain !== '') {
+          const normalized = String(rawDomain).trim().toLowerCase();
+          if (normalized !== 'accessories') {
+            res.status(400).json({ error: `Unsupported transfer domain '${rawDomain}'. Allowed value: 'accessories'` });
+            return;
+          }
+          domain = 'accessories';
+        }
 
         if (!sourceId || !sourceId.trim()) {
           res.status(400).json({ error: 'source_branch_id is required' });
@@ -1120,6 +1130,7 @@ async function main(): Promise<void> {
           quantity,
           reason: reason ?? null,
           notes: notes ?? null,
+          domain,
         }, identity.user_id);
 
         res.status(200).json(result);
