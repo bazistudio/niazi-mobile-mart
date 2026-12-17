@@ -48,6 +48,7 @@ import { createCustomerRouter, createCustomerV1Router } from './routes/customer.
 import { createHistoryRouter } from './routes/history.routes';
 import { createReturnsRouter } from './routes/returns.routes';
 import { createCashRouter } from './routes/cash.routes';
+import { createInventoryAuditRouter } from './routes/inventory-audit.routes';
 import { createReportsRouter } from './routes/reports.routes';
 import { createSearchRouter } from './routes/search.routes';
 import { buildAuthRouter } from './routes/auth.routes';
@@ -337,6 +338,11 @@ async function main(): Promise<void> {
   const cashRouter = createCashRouter(pool);
   app.use('/api/cash', cashRouter);
   app.use('/api/v1/cash', cashRouter);
+
+  // Persistent multi-day Inventory Audit routes (Stage IA-2)
+  const inventoryAuditRouter = createInventoryAuditRouter(pool);
+  app.use('/api/v1/inventory/audits', inventoryAuditRouter);
+  app.use('/api/inventory/audits', inventoryAuditRouter);
 
   const reportsRouter = createReportsRouter(pool);
   app.use('/api/reports', reportsRouter);
