@@ -156,10 +156,22 @@ describe('SEC-01: Organization boundary enforcement on GET /:id and PUT /:id', (
     // ── Mock pool: satisfies buildAuthMiddleware's user-active DB check ──
     const mockPool = {
       query: async (sql: string, params: unknown[]) => {
-        if (sql.includes('SELECT is_active, status, role FROM users')) {
+        if (sql.includes('FROM users u') && sql.includes('LEFT JOIN branches b')) {
           const userId = params?.[0];
-          const role = userId === USER_STAFF_A ? 'CASHIER' : 'ADMIN';
-          return { rows: [{ is_active: true, status: 'ACTIVE', role }] };
+          const isStaff = userId === USER_STAFF_A;
+          const role = isStaff ? 'CASHIER' : 'ADMIN';
+          return {
+            rows: [
+              {
+                is_active: true,
+                status: 'ACTIVE',
+                role,
+                branch_id: isStaff ? BRANCH_A_ID : null,
+                resolved_branch_id: isStaff ? BRANCH_A_ID : null,
+                branch_organization_id: isStaff ? ORG_A_ID : null,
+              },
+            ],
+          };
         }
         return { rows: [] };
       },
