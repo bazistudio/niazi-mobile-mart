@@ -129,6 +129,11 @@ export const InventoryAuditTab: React.FC = () => {
     (branchId ? `Branch (${branchId.slice(0, 8)})` : 'No Branch Selected');
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [brandFilter, setBrandFilter] = useState('');
+  const [companyFilter, setCompanyFilter] = useState('');
+  const [colorFilter, setColorFilter] = useState('');
+  const [qualityFilter, setQualityFilter] = useState('');
   const [varianceFilter, setVarianceFilter] = useState<VarianceFilter>('all');
   const [auditDate, setAuditDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [sessionId, setSessionId] = useState<string>(() => generateSessionId());
@@ -137,12 +142,12 @@ export const InventoryAuditTab: React.FC = () => {
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
 
-  // Load inventory for the selected branch if needed (read-only)
+  // Load all inventory products (including 0-stock) for the selected branch
   useEffect(() => {
-    if (canViewStock && branchId && products.length === 0 && status === 'idle') {
+    if (canViewStock && branchId && products.length === 0) {
       void fetchProducts?.();
     }
-  }, [canViewStock, branchId, products.length, status, fetchProducts]);
+  }, [canViewStock, branchId, products.length, fetchProducts]);
 
   // Isolate and restore branch + user session when branchId or userId changes
   useEffect(() => {
@@ -236,11 +241,15 @@ export const InventoryAuditTab: React.FC = () => {
     }
   }, [branchId, userId, sessionId, branchName, auditorName, auditDate, lastSavedAt, entries]);
 
-  const handleStartNewAudit = useCallback(() => {
+  const handleStartNewAudit = useCallback(async () => {
     if (!branchId || !userId) return;
+    if (fetchProducts) {
+      await fetchProducts();
+    }
+    const latestProducts = useInventoryStore.getState().products;
     const freshId = generateSessionId();
     const freshEntries: Record<string, AuditItemEntry> = {};
-    for (const p of products) {
+    for (const p of latestProducts) {
       const pid = p.id || (p as any)._id;
       if (!pid) continue;
       freshEntries[pid] = {
@@ -253,8 +262,8 @@ export const InventoryAuditTab: React.FC = () => {
     setAuditDate(new Date().toISOString().slice(0, 10));
     setEntries(freshEntries);
     setLastSavedAt(null);
-    toast.success(`Started new audit session ${freshId} (previous drafts preserved).`);
-  }, [branchId, userId, products]);
+    toast.success(`Started new audit ${freshId} with ${latestProducts.length} product(s) (including 0 stock).`);
+  }, [branchId, userId, fetchProducts]);
 
   const handleSelectSession = useCallback(
     (targetSessionId: string) => {
@@ -324,6 +333,31 @@ export const InventoryAuditTab: React.FC = () => {
     });
   };
 
+  const handleAuditQuickAction = (productId: string, systemSnapshot: number, action: 'match' | 'surplus' | 'short') => {
+    setEntries((prev) => {
+      const current = prev[productId] || { systemSnapshot, physicalInput: '', note: '' };
+      const parsed = parsePhysicalQty(current.physicalInput);
+      let nextQty: number;
+      if (action === 'match') {
+        nextQty = systemSnapshot;
+      } else if (action === 'surplus') {
+        // If auditor already entered a surplus quantity (> systemSnapshot), keep their exact manual count
+        nextQty = parsed !== null && parsed > systemSnapshot ? parsed : systemSnapshot + 1;
+      } else {
+        if (systemSnapshot <= 0) {
+          toast('Stock is already 0 — enter Audit Quantity or mark Match/Surplus.', { icon: 'ℹ️' });
+          return prev;
+        }
+        // If auditor already entered a shortage quantity (< systemSnapshot), keep their exact manual count
+        nextQty = parsed !== null && parsed < systemSnapshot ? parsed : Math.max(0, systemSnapshot - 1);
+      }
+      return {
+        ...prev,
+        [productId]: { ...current, systemSnapshot, physicalInput: String(nextQty) },
+      };
+    });
+  };
+
   const auditRows = useMemo(() => {
     return products.map((p) => {
       const pid = p.id || (p as any)._id || '';
@@ -340,7 +374,13 @@ export const InventoryAuditTab: React.FC = () => {
               ? 'surplus'
               : 'shortage';
 
-      const specs = [p.category, p.brand, p.company, p.color, p.quality]
+      const category = p.category || '-';
+      const brand = p.brand || '-';
+      const company = p.company || '-';
+      const color = p.color || '-';
+      const quality = p.quality || '-';
+
+      const specs = [category, brand, company, color, quality]
         .filter((v) => v && v !== '-' && String(v).toLowerCase() !== 'uncategorized')
         .join(' • ');
 
@@ -349,6 +389,11 @@ export const InventoryAuditTab: React.FC = () => {
         name: p.name || 'Unnamed Product',
         sku: p.sku || '',
         barcode: p.barcode || '',
+        category,
+        brand,
+        company,
+        color,
+        quality,
         specs,
         liveStock,
         systemSnapshot: entry.systemSnapshot,
@@ -361,6 +406,18 @@ export const InventoryAuditTab: React.FC = () => {
       };
     });
   }, [products, entries]);
+
+  const specOptions = useMemo(() => {
+    const uniq = (vals: string[]) =>
+      Array.from(new Set(vals.filter((v) => v && v !== '-'))).sort((a, b) => a.localeCompare(b));
+    return {
+      categories: uniq(auditRows.map((r) => r.category)),
+      brands: uniq(auditRows.map((r) => r.brand)),
+      companies: uniq(auditRows.map((r) => r.company)),
+      colors: uniq(auditRows.map((r) => r.color)),
+      qualities: uniq(auditRows.map((r) => r.quality)),
+    };
+  }, [auditRows]);
 
   const summary = useMemo(() => {
     let counted = 0;
@@ -397,6 +454,11 @@ export const InventoryAuditTab: React.FC = () => {
     const q = searchQuery.trim().toLowerCase();
     return auditRows.filter((row) => {
       if (varianceFilter !== 'all' && row.state !== varianceFilter) return false;
+      if (categoryFilter && row.category !== categoryFilter) return false;
+      if (brandFilter && row.brand !== brandFilter) return false;
+      if (companyFilter && row.company !== companyFilter) return false;
+      if (colorFilter && row.color !== colorFilter) return false;
+      if (qualityFilter && row.quality !== qualityFilter) return false;
       if (!q) return true;
       return (
         row.name.toLowerCase().includes(q) ||
@@ -405,7 +467,7 @@ export const InventoryAuditTab: React.FC = () => {
         row.specs.toLowerCase().includes(q)
       );
     });
-  }, [auditRows, searchQuery, varianceFilter]);
+  }, [auditRows, searchQuery, varianceFilter, categoryFilter, brandFilter, companyFilter, colorFilter, qualityFilter]);
 
   const handlePrintReport = () => {
     const win = window.open('', '_blank', 'width=960,height=740');
@@ -640,19 +702,89 @@ export const InventoryAuditTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Search & Variance Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[220px] max-w-md">
+      {/* 5-Spec Filter Bar + Search & Reset */}
+      <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl p-2.5">
+        <select
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200"
+        >
+          <option value="">Category</option>
+          {specOptions.categories.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </select>
+        <select
+          value={brandFilter}
+          onChange={(e) => setBrandFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200"
+        >
+          <option value="">Brand</option>
+          {specOptions.brands.map((b) => (
+            <option key={b} value={b}>{b}</option>
+          ))}
+        </select>
+        <select
+          value={companyFilter}
+          onChange={(e) => setCompanyFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200"
+        >
+          <option value="">Company</option>
+          {specOptions.companies.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </select>
+        <select
+          value={colorFilter}
+          onChange={(e) => setColorFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200"
+        >
+          <option value="">Color</option>
+          {specOptions.colors.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </select>
+        <select
+          value={qualityFilter}
+          onChange={(e) => setQualityFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200"
+        >
+          <option value="">Quality</option>
+          {specOptions.qualities.map((q) => (
+            <option key={q} value={q}>{q}</option>
+          ))}
+        </select>
+
+        <div className="relative flex-1 min-w-[200px]">
           <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by product name, SKU, or barcode..."
-            className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-xs text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#006970]"
+            placeholder="Search product, SKU, or barcode..."
+            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#006970]"
           />
         </div>
 
+        <button
+          type="button"
+          onClick={() => {
+            setCategoryFilter('');
+            setBrandFilter('');
+            setCompanyFilter('');
+            setColorFilter('');
+            setQualityFilter('');
+            setSearchQuery('');
+            setVarianceFilter('all');
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800"
+        >
+          ✕ Reset
+        </button>
+      </div>
+
+      {/* Variance Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {(['all', 'uncounted', 'matched', 'surplus', 'shortage'] as VarianceFilter[]).map((f) => (
             <button
@@ -679,23 +811,28 @@ export const InventoryAuditTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Audit Table */}
+      {/* Audit Table (No payment/price columns — Product + 5 Specs + Qty + Match/Surplus/Short Actions) */}
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-xl overflow-x-auto">
         {status === 'loading' && products.length === 0 ? (
           <div className="p-8 text-center text-xs text-gray-500">Loading branch inventory...</div>
         ) : filteredRows.length === 0 ? (
           <div className="p-8 text-center text-xs text-gray-500">
-            No products match the current search or variance filter.
+            No products match the current search or filter. Click &ldquo;Start New Audit&rdquo; to load all branch products.
           </div>
         ) : (
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/50 text-[11px] uppercase text-gray-500">
-                <th className="py-2.5 px-3">Product &amp; Specs</th>
-                <th className="py-2.5 px-3 text-right w-28">System Snapshot</th>
-                <th className="py-2.5 px-3 text-right w-32">Physical Count</th>
-                <th className="py-2.5 px-3 text-right w-28">Variance</th>
-                <th className="py-2.5 px-3 w-56">Audit Note</th>
+                <th className="py-2.5 px-3">Product Name</th>
+                <th className="py-2.5 px-2">Category</th>
+                <th className="py-2.5 px-2">Brand</th>
+                <th className="py-2.5 px-2">Company</th>
+                <th className="py-2.5 px-2">Color</th>
+                <th className="py-2.5 px-2">Quality</th>
+                <th className="py-2.5 px-2 text-right">Current Qty</th>
+                <th className="py-2.5 px-2 text-right">Audit Quantity</th>
+                <th className="py-2.5 px-3 text-center">Audit Action</th>
+                <th className="py-2.5 px-3 text-right">Status / Var</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
@@ -703,57 +840,78 @@ export const InventoryAuditTab: React.FC = () => {
                 <tr key={row.id} className="hover:bg-gray-50/70 dark:hover:bg-gray-800/30">
                   <td className="py-2.5 px-3">
                     <div className="font-bold text-gray-900 dark:text-white">{row.name}</div>
-                    {(row.sku || row.barcode) && (
-                      <div className="text-[10px] text-gray-500">
-                        {row.sku ? `SKU: ${row.sku}` : ''}
-                        {row.sku && row.barcode ? ' • ' : ''}
-                        {row.barcode ? `Barcode: ${row.barcode}` : ''}
-                      </div>
-                    )}
-                    {row.specs && <div className="text-[10px] text-gray-400">{row.specs}</div>}
+                    {row.sku && <div className="text-[10px] text-gray-500">{row.sku}</div>}
                   </td>
-                  <td className="py-2.5 px-3 text-right font-bold tabular-nums text-gray-900 dark:text-white">
-                    <div>{row.systemSnapshot}</div>
-                    {row.liveDiffers && (
-                      <div
-                        className="text-[10px] font-semibold text-amber-600 dark:text-amber-400"
-                        title="Live stock changed after this audit session started; baseline snapshot preserved."
-                      >
-                        Live: {row.liveStock}
-                      </div>
-                    )}
+                  <td className="py-2.5 px-2 text-gray-700 dark:text-gray-300">{row.category}</td>
+                  <td className="py-2.5 px-2 text-gray-700 dark:text-gray-300 font-medium">{row.brand}</td>
+                  <td className="py-2.5 px-2 text-gray-700 dark:text-gray-300">{row.company}</td>
+                  <td className="py-2.5 px-2 text-gray-700 dark:text-gray-300">{row.color}</td>
+                  <td className="py-2.5 px-2 text-gray-700 dark:text-gray-300">{row.quality}</td>
+                  <td className="py-2.5 px-2 text-right font-bold tabular-nums text-gray-900 dark:text-white">
+                    <span className={row.systemSnapshot === 0 ? 'text-red-600 dark:text-red-400' : ''}>
+                      {row.systemSnapshot}
+                    </span>
                   </td>
-                  <td className="py-2.5 px-3 text-right">
+                  <td className="py-2.5 px-2 text-right">
                     <input
                       type="text"
                       inputMode="decimal"
                       value={row.physicalInput}
                       onChange={(e) => handlePhysicalChange(row.id, e.target.value)}
-                      placeholder="Uncounted"
-                      className="w-24 px-2 py-1 text-right rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-bold tabular-nums text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#006970]"
+                      placeholder="Audit Qty"
+                      className="w-20 px-2 py-1 text-right rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-bold tabular-nums text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#006970]"
                     />
+                  </td>
+                  <td className="py-2.5 px-3">
+                    <div className="flex items-center justify-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleAuditQuickAction(row.id, row.systemSnapshot, 'match')}
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                          row.state === 'matched'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                        }`}
+                      >
+                        Match
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAuditQuickAction(row.id, row.systemSnapshot, 'surplus')}
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                          row.state === 'surplus'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800'
+                        }`}
+                      >
+                        Surplus
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAuditQuickAction(row.id, row.systemSnapshot, 'short')}
+                        disabled={row.systemSnapshot === 0}
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40 ${
+                          row.state === 'shortage'
+                            ? 'bg-red-600 text-white'
+                            : 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
+                        }`}
+                      >
+                        Short
+                      </button>
+                    </div>
                   </td>
                   <td className="py-2.5 px-3 text-right font-black tabular-nums">
                     {row.variance === null ? (
                       <span className="text-gray-400 font-medium">Uncounted</span>
                     ) : row.variance === 0 ? (
                       <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> 0
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Match
                       </span>
                     ) : row.variance > 0 ? (
                       <span className="text-blue-600 dark:text-blue-400">+{row.variance}</span>
                     ) : (
                       <span className="text-red-600 dark:text-red-400">{row.variance}</span>
                     )}
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <input
-                      type="text"
-                      value={row.note}
-                      onChange={(e) => handleNoteChange(row.id, e.target.value)}
-                      placeholder="Optional note..."
-                      className="w-full px-2 py-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-700 dark:text-gray-200 focus:outline-none focus:ring-1 focus:ring-[#006970]"
-                    />
                   </td>
                 </tr>
               ))}
