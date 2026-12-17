@@ -253,7 +253,7 @@ export async function getAuditSessionWithItems(
      FROM inventory_audit_items i
      JOIN products p ON p.id = i.product_id
      LEFT JOIN stock s ON s.product_id = i.product_id AND s.branch_id = $2
-     LEFT JOIN categories cat ON cat.id = p.category_id
+     LEFT JOIN product_types cat ON cat.id = p.type_id
      LEFT JOIN brands br ON br.id = p.brand_id
      LEFT JOIN companies comp ON comp.id = p.company_id
      LEFT JOIN colors col ON col.id = p.color_id
