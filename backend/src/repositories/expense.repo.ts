@@ -690,7 +690,7 @@ export class ExpenseRepo {
                 e.payment_method, e.description,
                 e.notes, e.expense_date, e.status, e.performed_by,
                 u.name AS performed_by_name, u.role AS performed_by_role,
-                e.created_at, e.updated_at
+                e.created_at, e.updated_at, e.account_id
          FROM expenses e
          LEFT JOIN expense_categories ec ON ec.id = e.category_id
          LEFT JOIN users u ON u.id = e.performed_by
@@ -709,14 +709,19 @@ export class ExpenseRepo {
 
       const now = new Date().toISOString();
 
-      // 2. Mark as CANCELLED (append-only, immutable record)
-      await client.query(
-        `UPDATE expenses SET status = 'CANCELLED', updated_at = $1 WHERE id = $2`,
+      // 2. Mark as CANCELLED (append-only, immutable record; conditional guard prevents double-cancel)
+      const cancelRes = await client.query(
+        `UPDATE expenses SET status = 'CANCELLED', updated_at = $1 WHERE id = $2 AND status <> 'CANCELLED'`,
         [now, id]
       );
+      if (cancelRes.rowCount === 0) {
+        throw new ExpenseRepoError(`Expense '${id}' is already cancelled`, 409, 'ALREADY_CANCELLED');
+      }
 
-      // 3. Compensating cash movement IN for CASH payments
-      // Workstream B: require an open session for the compensating movement too
+      // 3. Compensating financial movement (atomic within same transaction)
+      // - CASH: require an open session -> INSERT cash_movements IN
+      // - Digital: lock business_accounts -> INSERT compensating account_ledger_entries EXPENSE_PAYMENT IN
+      const DIGITAL_EXPENSE_METHODS = new Set(['BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH', 'CARD']);
       if (existing.payment_method === 'CASH') {
         const sessionResult = await client.query<{ id: string }>(
           `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1 FOR UPDATE`,
@@ -747,6 +752,54 @@ export class ExpenseRepo {
             `Cancellation of expense ${existing.expense_number}`,
             userId ?? null,
             now,
+          ]
+        );
+      } else if (DIGITAL_EXPENSE_METHODS.has(existing.payment_method)) {
+        if (!existing.account_id) {
+          throw new ExpenseRepoError(
+            'Digital expense is missing linked business account (account_id); cannot reverse ledger entry.',
+            422,
+            'MISSING_ACCOUNT_ID'
+          );
+        }
+        const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+          `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+          [existing.account_id]
+        );
+        if (acctRes.rows.length === 0) {
+          throw new ExpenseRepoError('Linked business account not found.', 404, 'ACCOUNT_NOT_FOUND');
+        }
+        const acct = acctRes.rows[0]!;
+        if (organizationId && acct.organization_id !== organizationId) {
+          throw new ExpenseRepoError(
+            'Linked business account belongs to another organization.',
+            403,
+            'ACCOUNT_ORG_MISMATCH'
+          );
+        }
+
+        const balRes = await client.query<{ balance: string }>(
+          `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+           FROM account_ledger_entries WHERE account_id = $1`,
+          [acct.id]
+        );
+        const reversalAmount = Number(existing.amount);
+        const balanceAfter = Number(balRes.rows[0]?.balance ?? 0) + reversalAmount;
+
+        await client.query(
+          `INSERT INTO account_ledger_entries
+             (organization_id, account_id, branch_id, entry_type, direction,
+              amount, balance_after, reference_type, reference_number, description, performed_by)
+           VALUES ($1, $2, $3, 'EXPENSE_PAYMENT', 'IN', $4, $5, 'EXPENSE_CANCELLATION', $6, $7, $8)`,
+          [
+            acct.organization_id,
+            acct.id,
+            existing.branch_id,
+            reversalAmount,
+            balanceAfter,
+            existing.expense_number,
+            `Cancellation reversal of expense ${existing.expense_number}`,
+            userId ?? null,
           ]
         );
       }
@@ -827,7 +880,7 @@ export class ExpenseRepo {
                 e.payment_method, e.description,
                 e.notes, e.expense_date, e.status, e.performed_by,
                 u.name AS performed_by_name, u.role AS performed_by_role,
-                e.created_at, e.updated_at
+                e.created_at, e.updated_at, e.account_id
          FROM expenses e
          LEFT JOIN expense_categories ec ON ec.id = e.category_id
          LEFT JOIN users u ON u.id = e.performed_by
@@ -862,6 +915,38 @@ export class ExpenseRepo {
         : existing.payment_method;
       const oldPaymentMethod = existing.payment_method;
       const oldAmount = existing.amount;
+
+      // EXP-FIX-2 (DEF-EXP-LIFECYCLE-02): Digital expenses are financially immutable after creation.
+      // Reject financial-field edits on digital expenses and any CASH <-> digital payment-method transitions
+      // before any UPDATE is executed. Use cancellation and recreate instead.
+      const DIGITAL_EXPENSE_METHODS = new Set(['BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH', 'CARD']);
+      const wasDigital = DIGITAL_EXPENSE_METHODS.has(oldPaymentMethod);
+      const isDigital = DIGITAL_EXPENSE_METHODS.has(newPaymentMethod);
+      const requestedAccountId = (dto as { account_id?: string | null }).account_id;
+
+      if (wasDigital) {
+        const amountChanged = dto.amount !== undefined && Number(dto.amount) !== Number(oldAmount);
+        const methodChanged =
+          dto.payment_method !== undefined &&
+          dto.payment_method !== null &&
+          newPaymentMethod !== oldPaymentMethod;
+        const accountChanged =
+          requestedAccountId !== undefined && requestedAccountId !== (existing.account_id ?? null);
+
+        if (amountChanged || methodChanged || accountChanged) {
+          throw new ExpenseRepoError(
+            'Digital expense financial fields (amount, payment_method, account_id) cannot be edited. Cancel the expense and create a new one.',
+            422,
+            'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+          );
+        }
+      } else if (isDigital) {
+        throw new ExpenseRepoError(
+          'Cannot change a non-digital expense to a digital payment method. Cancel the expense and create a new one.',
+          422,
+          'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+        );
+      }
 
       // CONCURRENCY-01: Repository-level invariant enforcement (amount = qty × unit_price).
       // This check runs AFTER the FOR UPDATE row lock is acquired, using the latest persisted

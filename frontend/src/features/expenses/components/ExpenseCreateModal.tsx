@@ -474,6 +474,11 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
       return;
     }
 
+    if (isDigitalMethod && !selectedAccountId) {
+      toast.error('Please select a business account for digital expenses');
+      return;
+    }
+
     // Collect previously added items + any valid currently-entered item
     const allItems: ExpenseDraftItem[] = [...items];
     const hasPendingEntry = amount.trim() !== '' || description.trim() !== '';

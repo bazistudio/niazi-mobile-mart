@@ -15,6 +15,7 @@ import { Pool } from 'pg';
 
 import { issueToken } from '../services/jwt.service';
 import { buildExpenseRouter } from '../routes/expense.routes';
+import { ExpenseRepo, ExpenseRepoError } from '../repositories/expense.repo';
 
 const ORG_A = 'org-a-exp1';
 const ORG_B = 'org-b-exp1';
@@ -289,5 +290,362 @@ describe('Stage EXP-FIX-1 — Expense Financial Integration & Authorization', ()
     assert.equal(ledgerEntries.length, 1);
     assert.equal(ledgerEntries[0]!['balance_after'], 18500); // 20000 - 1500
     assert.equal(cashMovements.length, 0);
+  });
+});
+
+describe('Stage EXP-FIX-2 — Digital Expense Cancellation & Edit Protection', () => {
+  interface StoredExpense {
+    id: string;
+    expense_number: string;
+    category_id: string;
+    branch_id: string;
+    branch_organization_id: string;
+    amount: number;
+    quantity: number | null;
+    unit_price: number | null;
+    payment_method: string;
+    description: string | null;
+    notes: string | null;
+    expense_date: string;
+    status: string;
+    performed_by: string | null;
+    account_id: string | null;
+  }
+
+  function createStatefulHarness(initialExpense: StoredExpense, initialLedgerBalance = 18500) {
+    let expense: StoredExpense = { ...initialExpense };
+    let pendingExpense: StoredExpense | null = null;
+    const committedLedger: Array<Record<string, unknown>> = [
+      {
+        account_id: initialExpense.account_id,
+        entry_type: 'EXPENSE_PAYMENT',
+        direction: 'OUT',
+        amount: initialExpense.amount,
+        balance_after: initialLedgerBalance,
+      },
+    ];
+    let pendingLedger: Array<Record<string, unknown>> = [];
+    const committedCash: Array<Record<string, unknown>> = [];
+    let pendingCash: Array<Record<string, unknown>> = [];
+    const txEvents: string[] = [];
+    let updateExecutions = 0;
+    let failOnLedgerInsert = false;
+    let failOnExpenseStatusUpdate = false;
+
+    const query = async (sqlText: string, params: unknown[] = []) => {
+      const sql = sqlText.replace(/\s+/g, ' ').trim();
+      if (sql === 'BEGIN') {
+        txEvents.push('BEGIN');
+        pendingExpense = { ...expense };
+        pendingLedger = [];
+        pendingCash = [];
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql === 'COMMIT') {
+        txEvents.push('COMMIT');
+        if (pendingExpense) expense = pendingExpense;
+        committedLedger.push(...pendingLedger);
+        committedCash.push(...pendingCash);
+        pendingExpense = null;
+        pendingLedger = [];
+        pendingCash = [];
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql === 'ROLLBACK') {
+        txEvents.push('ROLLBACK');
+        pendingExpense = null;
+        pendingLedger = [];
+        pendingCash = [];
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (sql.includes('FROM expenses e') && sql.includes('WHERE e.id = $1')) {
+        const cur = pendingExpense ?? expense;
+        if (params[0] !== cur.id) return { rows: [], rowCount: 0 };
+        return {
+          rows: [
+            {
+              ...cur,
+              category_name: 'Utility',
+              branch_name: 'Main Branch',
+              performed_by_name: 'Admin',
+              performed_by_role: 'ADMIN',
+              created_at: '2026-12-17T10:00:00Z',
+              updated_at: '2026-12-17T10:00:00Z',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+
+      if (sql.startsWith("UPDATE expenses SET status = 'CANCELLED'")) {
+        updateExecutions += 1;
+        if (failOnExpenseStatusUpdate) throw new Error('Simulated status update failure');
+        if (!pendingExpense || pendingExpense.status === 'CANCELLED') {
+          return { rows: [], rowCount: 0 };
+        }
+        pendingExpense.status = 'CANCELLED';
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (sql.startsWith('UPDATE expenses SET')) {
+        updateExecutions += 1;
+        if (pendingExpense) {
+          if (sql.includes('description =')) pendingExpense.description = String(params[0]);
+          if (sql.includes('amount =')) pendingExpense.amount = Number(params[0]);
+        }
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (sql.includes('FROM cash_sessions WHERE branch_id = $1')) {
+        return { rows: [{ id: 'sess-open-1' }], rowCount: 1 };
+      }
+
+      if (sql.startsWith('INSERT INTO cash_movements')) {
+        pendingCash.push({
+          direction: sql.includes("'IN'") ? 'IN' : 'OUT',
+          amount: params[3],
+          branch_id: params[2],
+        });
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (sql.includes('FROM business_accounts WHERE id = $1 FOR UPDATE')) {
+        if (params[0] === ACCT_OK) {
+          return { rows: [{ id: ACCT_OK, organization_id: ORG_A, is_active: true }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (sql.includes('FROM account_ledger_entries WHERE account_id = $1')) {
+        return { rows: [{ balance: String(initialLedgerBalance) }], rowCount: 1 };
+      }
+
+      if (sql.startsWith('INSERT INTO account_ledger_entries')) {
+        if (failOnLedgerInsert) throw new Error('Simulated ledger insert failure');
+        pendingLedger.push({
+          organization_id: params[0],
+          account_id: params[1],
+          branch_id: params[2],
+          entry_type: 'EXPENSE_PAYMENT',
+          direction: sql.includes("'IN'") ? 'IN' : 'OUT',
+          amount: params[3],
+          balance_after: params[4],
+          reference_type: sql.includes("'EXPENSE_CANCELLATION'") ? 'EXPENSE_CANCELLATION' : 'EXPENSE',
+          reference_number: params[5],
+        });
+        return { rows: [], rowCount: 1 };
+      }
+
+      return { rows: [], rowCount: 0 };
+    };
+
+    const client = { query, release: () => {} };
+    const pool = { query, connect: async () => client } as unknown as Pool;
+    return {
+      repo: new ExpenseRepo(pool),
+      getExpense: () => expense,
+      committedLedger,
+      committedCash,
+      txEvents,
+      getUpdateExecutions: () => updateExecutions,
+      setFailOnLedgerInsert: (v: boolean) => { failOnLedgerInsert = v; },
+      setFailOnExpenseStatusUpdate: (v: boolean) => { failOnExpenseStatusUpdate = v; },
+    };
+  }
+
+  it('cancels a digital expense atomically with 1 compensating EXPENSE_PAYMENT IN entry, preserves original OUT, and blocks duplicate cancellation', async () => {
+    const h = createStatefulHarness({
+      id: 'exp-dig-1',
+      expense_number: 'EXP-000101',
+      category_id: CAT_1,
+      branch_id: BRANCH_MAIN,
+      branch_organization_id: ORG_A,
+      amount: 1500,
+      quantity: 1,
+      unit_price: 1500,
+      payment_method: 'EASYPAISA',
+      description: 'Internet Bill',
+      notes: null,
+      expense_date: '2026-12-17',
+      status: 'COMPLETED',
+      performed_by: 'u-admin',
+      account_id: ACCT_OK,
+    }, 18500);
+
+    const cancelled = await h.repo.cancelExpense('exp-dig-1', 'u-admin', ORG_A, 'Duplicate entry');
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.deepEqual(h.txEvents, ['BEGIN', 'COMMIT']);
+    assert.equal(h.committedCash.length, 0);
+    // Original OUT preserved + exactly 1 compensating IN added
+    assert.equal(h.committedLedger.length, 2);
+    assert.equal(h.committedLedger[0]!['direction'], 'OUT');
+    assert.equal(h.committedLedger[1]!['direction'], 'IN');
+    assert.equal(h.committedLedger[1]!['entry_type'], 'EXPENSE_PAYMENT');
+    assert.equal(h.committedLedger[1]!['account_id'], ACCT_OK);
+    assert.equal(h.committedLedger[1]!['amount'], 1500);
+    assert.equal(h.committedLedger[1]!['balance_after'], 20000); // 18500 + 1500 restored
+
+    // Repeated cancellation must fail with 409 ALREADY_CANCELLED and insert NO second reversal
+    await assert.rejects(
+      () => h.repo.cancelExpense('exp-dig-1', 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 409 && err.code === 'ALREADY_CANCELLED'
+    );
+    assert.equal(h.committedLedger.length, 2);
+  });
+
+  it('rolls back digital cancellation if ledger reversal insert fails or status update fails', async () => {
+    const h1 = createStatefulHarness({
+      id: 'exp-dig-rb1',
+      expense_number: 'EXP-000102',
+      category_id: CAT_1,
+      branch_id: BRANCH_MAIN,
+      branch_organization_id: ORG_A,
+      amount: 1500,
+      quantity: 1,
+      unit_price: 1500,
+      payment_method: 'BANK_TRANSFER',
+      description: 'Rent',
+      notes: null,
+      expense_date: '2026-12-17',
+      status: 'COMPLETED',
+      performed_by: 'u-admin',
+      account_id: ACCT_OK,
+    }, 18500);
+    h1.setFailOnLedgerInsert(true);
+
+    await assert.rejects(() => h1.repo.cancelExpense('exp-dig-rb1', 'u-admin', ORG_A));
+    assert.deepEqual(h1.txEvents, ['BEGIN', 'ROLLBACK']);
+    assert.equal(h1.getExpense().status, 'COMPLETED');
+    assert.equal(h1.committedLedger.length, 1);
+
+    const h2 = createStatefulHarness({
+      id: 'exp-dig-rb2',
+      expense_number: 'EXP-000103',
+      category_id: CAT_1,
+      branch_id: BRANCH_MAIN,
+      branch_organization_id: ORG_A,
+      amount: 1500,
+      quantity: 1,
+      unit_price: 1500,
+      payment_method: 'JAZZCASH',
+      description: 'Bills',
+      notes: null,
+      expense_date: '2026-12-17',
+      status: 'COMPLETED',
+      performed_by: 'u-admin',
+      account_id: ACCT_OK,
+    }, 18500);
+    h2.setFailOnExpenseStatusUpdate(true);
+
+    await assert.rejects(() => h2.repo.cancelExpense('exp-dig-rb2', 'u-admin', ORG_A));
+    assert.deepEqual(h2.txEvents, ['BEGIN', 'ROLLBACK']);
+    assert.equal(h2.getExpense().status, 'COMPLETED');
+    assert.equal(h2.committedLedger.length, 1);
+  });
+
+  it('preserves CASH cancellation regression (1 cash_movements IN, 0 account_ledger_entries, duplicate blocked)', async () => {
+    const h = createStatefulHarness({
+      id: 'exp-cash-1',
+      expense_number: 'EXP-000104',
+      category_id: CAT_1,
+      branch_id: BRANCH_MAIN,
+      branch_organization_id: ORG_A,
+      amount: 500,
+      quantity: 1,
+      unit_price: 500,
+      payment_method: 'CASH',
+      description: 'Tea',
+      notes: null,
+      expense_date: '2026-12-17',
+      status: 'COMPLETED',
+      performed_by: 'u-cashier',
+      account_id: null,
+    }, 20000);
+
+    const cancelled = await h.repo.cancelExpense('exp-cash-1', 'u-admin', ORG_A);
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.equal(h.committedCash.length, 1);
+    assert.equal(h.committedCash[0]!['direction'], 'IN');
+    assert.equal(h.committedCash[0]!['amount'], 500);
+    assert.equal(h.committedLedger.length, 1); // unchanged initial mock entry
+
+    await assert.rejects(
+      () => h.repo.cancelExpense('exp-cash-1', 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 409
+    );
+    assert.equal(h.committedCash.length, 1);
+  });
+
+  it('rejects digital financial edits and CASH<->digital transitions before any UPDATE, while allowing non-financial digital edits and CASH amount edits', async () => {
+    const digitalBase: StoredExpense = {
+      id: 'exp-dig-edit',
+      expense_number: 'EXP-000105',
+      category_id: CAT_1,
+      branch_id: BRANCH_MAIN,
+      branch_organization_id: ORG_A,
+      amount: 2000,
+      quantity: 1,
+      unit_price: 2000,
+      payment_method: 'BANK_TRANSFER',
+      description: 'Original',
+      notes: null,
+      expense_date: '2026-12-17',
+      status: 'COMPLETED',
+      performed_by: 'u-admin',
+      account_id: ACCT_OK,
+    };
+
+    // 1. Digital amount change -> 422, zero UPDATEs
+    const hAmt = createStatefulHarness(digitalBase);
+    await assert.rejects(
+      () => hAmt.repo.updateExpense('exp-dig-edit', { amount: 2500, unit_price: 2500 }, 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 422 && err.code === 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+    );
+    assert.equal(hAmt.getUpdateExecutions(), 0);
+
+    // 2. Digital account_id change -> 422, zero UPDATEs
+    const hAcct = createStatefulHarness(digitalBase);
+    await assert.rejects(
+      () => hAcct.repo.updateExpense('exp-dig-edit', { account_id: ACCT_OTHER_ORG } as any, 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 422 && err.code === 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+    );
+    assert.equal(hAcct.getUpdateExecutions(), 0);
+
+    // 3. Digital payment_method change (BANK_TRANSFER -> EASYPAISA) -> 422, zero UPDATEs
+    const hMeth = createStatefulHarness(digitalBase);
+    await assert.rejects(
+      () => hMeth.repo.updateExpense('exp-dig-edit', { payment_method: 'EASYPAISA' }, 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 422 && err.code === 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+    );
+    assert.equal(hMeth.getUpdateExecutions(), 0);
+
+    // 4. Digital -> CASH transition -> 422, zero UPDATEs
+    const hToCash = createStatefulHarness(digitalBase);
+    await assert.rejects(
+      () => hToCash.repo.updateExpense('exp-dig-edit', { payment_method: 'CASH' }, 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 422 && err.code === 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+    );
+    assert.equal(hToCash.getUpdateExecutions(), 0);
+
+    // 5. CASH -> Digital transition -> 422, zero UPDATEs
+    const hToDig = createStatefulHarness({ ...digitalBase, id: 'exp-cash-edit', payment_method: 'CASH', account_id: null });
+    await assert.rejects(
+      () => hToDig.repo.updateExpense('exp-cash-edit', { payment_method: 'BANK_TRANSFER' }, 'u-admin', ORG_A),
+      (err: unknown) => err instanceof ExpenseRepoError && err.statusCode === 422 && err.code === 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE'
+    );
+    assert.equal(hToDig.getUpdateExecutions(), 0);
+
+    // 6. Non-financial edit on digital expense (description only) -> allowed
+    const hNonFin = createStatefulHarness(digitalBase);
+    const updated = await hNonFin.repo.updateExpense('exp-dig-edit', { description: 'Updated note' }, 'u-admin', ORG_A);
+    assert.equal(updated.description, 'Updated note');
+    assert.equal(hNonFin.getUpdateExecutions(), 1);
+
+    // 7. Existing valid CASH amount edit -> preserved
+    const hCashAmt = createStatefulHarness({ ...digitalBase, id: 'exp-cash-amt', payment_method: 'CASH', account_id: null, amount: 500, unit_price: 500 });
+    const updatedCash = await hCashAmt.repo.updateExpense('exp-cash-amt', { amount: 700, unit_price: 700 }, 'u-admin', ORG_A);
+    assert.equal(updatedCash.amount, 700);
+    assert.equal(hCashAmt.committedCash.length, 1);
   });
 });
