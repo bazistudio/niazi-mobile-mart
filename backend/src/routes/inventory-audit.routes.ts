@@ -191,7 +191,7 @@ export function createInventoryAuditRouter(pool: Pool): Router {
     if (
       typeof auditQuantity !== 'number' ||
       !Number.isFinite(auditQuantity) ||
-      !Number.isInteger(auditQuantity) ||
+      !Number.isSafeInteger(auditQuantity) ||
       auditQuantity < 0
     ) {
       res.status(400).json({ error: 'audit_quantity must be a non-negative integer.' });

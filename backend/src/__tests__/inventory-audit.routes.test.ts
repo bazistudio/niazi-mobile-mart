@@ -343,6 +343,40 @@ describe('Stage IA-2 — Inventory Audit Route Security & Authorization', () => 
     });
     assert.equal(rFrac.status, 400);
 
+    // Negative quantity -> 400
+    const rNeg = await fetch(`${baseUrl}/${SESS_UUID}/items/${PROD_1}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenFor('u-admin-a')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audit_quantity: -1 }),
+    });
+    assert.equal(rNeg.status, 400);
+
+    // Unsafe integer (MAX_SAFE_INTEGER + 1 = 9007199254740992) -> 400 BEFORE any DB transaction
+    const sqlCountBeforeUnsafe = executedSql.length;
+    const rUnsafe = await fetch(`${baseUrl}/${SESS_UUID}/items/${PROD_1}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenFor('u-admin-a')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audit_quantity: Number.MAX_SAFE_INTEGER + 1 }),
+    });
+    assert.equal(rUnsafe.status, 400);
+    const unsafeSql = executedSql.slice(sqlCountBeforeUnsafe);
+    assert.equal(unsafeSql.some((s) => s === 'BEGIN' || s.includes('inventory_audit_items')), false);
+
+    // Zero (0) and Number.MAX_SAFE_INTEGER are accepted (200)
+    const rZero = await fetch(`${baseUrl}/${SESS_UUID}/items/${PROD_1}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenFor('u-admin-a')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audit_quantity: 0 }),
+    });
+    assert.equal(rZero.status, 200);
+
+    const rMaxSafe = await fetch(`${baseUrl}/${SESS_UUID}/items/${PROD_1}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenFor('u-admin-a')}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audit_quantity: Number.MAX_SAFE_INTEGER }),
+    });
+    assert.equal(rMaxSafe.status, 200);
+
     // Invalid product not in session -> 404
     const rMissingProd = await fetch(`${baseUrl}/${SESS_UUID}/items/unknown-prod`, {
       method: 'PATCH',
