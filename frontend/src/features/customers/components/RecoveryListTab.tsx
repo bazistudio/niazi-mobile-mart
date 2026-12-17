@@ -12,7 +12,6 @@ import {
   ClipboardList,
   UserPlus,
   UserMinus,
-  X,
 } from 'lucide-react';
 import { customerApi } from '@/services/customer.api';
 import { queryKeys } from '@/lib/react-query/queryKeys';
@@ -24,8 +23,32 @@ import toast from 'react-hot-toast';
 
 type RecoveryStatusFilter = 'all_owing' | 'active' | 'blocked';
 type RecoverySortOption = 'highest_balance' | 'lowest_balance' | 'name_asc';
+type RecoveryListTabMode = 'selected' | 'non_selected';
 
 const CUSTOMERS_PER_A4_PAGE = 15;
+const RECOVERY_PRINT_SELECTION_STORAGE_KEY = 'nmm_recovery_print_selected_ids';
+
+function loadPersistedSelectedIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(RECOVERY_PRINT_SELECTION_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set();
+}
+
+function savePersistedSelectedIds(ids: Set<string>): void {
+  try {
+    localStorage.setItem(RECOVERY_PRINT_SELECTION_STORAGE_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function escapeHtml(val: unknown): string {
   if (val === null || val === undefined) return '';
@@ -156,40 +179,50 @@ export const RecoveryListTab: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<RecoveryStatusFilter>('all_owing');
   const [sortOption, setSortOption] = useState<RecoverySortOption>('highest_balance');
-  // Temporary UI print selection (distinct from backend-persisted recovery membership)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [activeListTab, setActiveListTab] = useState<RecoveryListTabMode>('selected');
+  // Persisted print-checkbox selection (survives navigation, app refresh, and date changes)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => loadPersistedSelectedIds());
   const [isExportingPdf, setIsExportingPdf] = useState(false);
-  const [isAddPanelOpen, setIsAddPanelOpen] = useState(false);
-  const [addSearchTerm, setAddSearchTerm] = useState('');
 
   // Authoritative persistent recovery list from backend (marked + balance > 0)
   const {
     data: recoveryCustomers = [],
-    isLoading,
+    isLoading: isLoadingRecovery,
     error: recoveryError,
   } = useQuery<DBCustomer[]>({
     queryKey: [...queryKeys.customers.all, 'recovery-list'],
     queryFn: () => customerApi.getRecoveryList(),
   });
 
-  // Candidate owing customers for the "Add to Recovery List" picker
-  const { data: allCustomers = [] } = useQuery<DBCustomer[]>({
+  // All customers used to derive Non Selected owing customers (balance > 0 and not marked)
+  const {
+    data: allCustomers = [],
+    isLoading: isLoadingAll,
+  } = useQuery<DBCustomer[]>({
     queryKey: [...queryKeys.customers.all, 'recovery-candidates'],
     queryFn: async () => {
       const res = await customerApi.getCustomers(1, 1000);
       return res.data ?? [];
     },
-    enabled: isAddPanelOpen,
   });
+
+  const isLoading = activeListTab === 'selected' ? isLoadingRecovery : isLoadingRecovery || isLoadingAll;
 
   const markMutation = useMutation({
     mutationFn: (customerId: string) => customerApi.markForRecovery(customerId),
-    onSuccess: () => {
+    onSuccess: (_data, customerId) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.add(customerId);
+        savePersistedSelectedIds(next);
+        return next;
+      });
       queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-list'] });
-      toast.success('Customer added to persistent Recovery List');
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-candidates'] });
+      toast.success('Customer moved to Selected Recovery List');
     },
     onError: (err: any) => {
-      toast.error(err?.message || 'Failed to mark customer for recovery');
+      toast.error(err?.message || 'Failed to add customer to Selected Recovery List');
     },
   });
 
@@ -199,42 +232,37 @@ export const RecoveryListTab: React.FC = () => {
       setSelectedIds((prev) => {
         const next = new Set(prev);
         next.delete(customerId);
+        savePersistedSelectedIds(next);
         return next;
       });
       queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-list'] });
-      toast.success('Customer removed from Recovery List');
+      queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-candidates'] });
+      toast.success('Customer moved to Non Selected list');
     },
     onError: (err: any) => {
       toast.error(err?.message || 'Failed to unmark customer');
     },
   });
 
-  // Authoritative owing-only guard on persistent members
-  const owingCustomers = useMemo(
+  // Strictly positive-balance (> 0) customers only — zero and advance (<= 0) are completely excluded
+  const selectedRecoveryCustomers = useMemo(
     () => recoveryCustomers.filter((c) => getCustomerBalance(c) > 0),
     [recoveryCustomers]
   );
 
-  // Unmarked owing customers available to add
-  const unmarkedCandidates = useMemo(() => {
-    const markedSet = new Set(owingCustomers.map((c) => c.id));
-    const q = addSearchTerm.trim().toLowerCase();
-    return allCustomers
-      .filter((c) => getCustomerBalance(c) > 0 && !markedSet.has(c.id))
-      .filter((c) => {
-        if (!q) return true;
-        return (
-          (c.name || '').toLowerCase().includes(q) ||
-          (c.phone || c.mobile || '').toLowerCase().includes(q) ||
-          (c.address || '').toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => getCustomerBalance(b) - getCustomerBalance(a));
-  }, [allCustomers, owingCustomers, addSearchTerm]);
+  // Positive-balance (> 0) customers NOT marked in the Recovery List (e.g., regular payers)
+  const nonSelectedOwingCustomers = useMemo(() => {
+    const markedSet = new Set(selectedRecoveryCustomers.map((c) => c.id));
+    return allCustomers.filter((c) => getCustomerBalance(c) > 0 && !markedSet.has(c.id));
+  }, [allCustomers, selectedRecoveryCustomers]);
 
-  // Prune any selected customer that becomes ineligible (balance <= 0) after refresh
+  // Active tab dataset (both strictly balance > 0)
+  const owingCustomers = activeListTab === 'selected' ? selectedRecoveryCustomers : nonSelectedOwingCustomers;
+
+  // Prune any print-selected customer that becomes ineligible (balance <= 0 or unmarked) ONLY after data loads
   useEffect(() => {
-    const eligibleSet = new Set(owingCustomers.map((c) => c.id));
+    if (isLoadingRecovery) return;
+    const eligibleSet = new Set(selectedRecoveryCustomers.map((c) => c.id));
     setSelectedIds((prev) => {
       let changed = false;
       const next = new Set<string>();
@@ -245,9 +273,13 @@ export const RecoveryListTab: React.FC = () => {
           changed = true;
         }
       });
-      return changed ? next : prev;
+      if (changed) {
+        savePersistedSelectedIds(next);
+        return next;
+      }
+      return prev;
     });
-  }, [owingCustomers]);
+  }, [selectedRecoveryCustomers, isLoadingRecovery]);
 
   const filteredCustomers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -305,6 +337,7 @@ export const RecoveryListTab: React.FC = () => {
       } else {
         next.add(id);
       }
+      savePersistedSelectedIds(next);
       return next;
     });
   };
@@ -314,12 +347,14 @@ export const RecoveryListTab: React.FC = () => {
       setSelectedIds((prev) => {
         const next = new Set(prev);
         filteredCustomers.forEach((c) => next.delete(c.id));
+        savePersistedSelectedIds(next);
         return next;
       });
     } else {
       setSelectedIds((prev) => {
         const next = new Set(prev);
         filteredCustomers.forEach((c) => next.add(c.id));
+        savePersistedSelectedIds(next);
         return next;
       });
     }
@@ -465,21 +500,39 @@ export const RecoveryListTab: React.FC = () => {
             )}
           </div>
 
-          {/* Mark / Print / PDF Actions */}
+          {/* Selected / Non Selected Toggle + Print / PDF Actions */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <NmmButton
-              variant="outline"
-              size="sm"
-              onClick={() => setIsAddPanelOpen((v) => !v)}
-              leadingIcon={isAddPanelOpen ? <X className="w-3.5 h-3.5" /> : <UserPlus className="w-3.5 h-3.5" />}
-            >
-              {isAddPanelOpen ? 'Close Picker' : 'Add to Recovery List'}
-            </NmmButton>
+            <div className="flex items-center bg-surface-hover p-0.5 rounded-lg border border-border text-xs">
+              <button
+                type="button"
+                onClick={() => setActiveListTab('selected')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                  activeListTab === 'selected'
+                    ? 'bg-primary text-white shadow-2xs'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>Selected ({selectedRecoveryCustomers.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveListTab('non_selected')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-colors cursor-pointer ${
+                  activeListTab === 'non_selected'
+                    ? 'bg-primary text-white shadow-2xs'
+                    : 'text-text-secondary hover:text-text-primary'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Non Selected ({nonSelectedOwingCustomers.length})</span>
+              </button>
+            </div>
             <NmmButton
               variant="outline"
               size="sm"
               onClick={handleExportPdf}
-              disabled={selectedCustomers.length === 0 || isExportingPdf}
+              disabled={activeListTab !== 'selected' || selectedCustomers.length === 0 || isExportingPdf}
               loading={isExportingPdf}
               leadingIcon={<Download className="w-3.5 h-3.5" />}
             >
@@ -489,7 +542,7 @@ export const RecoveryListTab: React.FC = () => {
               variant="primary"
               size="sm"
               onClick={handlePrintA4}
-              disabled={selectedCustomers.length === 0}
+              disabled={activeListTab !== 'selected' || selectedCustomers.length === 0}
               leadingIcon={<Printer className="w-3.5 h-3.5" />}
             >
               Print Recovery List (A4)
@@ -497,68 +550,20 @@ export const RecoveryListTab: React.FC = () => {
           </div>
         </div>
 
-        {/* Inline Picker to Mark New Owing Customers into Persistent Recovery List */}
-        {isAddPanelOpen && (
-          <div className="p-3 rounded-lg bg-surface-hover/60 border border-border space-y-2.5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <span className="text-xs font-bold text-text-primary">
-                Mark Owing Customers for Persistent Recovery List ({unmarkedCandidates.length} eligible)
-              </span>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-text-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={addSearchTerm}
-                  onChange={(e) => setAddSearchTerm(e.target.value)}
-                  placeholder="Search unmarked owing customers..."
-                  className="w-full pl-8 pr-3 py-1 text-xs bg-surface border border-border rounded-lg text-text-primary focus:outline-none focus:border-primary"
-                />
-              </div>
-            </div>
-            {unmarkedCandidates.length === 0 ? (
-              <p className="text-xs text-text-muted py-2">
-                All owing customers are already marked for recovery (or no matches found).
-              </p>
-            ) : (
-              <div className="max-h-48 overflow-y-auto divide-y divide-border rounded-lg border border-border bg-surface">
-                {unmarkedCandidates.slice(0, 50).map((c) => (
-                  <div key={c.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                    <div className="min-w-0">
-                      <span className="font-bold text-text-primary">{c.name}</span>
-                      {!isCustomerActive(c) && (
-                        <span className="ml-1.5 text-[10px] font-bold text-danger">(BLOCKED)</span>
-                      )}
-                      <span className="ml-2 text-text-muted">{c.phone || c.mobile || '—'}</span>
-                    </div>
-                    <div className="flex items-center gap-2.5 shrink-0">
-                      <span className="font-bold text-amber-600 dark:text-amber-400 tabular-nums">
-                        Rs {getCustomerBalance(c).toLocaleString()} DR
-                      </span>
-                      <NmmButton
-                        variant="primary"
-                        size="sm"
-                        disabled={markMutation.isPending}
-                        onClick={() => markMutation.mutate(c.id)}
-                      >
-                        Mark
-                      </NmmButton>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
         {recoveryError && (
           <p className="text-xs font-semibold text-danger">
             {(recoveryError as any)?.message || 'Failed to load persistent Recovery List'}
           </p>
         )}
 
-        {selectedCustomers.length === 0 && filteredCustomers.length > 0 && (
+        {activeListTab === 'selected' && selectedCustomers.length === 0 && filteredCustomers.length > 0 && (
           <p className="text-xs text-text-muted">
             Select customers using the checkboxes below to enable A4 Print and PDF Export (15 customers per A4 page / 30 per double-sided sheet).
+          </p>
+        )}
+        {activeListTab === 'non_selected' && (
+          <p className="text-xs text-text-muted">
+            Showing positive-balance (&gt; 0) customers not currently in the Recovery List. Customers with zero or advance balance are excluded.
           </p>
         )}
       </div>
@@ -588,15 +593,17 @@ export const RecoveryListTab: React.FC = () => {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-border bg-surface-hover/60 text-[11px] font-bold uppercase tracking-wider text-text-secondary">
-                  <th className="py-2.5 px-3 w-10">
-                    <input
-                      type="checkbox"
-                      checked={allVisibleSelected}
-                      onChange={handleToggleAllVisible}
-                      aria-label={allVisibleSelected ? 'Deselect all visible customers' : 'Select all visible customers'}
-                      className="rounded border-border text-primary focus:ring-primary cursor-pointer"
-                    />
-                  </th>
+                  {activeListTab === 'selected' && (
+                    <th className="py-2.5 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={handleToggleAllVisible}
+                        aria-label={allVisibleSelected ? 'Deselect all visible customers' : 'Select all visible customers'}
+                        className="rounded border-border text-primary focus:ring-primary cursor-pointer"
+                      />
+                    </th>
+                  )}
                   <th className="py-2.5 px-3 w-12">#</th>
                   <th className="py-2.5 px-3">Customer Name</th>
                   <th className="py-2.5 px-3">Address</th>
@@ -615,20 +622,24 @@ export const RecoveryListTab: React.FC = () => {
                   return (
                     <tr
                       key={c.id}
-                      onClick={() => handleToggleRow(c.id)}
-                      className={`cursor-pointer transition-colors ${
-                        checked ? 'bg-primary/5' : 'hover:bg-surface-hover/50'
+                      onClick={activeListTab === 'selected' ? () => handleToggleRow(c.id) : undefined}
+                      className={`transition-colors ${
+                        activeListTab === 'selected' ? 'cursor-pointer ' : ''
+                      }${
+                        activeListTab === 'selected' && checked ? 'bg-primary/5' : 'hover:bg-surface-hover/50'
                       }`}
                     >
-                      <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => handleToggleRow(c.id)}
-                          aria-label={`Select ${c.name}`}
-                          className="rounded border-border text-primary focus:ring-primary cursor-pointer"
-                        />
-                      </td>
+                      {activeListTab === 'selected' && (
+                        <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => handleToggleRow(c.id)}
+                            aria-label={`Select ${c.name}`}
+                            className="rounded border-border text-primary focus:ring-primary cursor-pointer"
+                          />
+                        </td>
+                      )}
                       <td className="py-2.5 px-3 font-semibold text-text-muted tabular-nums">
                         {idx + 1}
                       </td>
@@ -648,16 +659,29 @@ export const RecoveryListTab: React.FC = () => {
                         </NmmBadge>
                       </td>
                       <td className="py-2.5 px-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          disabled={unmarkMutation.isPending}
-                          onClick={() => unmarkMutation.mutate(c.id)}
-                          title="Remove from persistent Recovery List"
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-danger hover:bg-danger/10 transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          <UserMinus className="w-3.5 h-3.5" />
-                          <span>Unmark</span>
-                        </button>
+                        {activeListTab === 'selected' ? (
+                          <button
+                            type="button"
+                            disabled={unmarkMutation.isPending}
+                            onClick={() => unmarkMutation.mutate(c.id)}
+                            title="Move customer to Non Selected list"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-danger hover:bg-danger/10 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" />
+                            <span>Unmark</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={markMutation.isPending}
+                            onClick={() => markMutation.mutate(c.id)}
+                            title="Add customer to Selected Recovery List"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold text-primary hover:bg-primary/10 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>Select</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
