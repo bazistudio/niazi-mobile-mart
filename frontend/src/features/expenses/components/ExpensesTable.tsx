@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { queryKeys } from '@/lib/react-query/queryKeys';
 import { useExpensesStore } from '../store/expenses.store';
 import { Expense } from '../types/expenses.types';
 import { Eye, Ban, X, AlertTriangle, Building2, User } from 'lucide-react';
@@ -19,6 +21,7 @@ interface ExpensesTableProps {
 }
 
 export const ExpensesTable: React.FC<ExpensesTableProps> = ({ isAdminView = false }) => {
+  const queryClient = useQueryClient();
   const { items, isLoading, cancelExpense } = useExpensesStore();
   const [selectedExpense, setSelectedExpense] = useState<Expense | null>(null);
   // EXP-FIX-06: Cancel reason modal state
@@ -37,6 +40,8 @@ export const ExpensesTable: React.FC<ExpensesTableProps> = ({ isAdminView = fals
     try {
       setIsCancelling(true);
       await cancelExpense(cancelTarget, cancelReason.trim() || undefined);
+      queryClient.invalidateQueries({ queryKey: ['cash'] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.accounts.all });
       if (selectedExpense && selectedExpense.id === cancelTarget) {
         setSelectedExpense(null);
       }

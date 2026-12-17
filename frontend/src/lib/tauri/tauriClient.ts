@@ -3149,6 +3149,7 @@ export interface CreateExpenseDto {
   quantity?: number | null;
   unit_price?: number | null;
   payment_method?: string | null;
+  account_id?: string | null;
   description?: string | null;
   notes?: string | null;
   expense_date?: string | null;

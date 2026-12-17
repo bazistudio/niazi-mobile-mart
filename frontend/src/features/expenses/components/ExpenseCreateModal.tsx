@@ -544,7 +544,7 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
         description: finalDescription || null,
         notes: combinedNotes ? combinedNotes : null,
         expense_date: expenseDate || null,
-      } as any);
+      });
     } else {
       // Multi-item single invoice: 1 EXP-XXXXXX row + 1 atomic cash_movements OUT
       // Preserve quantity=1 and unit_price=invoiceTotal to satisfy amount invariant
@@ -566,7 +566,7 @@ export const ExpenseCreateModal: React.FC<Props> = ({ isOpen, onClose }) => {
         description: itemsBreakdown,
         notes: combinedNotes ? combinedNotes : null,
         expense_date: expenseDate || null,
-      } as any);
+      });
     }
 
     if (createdExpense) {

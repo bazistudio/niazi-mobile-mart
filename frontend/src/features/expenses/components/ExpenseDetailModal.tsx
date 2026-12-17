@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { queryKeys } from '@/lib/react-query/queryKeys';
 import { Expense } from '../types/expenses.types';
 import { UpdateExpenseDto } from '@/lib/tauri/tauriClient';
 import { useExpensesStore } from '../store/expenses.store';
@@ -31,9 +33,14 @@ interface Props {
 }
 
 const PAYMENT_METHODS = ['CASH', 'BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH', 'CARD', 'OTHER'] as const;
+const DIGITAL_PAYMENT_METHODS = new Set(['BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH', 'CARD']);
 
 export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel }) => {
+  const queryClient = useQueryClient();
   const { updateExpense, isLoading } = useExpensesStore();
+  const isDigitalExpense = Boolean(
+    expense && DIGITAL_PAYMENT_METHODS.has(String(expense.payment_method || '').toUpperCase())
+  );
   const [isEditing, setIsEditing] = useState(false);
   const [editAmount, setEditAmount] = useState('');
   const [editQuantity, setEditQuantity] = useState('1');
@@ -124,6 +131,8 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
         expense_date: editDate || undefined,
       };
       await updateExpense(expense.id, dto);
+      queryClient.invalidateQueries({ queryKey: ['cash'] });
+      queryClient.invalidateQueries({ queryKey: queryKeys.accounts.all });
       setIsEditing(false);
       onClose();
     } catch {
@@ -281,6 +290,11 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
               <p className="text-xs font-bold text-blue-700 dark:text-blue-400 uppercase tracking-wider flex items-center gap-1.5">
                 <Edit2 className="w-3.5 h-3.5" /> Edit Expense
               </p>
+              {isDigitalExpense && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+                  Digital expense financial fields (amount and payment method) cannot be edited after creation. To change them, cancel this expense and create a new one. Non-financial details below can still be updated.
+                </div>
+              )}
               {/* DEFECT-02 FIX: qty/unit_price/amount calculator — mirrors ExpenseCreateModal invariant */}
               <div className="grid grid-cols-3 gap-2">
                 <div>
@@ -289,9 +303,10 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
                     type="number"
                     min="1"
                     step="1"
+                    disabled={isDigitalExpense}
                     value={editQuantity}
                     onChange={(e) => handleEditQuantityChange(e.target.value)}
-                    className="w-full px-2 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
+                    className="w-full px-2 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
                   />
                 </div>
                 <div>
@@ -300,10 +315,11 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
                     type="number"
                     min="1"
                     step="1"
+                    disabled={isDigitalExpense}
                     value={editUnitPrice}
                     onChange={(e) => handleEditUnitPriceChange(e.target.value)}
                     placeholder="Optional"
-                    className="w-full px-2 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
+                    className="w-full px-2 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
                   />
                 </div>
                 <div>
@@ -313,9 +329,10 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
                     type="number"
                     min="1"
                     step="1"
+                    disabled={isDigitalExpense}
                     value={editAmount}
                     onChange={(e) => handleEditTotalAmountChange(e.target.value)}
-                    className="w-full px-2 py-1.5 text-sm border border-blue-300 dark:border-blue-700 rounded-lg bg-surface text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
+                    className="w-full px-2 py-1.5 text-sm border border-blue-300 dark:border-blue-700 rounded-lg bg-surface text-text-primary disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
                   />
                 </div>
               </div>
@@ -323,9 +340,10 @@ export const ExpenseDetailModal: React.FC<Props> = ({ expense, onClose, onCancel
                 <div>
                   <label className="text-xs text-neutral-500 block mb-1">Payment Method</label>
                   <select
+                    disabled={isDigitalExpense}
                     value={editPaymentMethod}
                     onChange={(e) => setEditPaymentMethod(e.target.value)}
-                    className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
+                    className="w-full px-3 py-1.5 text-sm border border-border rounded-lg bg-surface text-text-primary disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus-ring"
                   >
                     {PAYMENT_METHODS.map((m) => (
                       <option key={m} value={m}>{m}</option>
