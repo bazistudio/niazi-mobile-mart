@@ -20,6 +20,14 @@ import {
   OpenCashSessionDto,
   RecordCashMovementDto,
 } from '../repositories/cash.repo';
+import {
+  recordBranchOnlinePayment,
+  listBranchOnlinePayments,
+  reconcileBranchOnlinePayment,
+  BranchOnlinePaymentRepoError,
+  BranchOnlinePaymentMethod,
+  BranchOnlinePaymentStatus,
+} from '../repositories/branch_online_payments.repo';
 
 function isDbConnectionError(err: unknown): boolean {
   if (!err) return false;
@@ -41,6 +49,10 @@ function sendError(_req: Request, res: Response, err: unknown): void {
     return;
   }
   if (err instanceof CashRepoError) {
+    res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+  if (err instanceof BranchOnlinePaymentRepoError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
@@ -476,6 +488,215 @@ export function createCashRouter(pool: Pool): Router {
           no_session_count: noneCount,
         },
       });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /api/cash/online-payments ────────────────────────────────────────
+  // Branch users: strictly own-branch, branch-safe SQL projection (zero account/reconciliation fields).
+  // Org ADMIN: organization-wide (all branches including Main Branch) or optional ?branch_id=.
+  router.get('/online-payments', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const orgId = identity.organization_id;
+    if (!orgId) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+
+    const statusParam = req.query['status'] ? String(req.query['status']).toUpperCase() : undefined;
+    if (statusParam && statusParam !== 'PENDING' && statusParam !== 'RECONCILED') {
+      res.status(400).json({ error: 'Invalid status filter. Must be PENDING or RECONCILED.' });
+      return;
+    }
+
+    const limit = req.query['limit'] ? parseInt(String(req.query['limit']), 10) : 100;
+    const offset = req.query['offset'] ? parseInt(String(req.query['offset']), 10) : 0;
+
+    try {
+      if (isOrgAdmin(identity)) {
+        const requestedBranchId = req.query['branch_id'] ? String(req.query['branch_id']).trim() : undefined;
+        const payments = await listBranchOnlinePayments(pool, {
+          organization_id: orgId,
+          branch_id: requestedBranchId || null,
+          scope: 'ADMIN',
+          status: statusParam as BranchOnlinePaymentStatus | undefined,
+          limit,
+          offset,
+        });
+        res.status(200).json({ payments });
+        return;
+      }
+
+      const denied = authorizePermission(identity, 'pos', null);
+      if (denied) {
+        res.status(403).json({ error: denied });
+        return;
+      }
+
+      if (!identity.branch_id) {
+        res.status(403).json({ error: 'Access denied: No branch assigned to your account' });
+        return;
+      }
+
+      const requestedBranchId = req.query['branch_id'] ? String(req.query['branch_id']).trim() : undefined;
+      if (requestedBranchId && requestedBranchId !== identity.branch_id) {
+        res.status(403).json({ error: 'Access denied: You do not have permission to access this branch' });
+        return;
+      }
+
+      const payments = await listBranchOnlinePayments(pool, {
+        organization_id: orgId,
+        branch_id: identity.branch_id,
+        scope: 'BRANCH',
+        status: statusParam as BranchOnlinePaymentStatus | undefined,
+        limit,
+        offset,
+      });
+      res.status(200).json({ payments });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/cash/online-payments ───────────────────────────────────────
+  // Record a branch-owned online payment/remittance in PENDING status.
+  // Server derives organization_id, branch_id, and recorded_by exclusively from JWT identity.
+  router.post('/online-payments', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    const orgId = identity.organization_id;
+    if (!orgId) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+
+    const denied = authorizePermission(identity, 'pos', null);
+    if (denied) {
+      res.status(403).json({ error: denied });
+      return;
+    }
+
+    const roleUpper = String(identity.role || '').toUpperCase();
+    const ALLOWED_RECORD_ROLES = new Set(['ADMIN', 'SHOP_ADMIN', 'CASHIER', 'ACCOUNTANT', 'MANAGER']);
+    if (!ALLOWED_RECORD_ROLES.has(roleUpper)) {
+      res.status(403).json({ error: 'Access denied: Your role is not authorized to record branch online payments' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const FORBIDDEN_FIELDS = [
+      'status',
+      'reconciled_by',
+      'reconciled_at',
+      'reconciled_account_id',
+      'reconciled_ledger_entry_id',
+    ];
+    for (const f of FORBIDDEN_FIELDS) {
+      if (body[f] !== undefined) {
+        res.status(400).json({ error: `Field '${f}' cannot be supplied by client` });
+        return;
+      }
+    }
+
+    const branchId = isOrgAdmin(identity)
+      ? (typeof body['branch_id'] === 'string' && body['branch_id'].trim() ? body['branch_id'].trim() : identity.branch_id)
+      : identity.branch_id;
+
+    if (!branchId) {
+      res.status(403).json({ error: 'Access denied: No branch assigned to your account' });
+      return;
+    }
+
+    const paymentMethod = String(body['payment_method'] || '').toUpperCase() as BranchOnlinePaymentMethod;
+    const amount = body['amount'];
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) {
+      res.status(400).json({ error: 'amount must be a positive integer PKR value.' });
+      return;
+    }
+
+    const idempotencyKey =
+      typeof body['idempotency_key'] === 'string' && body['idempotency_key'].trim()
+        ? body['idempotency_key'].trim()
+        : null;
+    if (idempotencyKey && idempotencyKey.length > 128) {
+      res.status(400).json({ error: 'idempotency_key must be 128 characters or fewer.' });
+      return;
+    }
+
+    try {
+      let cashSessionId =
+        typeof body['cash_session_id'] === 'string' && body['cash_session_id'].trim()
+          ? body['cash_session_id'].trim()
+          : '';
+      if (!cashSessionId) {
+        const currentSession = await getCurrentCashSession(pool, branchId);
+        if (!currentSession || currentSession.status !== 'OPEN') {
+          res.status(409).json({ error: 'An open cash session is required to record a branch online payment.' });
+          return;
+        }
+        cashSessionId = currentSession.id;
+      }
+
+      const payment = await recordBranchOnlinePayment(
+        pool,
+        {
+          organization_id: orgId,
+          branch_id: branchId,
+          user_id: identity.user_id,
+          cash_session_id: cashSessionId,
+        },
+        {
+          payment_method: paymentMethod,
+          amount,
+          reference_number: typeof body['reference_number'] === 'string' ? body['reference_number'] : null,
+          notes: typeof body['notes'] === 'string' ? body['notes'] : null,
+          idempotency_key: idempotencyKey,
+        }
+      );
+
+      res.status(201).json({ payment });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/cash/online-payments/:id/reconcile ─────────────────────────
+  // Organization ADMIN only: atomically reconciles a PENDING payment into a business account.
+  router.post('/online-payments/:id/reconcile', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Payment reconciliation requires organization administrator role.' });
+      return;
+    }
+
+    const orgId = identity.organization_id;
+    if (!orgId) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
+
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const paymentId = String(req.params['id'] || '').trim();
+    if (!UUID_RE.test(paymentId)) {
+      res.status(400).json({ error: 'Invalid payment ID format.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const accountId = typeof body['account_id'] === 'string' ? body['account_id'].trim() : '';
+    if (!UUID_RE.test(accountId)) {
+      res.status(400).json({ error: 'Valid target account_id (UUID) is required.' });
+      return;
+    }
+
+    try {
+      const result = await reconcileBranchOnlinePayment(pool, {
+        payment_id: paymentId,
+        target_account_id: accountId,
+        organization_id: orgId,
+        reconciled_by: identity.user_id,
+      });
+      res.status(200).json(result);
     } catch (err) {
       sendError(req, res, err);
     }

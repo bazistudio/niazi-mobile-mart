@@ -108,7 +108,12 @@ export function buildAccountsRouter(pool: Pool): Router {
     if (!requireOrgAdmin(identity, res)) return;
 
     try {
-      const accounts = await listAccounts(pool, NIAZI_ORGANIZATION_ID);
+      const orgId = identity.organization_id;
+      if (!orgId) {
+        res.status(403).json({ error: 'Access denied: Missing organization scope.' });
+        return;
+      }
+      const accounts = await listAccounts(pool, orgId);
       res.status(200).json({ accounts });
     } catch (err) {
       sendError(res, err);
@@ -184,10 +189,16 @@ export function buildAccountsRouter(pool: Pool): Router {
           : null,
       };
 
+      const orgId = identity.organization_id;
+      if (!orgId) {
+        res.status(403).json({ error: 'Access denied: Missing organization scope.' });
+        return;
+      }
+
       const account = await createAccount(
         pool,
         dto,
-        NIAZI_ORGANIZATION_ID,
+        orgId,
         identity.user_id
       );
       res.status(201).json({ account });
@@ -218,10 +229,16 @@ export function buildAccountsRouter(pool: Pool): Router {
         Math.max(1, parseInt((req.query['page_size'] as string) || '20', 10) || 20)
       );
 
+      const orgId = identity.organization_id;
+      if (!orgId) {
+        res.status(403).json({ error: 'Access denied: Missing organization scope.' });
+        return;
+      }
+
       const statement = await getAccountStatement(
         pool,
         String(accountId),
-        NIAZI_ORGANIZATION_ID,
+        orgId,
         page,
         pageSize
       );
