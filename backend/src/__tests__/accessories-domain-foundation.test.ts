@@ -13,6 +13,8 @@ import {
   getAccessoriesAnalytics,
   AccessoriesRepoError,
 } from '../repositories/accessories.repo';
+import { listProducts } from '../repositories/product.repo';
+import { BranchService, BranchServiceError } from '../services/branch.service';
 import { completeSaleTx, SaleRepoError } from '../repositories/sale.repo';
 
 describe('Stage 3A — Accessories Shared-Backend Foundation', () => {
@@ -173,5 +175,64 @@ describe('Stage 3A — Accessories Shared-Backend Foundation', () => {
     assert.strictEqual(report.period_sales.legacy_unverified_revenue, 1600);
     assert.strictEqual(report.period_returns.total_return_amount, 500);
     assert.strictEqual(report.branch_comparison.length, 1);
+  });
+
+  it('BUG-4FB-01: listProducts uses ct.code (product_types alias), not c.code (colors alias)', async () => {
+    const executedSql: string[] = [];
+    const mockPool = {
+      query: async (sql: string) => {
+        executedSql.push(sql);
+        if (sql.includes('information_schema.columns')) {
+          return { rows: [{ column_name: 'type_id' }, { column_name: 'accessory_category_id' }] };
+        }
+        if (sql.includes('information_schema.tables')) {
+          return { rows: [{ table_name: 'product_types' }] };
+        }
+        return { rows: [] };
+      },
+    } as any;
+
+    await listProducts(mockPool, { is_active: true, domain: 'accessories', branch_id: 'branch-1' });
+    await listProducts(mockPool, { is_active: true, domain: 'products', branch_id: 'branch-1' });
+    await listProducts(mockPool, { is_active: true, branch_id: 'branch-1' });
+
+    const productQueries = executedSql.filter((s) => s.includes('FROM products p'));
+    assert.strictEqual(productQueries.length, 3);
+    assert.ok(productQueries[0].includes("UPPER(COALESCE(ct.code, '')) = 'ACC'"));
+    assert.ok(!productQueries[0].includes("UPPER(COALESCE(c.code, ''))"));
+    assert.ok(productQueries[1].includes("UPPER(COALESCE(ct.code, '')) <> 'ACC'"));
+    assert.ok(!productQueries[2].includes("= 'ACC'") && !productQueries[2].includes("<> 'ACC'"));
+  });
+
+  it('BUG-4FB-02: BranchService.listBranches enforces organization_id scope and fails closed when missing', async () => {
+    const calls: Array<{ sql: string; params: unknown[] }> = [];
+    const mockPool = {
+      query: async (sql: string, params: unknown[]) => {
+        calls.push({ sql, params });
+        const orgId = params[0];
+        if (orgId === 'org-1') {
+          return { rows: [{ id: 'b-1', organization_id: 'org-1', name: 'Main Branch' }] };
+        }
+        if (orgId === 'org-2') {
+          return { rows: [{ id: 'b-2', organization_id: 'org-2', name: 'Test Branch A' }] };
+        }
+        return { rows: [] };
+      },
+    } as any;
+
+    const svc = new BranchService(mockPool);
+    const org1Branches = await svc.listBranches('org-1');
+    const org2Branches = await svc.listBranches('org-2');
+
+    assert.strictEqual(org1Branches.length, 1);
+    assert.strictEqual(org1Branches[0].organization_id, 'org-1');
+    assert.strictEqual(org2Branches.length, 1);
+    assert.strictEqual(org2Branches[0].organization_id, 'org-2');
+    assert.ok(calls[0].sql.includes('WHERE organization_id = $1'));
+
+    await assert.rejects(
+      () => svc.listBranches(''),
+      (err: unknown) => err instanceof BranchServiceError && err.statusCode === 403
+    );
   });
 });

@@ -55,9 +55,14 @@ export function buildBranchRouter(pool: Pool): Router {
   // to allow branch users to enumerate branches for UI display — but their
   // actual data operations are locked to their own branch_id.
   // -------------------------------------------------------------------------
-  router.get('/', async (_req: Request, res: Response): Promise<void> => {
+  router.get('/', async (req: Request, res: Response): Promise<void> => {
+    const orgId = req.identity?.organization_id;
+    if (!orgId || !orgId.trim()) {
+      res.status(403).json({ error: 'Access denied: Missing organization scope' });
+      return;
+    }
     try {
-      const branches = await service.listBranches();
+      const branches = await service.listBranches(orgId);
       res.status(200).json(branches);
     } catch (err: unknown) {
       handleError(res, err, 'list_branches');

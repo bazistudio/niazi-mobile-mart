@@ -73,11 +73,13 @@ export class BranchRepo {
   // List all branches
   // Mirrors postgres_branch_repo.rs::list_branches()
   // ---------------------------------------------------------------------------
-  async listBranches(): Promise<Branch[]> {
+  async listBranches(organizationId: string): Promise<Branch[]> {
     const result = await this.pool.query<Branch>(
       `SELECT id, organization_id, name, code, is_active, is_warehouse, created_at, updated_at
        FROM branches
-       ORDER BY name ASC`
+       WHERE organization_id = $1
+       ORDER BY name ASC`,
+      [organizationId]
     );
     return result.rows;
   }

@@ -828,9 +828,9 @@ export async function listProducts(pool: Pool, filter: ProductListFilter): Promi
   }
 
   if (filter.domain === 'accessories') {
-    conditions.push(`UPPER(COALESCE(c.code, '')) = 'ACC'`);
+    conditions.push(`UPPER(COALESCE(ct.code, '')) = 'ACC'`);
   } else if (filter.domain === 'products') {
-    conditions.push(`UPPER(COALESCE(c.code, '')) <> 'ACC'`);
+    conditions.push(`UPPER(COALESCE(ct.code, '')) <> 'ACC'`);
   }
 
   if (filter.accessory_category_id != null) {

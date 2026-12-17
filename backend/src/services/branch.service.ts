@@ -47,9 +47,12 @@ export class BranchService {
   // ---------------------------------------------------------------------------
   // List all branches
   // ---------------------------------------------------------------------------
-  async listBranches(): Promise<Branch[]> {
+  async listBranches(organizationId: string): Promise<Branch[]> {
+    if (!organizationId || !organizationId.trim()) {
+      throw new BranchServiceError('Access denied: Missing organization scope', 403, 'FORBIDDEN');
+    }
     try {
-      return await this.repo.listBranches();
+      return await this.repo.listBranches(organizationId.trim());
     } catch (err: unknown) {
       throw this.translateError(err, 'list_branches');
     }
