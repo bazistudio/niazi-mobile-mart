@@ -283,4 +283,113 @@ describe('AUTH-02: Inventory routes use buildAuthMiddleware(pool) and reject dis
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('4FC-01: buildAuthMiddleware resolves authoritative organization_id from branches and fails closed on invalid assignments', async () => {
+    const ORG1 = NIAZI_ORGANIZATION_ID;
+    const ORG2 = '00000000-0000-4000-8000-000000000001';
+    const ORG1_BR = '00000000-0000-0000-0000-000000000002';
+    const ORG2_BR = 'fe7c4af6-a52a-4b3a-8a52-a52ab3a60000';
+
+    let dbRow: Record<string, unknown> | null = null;
+    const mockPool = {
+      query: async () => ({ rows: dbRow ? [dbRow] : [] }),
+    } as unknown as Pool;
+
+    const app = express();
+    app.get('/whoami', buildAuthMiddleware(mockPool), (req, res) => {
+      res.status(200).json({
+        role: req.identity?.role,
+        branch_id: req.identity?.branch_id,
+        organization_id: req.identity?.organization_id,
+      });
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as AddressInfo;
+      const base = `http://127.0.0.1:${addr.port}`;
+      const tok = issueToken({
+        userId: 'u-4fc',
+        username: 'u-4fc',
+        role: 'ADMIN',
+        accessProfile: {
+          allowed_pages: ['*'],
+          allowed_actions: ['*'],
+          limits: { max_discount_percent: 100, can_price_override: true, can_refund: true, can_void_sale: true, can_view_profit: true },
+        },
+        branchId: null,
+      });
+
+      // 1. Org 1 & Org 2 branch-bound identities (ADMIN, SHOP_ADMIN, CASHIER)
+      for (const [role, br, org] of [
+        ['ADMIN', ORG1_BR, ORG1],
+        ['SHOP_ADMIN', ORG1_BR, ORG1],
+        ['CASHIER', ORG1_BR, ORG1],
+        ['ADMIN', ORG2_BR, ORG2],
+        ['SHOP_ADMIN', ORG2_BR, ORG2],
+        ['CASHIER', ORG2_BR, ORG2],
+      ] as const) {
+        dbRow = { is_active: 1, status: 'ACTIVE', role, branch_id: br, resolved_branch_id: br, branch_organization_id: org };
+        const res = await fetch(`${base}/whoami`, { headers: { Authorization: `Bearer ${tok}` } });
+        assert.equal(res.status, 200);
+        const body = await res.json() as any;
+        assert.equal(body.role, role);
+        assert.equal(body.branch_id, br);
+        assert.equal(body.organization_id, org);
+      }
+
+      // 2. Legitimate branchless Org 1 root ADMIN
+      dbRow = { is_active: 1, status: 'ACTIVE', role: 'ADMIN', branch_id: null, resolved_branch_id: null, branch_organization_id: null };
+      const resRoot = await fetch(`${base}/whoami`, { headers: { Authorization: `Bearer ${tok}` } });
+      assert.equal(resRoot.status, 200);
+      assert.equal(((await resRoot.json()) as any).organization_id, ORG1);
+
+      // 3. Branchless SHOP_ADMIN / CASHIER rejected (401)
+      dbRow = { is_active: 1, status: 'ACTIVE', role: 'SHOP_ADMIN', branch_id: null, resolved_branch_id: null, branch_organization_id: null };
+      const resBranchlessShop = await fetch(`${base}/whoami`, { headers: { Authorization: `Bearer ${tok}` } });
+      assert.equal(resBranchlessShop.status, 401);
+
+      // 4. Orphaned branch_id rejected (401)
+      dbRow = { is_active: 1, status: 'ACTIVE', role: 'ADMIN', branch_id: 'orphan-br', resolved_branch_id: null, branch_organization_id: null };
+      const resOrphan = await fetch(`${base}/whoami`, { headers: { Authorization: `Bearer ${tok}` } });
+      assert.equal(resOrphan.status, 401);
+
+      // 5. Branch missing organization_id rejected (401)
+      dbRow = { is_active: 1, status: 'ACTIVE', role: 'ADMIN', branch_id: ORG2_BR, resolved_branch_id: ORG2_BR, branch_organization_id: null };
+      const resMissingOrg = await fetch(`${base}/whoami`, { headers: { Authorization: `Bearer ${tok}` } });
+      assert.equal(resMissingOrg.status, 401);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('4FC-01: canAccessBranch enforces organization equality and role boundaries', () => {
+    const ORG1 = NIAZI_ORGANIZATION_ID;
+    const ORG2 = '00000000-0000-4000-8000-000000000001';
+    const ORG1_BR = '00000000-0000-0000-0000-000000000002';
+    const ORG2_BR = 'fe7c4af6-a52a-4b3a-8a52-a52ab3a60000';
+
+    const mk = (role: string, organization_id: string, branch_id: string | null): RequestIdentity => ({
+      user_id: 'u-1',
+      username: 'u-1',
+      role: role as RequestIdentity['role'],
+      organization_id,
+      branch_id,
+      access_profile: undefined as unknown as RequestIdentity['access_profile'],
+      authenticated_at_ms: Date.now(),
+    });
+
+    assert.equal(canAccessBranch(mk('ADMIN', ORG1, null), ORG1_BR, ORG1), true);
+    assert.equal(canAccessBranch(mk('ADMIN', ORG2, ORG2_BR), ORG2_BR, ORG2), true);
+    assert.equal(canAccessBranch(mk('ADMIN', ORG1, null), ORG2_BR, ORG2), false);
+    assert.equal(canAccessBranch(mk('ADMIN', ORG2, ORG2_BR), ORG1_BR, ORG1), false);
+    assert.equal(canAccessBranch(mk('SHOP_ADMIN', ORG1, ORG1_BR), ORG1_BR, ORG1), true);
+    assert.equal(canAccessBranch(mk('SHOP_ADMIN', ORG1, ORG1_BR), 'other-org1-br', ORG1), false);
+    assert.equal(canAccessBranch(mk('CASHIER', ORG2, ORG2_BR), ORG2_BR, ORG2), true);
+    assert.equal(canAccessBranch(mk('CASHIER', ORG2, ORG2_BR), ORG1_BR, ORG1), false);
+    assert.equal(canAccessBranch(mk('ADMIN', '', null), ORG1_BR, ORG1), false);
+  });
 });

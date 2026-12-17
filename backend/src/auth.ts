@@ -321,12 +321,23 @@ export function isAdmin(identity: RequestIdentity): boolean {
  *   SELECT organization_id FROM branches WHERE id = targetBranchId
  * and compare against identity.organization_id.
  */
-export function canAccessBranch(identity: RequestIdentity, targetBranchId: string | null | undefined): boolean {
+export function canAccessBranch(
+  identity: RequestIdentity,
+  targetBranchId: string | null | undefined,
+  targetBranchOrganizationId?: string | null
+): boolean {
   if (!identity) return false;
+  if (!identity.organization_id || !identity.organization_id.trim()) return false;
 
-  // Structural single-tenant guard: org must be the known seeded organization.
-  // An ADMIN token from a foreign organization cannot pass via the org-admin path.
-  if (identity.organization_id !== NIAZI_ORGANIZATION_ID) return false;
+  // When the caller supplies the target branch's authoritative organization_id,
+  // enforce strict organization equality so cross-org access is always denied.
+  // When omitted (legacy 2-arg callers), retain the fail-closed default-org guard.
+  if (targetBranchOrganizationId !== undefined && targetBranchOrganizationId !== null) {
+    if (!targetBranchOrganizationId.trim()) return false;
+    if (identity.organization_id !== targetBranchOrganizationId.trim()) return false;
+  } else if (identity.organization_id !== NIAZI_ORGANIZATION_ID) {
+    return false;
+  }
 
   if (isOrgAdmin(identity)) return true;
   if (!targetBranchId || !targetBranchId.trim()) return false;
@@ -625,7 +636,12 @@ export function buildAuthMiddleware(pool: Pool): (req: Request, res: Response, n
     // Also verify that the persisted role is not a blocked legacy admin alias.
     // Fail-CLOSED: any DB error returns 503 and never calls next().
     pool.query(
-      'SELECT is_active, status, role FROM users WHERE id = $1 LIMIT 1',
+      `SELECT u.is_active, u.status, u.role, u.branch_id,
+              b.id AS resolved_branch_id, b.organization_id AS branch_organization_id
+       FROM users u
+       LEFT JOIN branches b ON b.id = u.branch_id
+       WHERE u.id = $1
+       LIMIT 1`,
       [identity.user_id]
     ).then((result) => {
       if (result.rows.length === 0) {
@@ -658,6 +674,46 @@ export function buildAuthMiddleware(pool: Pool): (req: Request, res: Response, n
         console.warn(`[auth] 401 Disabled user ${identity.user_id} (status=${status}) attempted access on ${req.method} ${req.originalUrl || req.path}`);
         res.status(401).json({ error: 'Account is disabled. Contact your administrator.' });
         return;
+      }
+
+      // 4FC-01: Authoritative database-backed organization & branch resolution.
+      // When the DB row includes branch_id, derive organization_id from branches.organization_id
+      // (fail-closed on orphaned/invalid branch or missing org relationship).
+      let effectiveBranchId: string | null = identity.branch_id;
+      let effectiveOrganizationId: string = identity.organization_id;
+
+      if ('branch_id' in row) {
+        const dbBranchId =
+          typeof row['branch_id'] === 'string' && row['branch_id'].trim().length > 0
+            ? row['branch_id'].trim()
+            : null;
+        effectiveBranchId = dbBranchId;
+
+        if (dbBranchId !== null) {
+          const resolvedBranchId =
+            typeof row['resolved_branch_id'] === 'string' && row['resolved_branch_id'].trim().length > 0
+              ? row['resolved_branch_id'].trim()
+              : null;
+          const branchOrgId =
+            typeof row['branch_organization_id'] === 'string' && row['branch_organization_id'].trim().length > 0
+              ? row['branch_organization_id'].trim()
+              : null;
+
+          if (!resolvedBranchId || !branchOrgId) {
+            console.warn(`[auth] 401 User ${identity.user_id} has orphaned or invalid branch '${dbBranchId}' on ${req.method} ${req.originalUrl || req.path}`);
+            res.status(401).json({ error: 'Account branch or organization assignment is invalid. Contact your administrator.' });
+            return;
+          }
+          effectiveOrganizationId = branchOrgId;
+        } else {
+          // Branchless users are permitted ONLY for canonical root ADMIN (Org 1 default).
+          if (canonicalRole !== 'ADMIN') {
+            console.warn(`[auth] 401 Branch-bound role '${canonicalRole}' user ${identity.user_id} has no assigned branch on ${req.method} ${req.originalUrl || req.path}`);
+            res.status(401).json({ error: 'Account requires an assigned branch. Contact your administrator.' });
+            return;
+          }
+          effectiveOrganizationId = NIAZI_ORGANIZATION_ID;
+        }
       }
 
       // G4-AUTH-03: Stale Access-Profile Protection.
@@ -728,6 +784,8 @@ export function buildAuthMiddleware(pool: Pool): (req: Request, res: Response, n
       req.identity = {
         ...identity,
         role: canonicalRole,
+        branch_id: effectiveBranchId,
+        organization_id: effectiveOrganizationId,
         access_profile: effectiveAccessProfile,
       };
       next();
