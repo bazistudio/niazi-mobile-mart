@@ -518,6 +518,17 @@ export function buildExpenseRouter(pool: Pool): Router {
         return;
       }
 
+      // BE-FIX-2 (DEF-EXP-RT1-01): Reject explicit account_id property presence (UUID, null, or empty string)
+      // before calling service/repository so unsupported account reassignment cannot silently no-op with 200.
+      if (body && Object.prototype.hasOwnProperty.call(body, 'account_id')) {
+        res.status(422).json({
+          error: 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE',
+          message:
+            'Business account (account_id) cannot be changed through expense editing. Cancel the expense and create a new one.',
+        });
+        return;
+      }
+
       const dto: UpdateExpenseDto = {
         category_id: body['category_id'] !== undefined ? (body['category_id'] as string | null) : undefined,
         amount: body['amount'] !== undefined && body['amount'] !== null ? Number(body['amount']) : undefined,

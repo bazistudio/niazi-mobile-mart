@@ -135,6 +135,7 @@ describe('Stage EXP-FIX-1 — Expense Financial Integration & Authorization', ()
               category_id: CAT_1,
               category_name: 'Utility',
               branch_id: BRANCH_MAIN,
+              branch_organization_id: ORG_A,
               amount: 500,
               quantity: 1,
               unit_price: 500,
@@ -290,6 +291,33 @@ describe('Stage EXP-FIX-1 — Expense Financial Integration & Authorization', ()
     assert.equal(ledgerEntries.length, 1);
     assert.equal(ledgerEntries[0]!['balance_after'], 18500); // 20000 - 1500
     assert.equal(cashMovements.length, 0);
+  });
+
+  it('BE-FIX-2 (DEF-EXP-RT1-01): rejects explicit account_id (UUID, null, empty, or combined) on PUT /:id with 422 DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE and allows description-only update', async () => {
+    const adminHeaders = { Authorization: `Bearer ${tokenFor('u-admin')}`, 'Content-Type': 'application/json' };
+    for (const payload of [
+      { account_id: ACCT_OK },
+      { account_id: null },
+      { account_id: '' },
+      { account_id: ACCT_OK, description: 'Attempted combined update' },
+    ]) {
+      const r = await fetch(`${baseUrl}/exp-put-1`, {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(r.status, 422, `Expected 422 for ${JSON.stringify(payload)}, got ${r.status}`);
+      const body = (await r.json()) as { error?: string };
+      assert.equal(body.error, 'DIGITAL_EXPENSE_FINANCIAL_IMMUTABLE');
+    }
+
+    // Permitted description-only update without account_id still succeeds
+    const rOk = await fetch(`${baseUrl}/exp-put-1`, {
+      method: 'PUT',
+      headers: adminHeaders,
+      body: JSON.stringify({ description: 'Permitted nonfinancial edit' }),
+    });
+    assert.equal(rOk.status, 200);
   });
 });
 
