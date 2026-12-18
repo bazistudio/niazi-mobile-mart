@@ -1019,7 +1019,18 @@ export async function getCustomerStatement(
      LEFT JOIN users u ON u.id = cle.performed_by
      LEFT JOIN branches b ON b.id = COALESCE(s.branch_id, v.branch_id, cm.branch_id, ale.branch_id, sr.branch_id, u.branch_id)
      WHERE cle.customer_id = $1${branchFilterSql}
-     ORDER BY CASE WHEN cle.entry_type = 'OPENING_BALANCE' THEN 0 ELSE 1 END ASC, cle.created_at ASC, cle.id ASC`,
+     ORDER BY
+       CASE WHEN cle.entry_type = 'OPENING_BALANCE' THEN 0 ELSE 1 END ASC,
+       cle.created_at ASC,
+       COALESCE(cle.reference_id, cle.id) ASC,
+       CASE cle.entry_type
+         WHEN 'SALE' THEN 1
+         WHEN 'RETURN' THEN 1
+         WHEN 'PAYMENT' THEN 2
+         WHEN 'ADJUSTMENT' THEN 2
+         ELSE 3
+       END ASC,
+       cle.id ASC`,
     queryParams
   );
 
