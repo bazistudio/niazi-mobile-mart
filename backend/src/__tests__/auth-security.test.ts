@@ -82,8 +82,8 @@ async function createTestUser(pool: Pool, overrides: Partial<TestUser> = {}): Pr
   // For lockout tests we insert a known argon2 hash of 'SecurePass123!'
   // Fallback: insert user with login_key_hash = '' (will always fail credential check, which is fine for lockout tests)
   await pool.query(
-    `INSERT INTO users (id, name, username, login_key_hash, role, status, is_active, must_change_password, failed_login_attempts, login_locked_until_ms, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, 'CASHIER', 'ACTIVE', 1, 0, 0, NULL, NOW(), NOW())
+    `INSERT INTO users (id, name, username, login_key_hash, role, branch_id, status, is_active, must_change_password, failed_login_attempts, login_locked_until_ms, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, 'CASHIER', '00000000-0000-0000-0000-000000000002', 'ACTIVE', 1, 0, 0, NULL, NOW(), NOW())
      ON CONFLICT (id) DO NOTHING`,
     [
       id,
