@@ -272,11 +272,10 @@ async function reconstructMobileSaleResult(
   const changeAmount = Number(s.change_amount);
   const creditAmount = Math.max(0, totalAmount - paidAmount);
 
-  // 4. Phase 4.C — Deterministic description-based ledger replay (ORDER BY removed)
-  // Both mobile-sale ledger entries share the same `now` timestamp and have UUIDv4 ids
-  // stored as TEXT — neither created_at nor id ordering is reliable for identifying the
-  // final balance row. Entries are identified exclusively by their description prefix,
-  // which is stable and written atomically by the same transaction.
+  // 4. CL-3 (CL3-02) — Structured ledger replay (entry_type-based with legacy fallback)
+  // New CL-3 sales post one SALE debit (totalAmount) and, when newPaymentApplied > 0,
+  // one PAYMENT credit (newPaymentApplied = paidAmount - advanceApplied).
+  // Legacy pre-CL-3 sales may have 'Advance applied' and/or 'Mobile Sale Credit' SALE rows.
   let customerBalanceAfter: number | null = null;
   let advanceApplied = 0;
 
@@ -289,49 +288,56 @@ async function reconstructMobileSaleResult(
     );
 
     if (ledgerEntries.rows.length > 0) {
-      // Identify entries by description prefix — the only stable discriminator.
-      // Advance-consumption entry: description starts with 'Advance applied'
-      // Unpaid-credit entry:       description starts with 'Mobile Sale Credit'
-      const advanceRows = ledgerEntries.rows.filter(
+      const legacyAdvanceRows = ledgerEntries.rows.filter(
         (row: any) =>
           typeof row.description === 'string' &&
           row.description.startsWith('Advance applied')
       );
-      const creditRows = ledgerEntries.rows.filter(
+      const legacyCreditRows = ledgerEntries.rows.filter(
         (row: any) =>
           typeof row.description === 'string' &&
           row.description.startsWith('Mobile Sale Credit')
       );
 
-      // Defensive: multiple entries with the same description prefix indicates corruption.
-      if (advanceRows.length > 1) {
+      if (legacyAdvanceRows.length > 1) {
         throw new MobileSaleRepoError(
           `Ledger integrity error: multiple advance-consumption entries found for sale '${saleId}'. Manual investigation required.`,
           500
         );
       }
-      if (creditRows.length > 1) {
+      if (legacyCreditRows.length > 1) {
         throw new MobileSaleRepoError(
           `Ledger integrity error: multiple credit-debt entries found for sale '${saleId}'. Manual investigation required.`,
           500
         );
       }
 
-      const advanceRow = advanceRows[0] ?? null;
-      const creditRow = creditRows[0] ?? null;
-
-      // advanceApplied is the debit amount of the advance-consumption entry, or 0.
-      advanceApplied = advanceRow ? Number(advanceRow.debit) : 0;
-
-      // customerBalanceAfter: prefer the credit-debt entry's balance (it is posted last
-      // and reflects the final state). Fall back to the advance-entry balance if only
-      // advance was applied. Return null if no ledger mutation occurred for this sale.
-      if (creditRow !== null) {
-        customerBalanceAfter = Number(creditRow.balance_after);
-      } else if (advanceRow !== null) {
-        customerBalanceAfter = Number(advanceRow.balance_after);
+      if (legacyAdvanceRows.length > 0) {
+        // Legacy pre-CL-3 format
+        const advanceRow = legacyAdvanceRows[0];
+        const creditRow = legacyCreditRows[0] ?? null;
+        advanceApplied = Number(advanceRow.debit);
+        customerBalanceAfter = creditRow !== null ? Number(creditRow.balance_after) : Number(advanceRow.balance_after);
+      } else {
+        // CL-3 structured format: identify by entry_type ('SALE' posted first, 'PAYMENT' posted second)
+        const saleRows = ledgerEntries.rows.filter((row: any) => row.entry_type === 'SALE');
+        const paymentRows = ledgerEntries.rows.filter((row: any) => row.entry_type === 'PAYMENT');
+        if (saleRows.length > 1 || paymentRows.length > 1) {
+          throw new MobileSaleRepoError(
+            `Ledger integrity error: duplicate SALE or PAYMENT entries found for sale '${saleId}'. Manual investigation required.`,
+            500
+          );
+        }
+        const saleRow = saleRows[0] ?? null;
+        const paymentRow = paymentRows[0] ?? null;
+        const newPaymentCredited = paymentRow ? Number(paymentRow.credit) : 0;
+        advanceApplied = Math.max(0, paidAmount - newPaymentCredited);
+        if (paymentRow !== null) {
+          customerBalanceAfter = Number(paymentRow.balance_after);
+        } else if (saleRow !== null) {
+          customerBalanceAfter = Number(saleRow.balance_after);
+        }
       }
-      // else: customerBalanceAfter remains null (fully paid walk-in or no ledger entries)
     }
   }
 
@@ -799,22 +805,19 @@ export async function executeMobileSale(
     const invoiceNumber = `${branchCode}-${userCode}-${periodYYYYMM}-${String(seqValue).padStart(6, '0')}`;
     const saleId = uuidv4();
 
-    // 6. Handle Customer Ledger Posting
-    // Canonical Niazi Mobile Mart ledger convention:
-    // Cash / card / bank tenders paid at checkout are recorded in sale_payments and cash_movements.
-    // They are NOT posted to customer_ledger_entries (the customer does not owe what was already paid).
-    //
-    // The customer ledger is strictly adjusted for:
-    //   1. Advance Consumption (debit = safeAdvanceApplied):
-    //      Moves negative balance towards zero (reduces customer's available credit).
-    //   2. Unpaid Invoice Balance / Debt (debit = creditAmount):
-    //      Increases positive receivable balance (customer owes shop for unpaid portion).
-    //
-    // Net ledger change = safeAdvanceApplied + creditAmount
-    // Final balance = initialBalance + safeAdvanceApplied + creditAmount
+    // 6. Handle Customer Ledger Posting (CL-3 / CL3-01)
+    // For every registered-customer Mobile POS sale with totalAmount > 0:
+    //   1. SALE debit = full totalAmount (gross invoice visibility).
+    //   2. PAYMENT credit = newPaymentApplied (= recordedPaid - safeAdvanceApplied),
+    //      ONLY when newPaymentApplied > 0.
+    //      - Excludes change (recordedPaid is already capped at totalAmount).
+    //      - Excludes safeAdvanceApplied (already credited when advance was originally received).
+    // Net ledger change = totalAmount - newPaymentApplied = safeAdvanceApplied + creditAmount.
+    // Final balance = initialBalance + safeAdvanceApplied + creditAmount.
     let customerBalanceAfter: number | null = null;
+    const newPaymentApplied = Math.max(0, recordedPaid - safeAdvanceApplied);
 
-    if (customerOpt && (safeAdvanceApplied > 0 || creditAmount > 0)) {
+    if (customerOpt && totalAmount > 0) {
       const cid = customerOpt.id;
 
       // Authoritative balance read under customer FOR UPDATE lock
@@ -846,48 +849,48 @@ export async function executeMobileSale(
         }
       }
 
-      // Entry 1: Advance Consumption (if advance was applied)
-      if (safeAdvanceApplied > 0) {
-        runningBalance += safeAdvanceApplied; // Increases balance from negative towards zero
+      // Entry 1: Gross SALE debit for full invoice totalAmount
+      runningBalance += totalAmount;
+      const saleDesc =
+        creditAmount > 0
+          ? `Mobile Sale Invoice ${invoiceNumber} (Due: Rs ${creditAmount.toLocaleString()})`
+          : `Mobile Sale Invoice ${invoiceNumber}`;
+
+      await client.query(
+        `INSERT INTO customer_ledger_entries (
+           id, customer_id, reference_id, reference_number, entry_type,
+           debit, credit, balance_after, description, performed_by, created_at
+         ) VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+        [
+          uuidv4(),
+          cid,
+          saleId,
+          invoiceNumber,
+          totalAmount,
+          runningBalance,
+          saleDesc,
+          uid,
+          now,
+        ]
+      );
+
+      // Entry 2: PAYMENT credit for newly applied tender (excluding change & prior advance)
+      if (newPaymentApplied > 0) {
+        runningBalance -= newPaymentApplied;
+        const paymentDesc = `Payment received for Mobile Sale Invoice ${invoiceNumber}`;
         await client.query(
           `INSERT INTO customer_ledger_entries (
              id, customer_id, reference_id, reference_number, entry_type,
              debit, credit, balance_after, description, performed_by, created_at
-           ) VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+           ) VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
           [
             uuidv4(),
             cid,
             saleId,
             invoiceNumber,
-            safeAdvanceApplied,
+            newPaymentApplied,
             runningBalance,
-            `Advance applied to Mobile Sale Invoice ${invoiceNumber}`,
-            uid,
-            now,
-          ]
-        );
-      }
-
-      // Entry 2: Remaining Unpaid Credit Debt (if sale is not fully covered)
-      if (creditAmount > 0) {
-        runningBalance += creditAmount; // Increases receivable due
-        const desc = paymentStatus === 'PARTIALLY_PAID' && recordedPaid > 0
-          ? `Mobile Sale Credit ${invoiceNumber} (Partial Paid: Rs ${recordedPaid.toLocaleString()}, Remaining Due: Rs ${creditAmount.toLocaleString()})`
-          : `Mobile Sale Credit ${invoiceNumber}`;
-
-        await client.query(
-          `INSERT INTO customer_ledger_entries (
-             id, customer_id, reference_id, reference_number, entry_type,
-             debit, credit, balance_after, description, performed_by, created_at
-           ) VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
-          [
-            uuidv4(),
-            cid,
-            saleId,
-            invoiceNumber,
-            creditAmount,
-            runningBalance,
-            desc,
+            paymentDesc,
             uid,
             now,
           ]
