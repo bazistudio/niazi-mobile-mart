@@ -1193,6 +1193,12 @@ export interface MobileReturnResult {
   cashMovementId: string | null;
   accountLedgerEntryId: string | null;
   customerLedgerEntryId: string | null;
+  unpaidReversed?: number;
+  advanceRestored?: number;
+  exchangeOffsetRestored?: number;
+  tenderCreditIssued?: number;
+  fundedOutflow?: number;
+  customerBalanceAfter?: number | null;
   createdAt: string;
 }
 
@@ -1336,7 +1342,45 @@ export async function executeMobileReturn(
   try {
     await client.query('BEGIN');
 
-    // 1. Lock sale item + device
+    // 1. CL-4A Canonical Lock Order: unlocked sale_id lookup -> sales FOR UPDATE -> customers FOR UPDATE -> msi/d FOR UPDATE
+    const saleLookupRes = await client.query<{ sale_id: string }>(
+      `SELECT sale_id FROM mobile_sale_items WHERE id = $1`,
+      [dto.mobileSaleItemId]
+    );
+    if (saleLookupRes.rows.length === 0) {
+      throw new MobileSaleRepoError('Mobile sale item not found', 404);
+    }
+    const targetSaleId = saleLookupRes.rows[0].sale_id;
+
+    const saleLockRes = await client.query<{
+      id: string;
+      invoice_number: string;
+      customer_id: string | null;
+      total_amount: string;
+      paid_amount: string;
+      change_amount: string;
+    }>(
+      `SELECT id, invoice_number, customer_id, total_amount, paid_amount, change_amount
+       FROM sales
+       WHERE id = $1
+       FOR UPDATE`,
+      [targetSaleId]
+    );
+    if (saleLockRes.rows.length === 0) {
+      throw new MobileSaleRepoError('Original sale not found', 404);
+    }
+    const lockedSale = saleLockRes.rows[0];
+
+    if (lockedSale.customer_id) {
+      const custLockRes = await client.query<{ id: string }>(
+        `SELECT id FROM customers WHERE id = $1 FOR UPDATE`,
+        [lockedSale.customer_id]
+      );
+      if (custLockRes.rows.length === 0) {
+        throw new MobileSaleRepoError('Original sale customer not found', 404);
+      }
+    }
+
     const itemRes = await client.query<{
       id: string;
       sale_id: string;
@@ -1376,6 +1420,14 @@ export async function executeMobileReturn(
 
     const row = itemRes.rows[0];
 
+    // Fail-fast walk-in CUSTOMER_CREDIT rejection before any mutation
+    if (dto.refundMethod === 'CUSTOMER_CREDIT' && !row.customer_id) {
+      throw new MobileSaleRepoError(
+        'CUSTOMER_CREDIT refund requires a registered customer on the original sale',
+        422
+      );
+    }
+
     // 2. Organization & branch authorization
     if (row.organization_id !== authIdentity.organizationId) {
       throw new MobileSaleRepoError('Mobile sale item does not belong to your organization', 403);
@@ -1402,6 +1454,175 @@ export async function executeMobileReturn(
       );
     }
     const deductionAmount = Number((originalSalePrice - refundAmount).toFixed(2));
+
+    // 3b. CL-4A: Strict 4-component payment & ledger classification + cumulative waterfall BEFORE any mutation
+    const saleTotalAmount = Number(lockedSale.total_amount ?? 0);
+    const salePaidAmount = Number(lockedSale.paid_amount ?? 0);
+    const saleChangeAmount = Number(lockedSale.change_amount ?? 0);
+    if (
+      !Number.isSafeInteger(saleTotalAmount) || saleTotalAmount < 0 ||
+      !Number.isSafeInteger(salePaidAmount) || salePaidAmount < 0 ||
+      !Number.isSafeInteger(saleChangeAmount) || saleChangeAmount < 0 ||
+      salePaidAmount > saleTotalAmount
+    ) {
+      throw new MobileSaleRepoError('Original sale monetary fields are invalid or exceed safe integer bounds', 422);
+    }
+
+    const payClassRes = await client.query<{
+      invalid_rows: string;
+      advance_sum: string;
+      exchange_sum: string;
+      raw_tender_sum: string;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (
+           WHERE payment_method IS NULL
+              OR amount IS NULL
+              OR payment_method NOT IN ('CASH','CARD','BANK_TRANSFER','EASYPAISA','JAZZCASH','OTHER','CREDIT')
+              OR (payment_method = 'CREDIT' AND amount < 0)
+              OR (payment_method <> 'CREDIT' AND amount <= 0)
+              OR (payment_method = 'OTHER' AND notes IS NOT NULL AND btrim(notes) <> ''
+                  AND notes NOT LIKE 'Customer Advance Applied:%'
+                  AND notes NOT LIKE 'Exchange Return Offset:%')
+         )::INT AS invalid_rows,
+         COALESCE(SUM(amount) FILTER (
+           WHERE payment_method = 'OTHER' AND notes LIKE 'Customer Advance Applied:%' AND amount > 0
+         ), 0)::BIGINT AS advance_sum,
+         COALESCE(SUM(amount) FILTER (
+           WHERE payment_method = 'OTHER' AND notes LIKE 'Exchange Return Offset:%' AND amount > 0
+         ), 0)::BIGINT AS exchange_sum,
+         COALESCE(SUM(amount) FILTER (
+           WHERE (payment_method IN ('CASH','CARD','BANK_TRANSFER','EASYPAISA','JAZZCASH') AND amount > 0)
+              OR (payment_method = 'OTHER' AND (notes IS NULL OR btrim(notes) = '') AND amount > 0)
+         ), 0)::BIGINT AS raw_tender_sum
+       FROM sale_payments
+       WHERE sale_id = $1`,
+      [row.sale_id]
+    );
+    const pRow = payClassRes.rows[0];
+    const invalidPayRows = Number(pRow?.invalid_rows ?? 0);
+    const payAdvanceSum = Number(pRow?.advance_sum ?? 0);
+    const saleX = Number(pRow?.exchange_sum ?? 0);
+    const rawTender = Number(pRow?.raw_tender_sum ?? 0);
+    if (
+      invalidPayRows > 0 ||
+      !Number.isSafeInteger(payAdvanceSum) || payAdvanceSum < 0 ||
+      !Number.isSafeInteger(saleX) || saleX < 0 ||
+      !Number.isSafeInteger(rawTender) || rawTender < 0 ||
+      saleChangeAmount > rawTender
+    ) {
+      throw new MobileSaleRepoError('Original mobile sale payment records are malformed or ambiguous; refund blocked', 422);
+    }
+
+    let saleA = 0;
+    if (row.customer_id) {
+      const ledRes = await client.query<{
+        entry_type: string;
+        debit: string;
+        credit: string;
+        description: string;
+      }>(
+        `SELECT entry_type, debit, credit, description
+         FROM customer_ledger_entries
+         WHERE reference_id = $1 AND customer_id = $2`,
+        [row.sale_id, row.customer_id]
+      );
+      const lRows = ledRes.rows;
+      const legacyAdv = lRows.filter((r) => r.entry_type === 'SALE' && typeof r.description === 'string' && r.description.startsWith('Advance applied'));
+      const legacyCredit = lRows.filter((r) => r.entry_type === 'SALE' && typeof r.description === 'string' && r.description.startsWith('Mobile Sale Credit '));
+      const cl3Sale = lRows.filter((r) => r.entry_type === 'SALE' && typeof r.description === 'string' && r.description.startsWith('Mobile Sale Invoice '));
+      const cl3Pay = lRows.filter((r) => r.entry_type === 'PAYMENT' && typeof r.description === 'string' && r.description.startsWith('Payment received for Mobile Sale Invoice '));
+      const matchedCount = legacyAdv.length + legacyCredit.length + cl3Sale.length + cl3Pay.length;
+
+      if (
+        matchedCount !== lRows.length ||
+        legacyAdv.length > 1 || legacyCredit.length > 1 || cl3Sale.length > 1 || cl3Pay.length > 1 ||
+        ((legacyAdv.length > 0 || legacyCredit.length > 0) && (cl3Sale.length > 0 || cl3Pay.length > 0))
+      ) {
+        throw new MobileSaleRepoError('Conflicting, duplicate, or unknown mobile sale ledger structure; refund blocked', 500);
+      }
+      for (const r of lRows) {
+        const d = Number(r.debit);
+        const c = Number(r.credit);
+        if (!Number.isSafeInteger(d) || d < 0 || !Number.isSafeInteger(c) || c < 0) {
+          throw new MobileSaleRepoError('Invalid ledger debit/credit value on original mobile sale', 500);
+        }
+      }
+      if (cl3Sale.length === 1) {
+        if (Number(cl3Sale[0].debit) !== saleTotalAmount || Number(cl3Sale[0].credit) !== 0) {
+          throw new MobileSaleRepoError('CL-3 SALE ledger debit does not match original sale total', 500);
+        }
+        const payCred = cl3Pay.length === 1 ? Number(cl3Pay[0].credit) : 0;
+        if (cl3Pay.length === 1 && (Number(cl3Pay[0].debit) !== 0 || payCred <= 0 || payCred > salePaidAmount)) {
+          throw new MobileSaleRepoError('CL-3 PAYMENT ledger row has invalid debit/credit shape', 500);
+        }
+        if (payAdvanceSum !== 0) {
+          throw new MobileSaleRepoError('Mobile sale advance attribution disagreement with sale_payments', 500);
+        }
+        saleA = salePaidAmount - payCred;
+      } else if (legacyAdv.length === 1 || legacyCredit.length === 1) {
+        if (legacyCredit.length === 1) {
+          if (Number(legacyCredit[0].debit) !== saleTotalAmount - salePaidAmount || Number(legacyCredit[0].credit) !== 0) {
+            throw new MobileSaleRepoError('Legacy Mobile Sale Credit debit does not match unpaid debt', 500);
+          }
+        }
+        if (legacyAdv.length === 1) {
+          const advDeb = Number(legacyAdv[0].debit);
+          if (advDeb <= 0 || Number(legacyAdv[0].credit) !== 0 || advDeb > salePaidAmount) {
+            throw new MobileSaleRepoError('Legacy Advance applied row has invalid debit/credit shape', 500);
+          }
+          saleA = advDeb;
+        }
+      }
+    }
+
+    const saleT = rawTender - saleChangeAmount;
+    if (saleA + saleX + saleT !== salePaidAmount) {
+      throw new MobileSaleRepoError(
+        `Original mobile sale payment reconciliation failed (A=${saleA} + X=${saleX} + T=${saleT} != paid=${salePaidAmount}); refund blocked`,
+        422
+      );
+    }
+
+    const saleU = row.customer_id ? saleTotalAmount - salePaidAmount : 0;
+
+    const priorRetRes = await client.query<{ prior_eligible: string }>(
+      `SELECT COALESCE(SUM(refund_amount), 0)::BIGINT AS prior_eligible
+       FROM mobile_returns
+       WHERE sale_id = $1
+         AND refund_method IN ('CASH', 'BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA', 'CUSTOMER_CREDIT')`,
+      [row.sale_id]
+    );
+    const priorEligible = Number(priorRetRes.rows[0]?.prior_eligible ?? 0);
+    const remU = Math.max(0, saleU - priorEligible);
+    const remA = row.customer_id ? Math.max(0, saleA - Math.max(0, priorEligible - saleU)) : 0;
+    const remX = row.customer_id ? Math.max(0, saleX - Math.max(0, priorEligible - saleU - saleA)) : 0;
+    const remT = Math.max(0, saleT - Math.max(0, priorEligible - saleU - saleA - saleX));
+    const totalRemainingCap = remU + remA + remX + remT;
+
+    if (refundAmount > totalRemainingCap) {
+      throw new MobileSaleRepoError(
+        `Cannot process mobile return of Rs ${refundAmount}: only Rs ${totalRemainingCap} of eligible sale capacity remains`,
+        422
+      );
+    }
+
+    const unpaidReversed = row.customer_id ? Math.min(refundAmount, remU) : 0;
+    const afterU = refundAmount - unpaidReversed;
+    const advanceRestored = row.customer_id ? Math.min(afterU, remA) : 0;
+    const afterA = afterU - advanceRestored;
+    const exchangeOffsetRestored = row.customer_id ? Math.min(afterA, remX) : 0;
+    const tenderPortion = afterA - exchangeOffsetRestored;
+    const isCashOrDigital = dto.refundMethod !== 'CUSTOMER_CREDIT';
+    const tenderCreditIssued = isCashOrDigital ? 0 : tenderPortion;
+    const fundedOutflow = isCashOrDigital ? tenderPortion : 0;
+
+    if (isCashOrDigital && fundedOutflow > remT) {
+      throw new MobileSaleRepoError(
+        `Cannot refund Rs ${fundedOutflow} via ${dto.refundMethod}: only Rs ${remT} of retained tender remains refundable`,
+        422
+      );
+    }
     const now = new Date().toISOString();
     const returnId = uuidv4();
 
@@ -1432,115 +1653,110 @@ export async function executeMobileReturn(
       [uuidv4(), row.device_id, row.organization_id, row.branch_id, movementNote, authIdentity.userId, now]
     );
 
-    // 6. Post exactly one refund accounting entry
+    // 6. Post refund accounting entries (CL-4A: outflow only for fundedOutflow > 0 + paired customer ledger for registered customers)
     let cashMovementId: string | null = null;
     let accountLedgerEntryId: string | null = null;
     let customerLedgerEntryId: string | null = null;
     let resolvedAccountId: string | null = null;
+    let customerBalanceAfter: number | null = null;
 
     if (dto.refundMethod === 'CASH') {
-      const sessionRes = await client.query<{ id: string }>(
-        `SELECT id FROM cash_sessions
-         WHERE branch_id = $1 AND status = 'OPEN'
-         ORDER BY opened_at DESC LIMIT 1
-         FOR UPDATE`,
-        [row.branch_id]
-      );
-      if (sessionRes.rows.length === 0) {
-        throw new MobileSaleRepoError(
-          'An open branch cash session is required to process a CASH mobile return',
-          400
+      if (fundedOutflow > 0) {
+        const sessionRes = await client.query<{ id: string }>(
+          `SELECT id FROM cash_sessions
+           WHERE branch_id = $1 AND status = 'OPEN'
+           ORDER BY opened_at DESC LIMIT 1
+           FOR UPDATE`,
+          [row.branch_id]
+        );
+        if (sessionRes.rows.length === 0) {
+          throw new MobileSaleRepoError(
+            'An open branch cash session is required to process a CASH mobile return',
+            400
+          );
+        }
+        cashMovementId = uuidv4();
+        await client.query(
+          `INSERT INTO cash_movements (
+             id, session_id, branch_id, movement_type, direction, amount,
+             reference_id, description, performed_by, created_at
+           ) VALUES ($1, $2, $3, 'RETURN_REFUND', 'OUT', $4, $5, $6, $7, $8)`,
+          [
+            cashMovementId,
+            sessionRes.rows[0].id,
+            row.branch_id,
+            fundedOutflow,
+            returnId,
+            `Mobile Return Cash Refund (${row.invoice_number})`,
+            authIdentity.userId,
+            now,
+          ]
         );
       }
-      cashMovementId = uuidv4();
-      await client.query(
-        `INSERT INTO cash_movements (
-           id, session_id, branch_id, movement_type, direction, amount,
-           reference_id, description, performed_by, created_at
-         ) VALUES ($1, $2, $3, 'RETURN_REFUND', 'OUT', $4, $5, $6, $7, $8)`,
-        [
-          cashMovementId,
-          sessionRes.rows[0].id,
-          row.branch_id,
-          refundAmount,
-          returnId,
-          `Mobile Return Cash Refund (${row.invoice_number})`,
-          authIdentity.userId,
-          now,
-        ]
-      );
     } else if (
       dto.refundMethod === 'BANK_TRANSFER' ||
       dto.refundMethod === 'JAZZCASH' ||
       dto.refundMethod === 'EASYPAISA'
     ) {
-      if (!dto.accountId || typeof dto.accountId !== 'string') {
-        throw new MobileSaleRepoError(
-          `accountId is required for ${dto.refundMethod} refund`,
-          400
+      if (fundedOutflow > 0) {
+        if (!dto.accountId || typeof dto.accountId !== 'string') {
+          throw new MobileSaleRepoError(
+            `accountId is required for ${dto.refundMethod} refund`,
+            400
+          );
+        }
+        const acctRes = await client.query<{ id: string; opening_balance: string }>(
+          `SELECT id, opening_balance FROM business_accounts
+           WHERE id = $1 AND organization_id = $2
+           FOR UPDATE`,
+          [dto.accountId, row.organization_id]
+        );
+        if (acctRes.rows.length === 0) {
+          throw new MobileSaleRepoError(
+            'Selected digital/bank account not found in your organization',
+            404
+          );
+        }
+        resolvedAccountId = acctRes.rows[0].id;
+        const lastEntryRes = await client.query<{ balance_after: string }>(
+          `SELECT balance_after FROM account_ledger_entries
+           WHERE account_id = $1
+           ORDER BY created_at DESC LIMIT 1`,
+          [resolvedAccountId]
+        );
+        const currentBal =
+          lastEntryRes.rows.length > 0
+            ? Number(lastEntryRes.rows[0].balance_after)
+            : Number(acctRes.rows[0].opening_balance || 0);
+        const balanceAfterInt = currentBal - fundedOutflow;
+        if (!Number.isSafeInteger(balanceAfterInt)) {
+          throw new MobileSaleRepoError('Calculated account balance exceeds safe integer bounds for account ledger', 400);
+        }
+        accountLedgerEntryId = uuidv4();
+        await client.query(
+          `INSERT INTO account_ledger_entries (
+             id, account_id, organization_id, branch_id, direction, entry_type,
+             amount, balance_after, reference_type, reference_number,
+             description, performed_by, created_at
+           ) VALUES ($1, $2, $3, $4, 'OUT', 'WITHDRAWAL', $5, $6, 'MOBILE_RETURN', $7, $8, $9, $10)`,
+          [
+            accountLedgerEntryId,
+            resolvedAccountId,
+            row.organization_id,
+            row.branch_id,
+            fundedOutflow,
+            balanceAfterInt,
+            row.invoice_number,
+            `Mobile Return ${dto.refundMethod} Refund (${row.invoice_number})`,
+            authIdentity.userId,
+            now,
+          ]
         );
       }
-      const acctRes = await client.query<{ id: string; opening_balance: string }>(
-        `SELECT id, opening_balance FROM business_accounts
-         WHERE id = $1 AND organization_id = $2
-         FOR UPDATE`,
-        [dto.accountId, row.organization_id]
-      );
-      if (acctRes.rows.length === 0) {
-        throw new MobileSaleRepoError(
-          'Selected digital/bank account not found in your organization',
-          404
-        );
-      }
-      resolvedAccountId = acctRes.rows[0].id;
-      const lastEntryRes = await client.query<{ balance_after: string }>(
-        `SELECT balance_after FROM account_ledger_entries
-         WHERE account_id = $1
-         ORDER BY created_at DESC LIMIT 1`,
-        [resolvedAccountId]
-      );
-      const currentBal =
-        lastEntryRes.rows.length > 0
-          ? Number(lastEntryRes.rows[0].balance_after)
-          : Number(acctRes.rows[0].opening_balance || 0);
-      const balanceAfterInt = currentBal - refundAmount;
-      if (!Number.isSafeInteger(balanceAfterInt)) {
-        throw new MobileSaleRepoError('Calculated account balance exceeds safe integer bounds for account ledger', 400);
-      }
-      accountLedgerEntryId = uuidv4();
-      await client.query(
-        `INSERT INTO account_ledger_entries (
-           id, account_id, organization_id, branch_id, direction, entry_type,
-           amount, balance_after, reference_type, reference_number,
-           description, performed_by, created_at
-         ) VALUES ($1, $2, $3, $4, 'OUT', 'WITHDRAWAL', $5, $6, 'MOBILE_RETURN', $7, $8, $9, $10)`,
-        [
-          accountLedgerEntryId,
-          resolvedAccountId,
-          row.organization_id,
-          row.branch_id,
-          refundAmount,
-          balanceAfterInt,
-          row.invoice_number,
-          `Mobile Return ${dto.refundMethod} Refund (${row.invoice_number})`,
-          authIdentity.userId,
-          now,
-        ]
-      );
-    } else if (dto.refundMethod === 'CUSTOMER_CREDIT') {
-      if (!row.customer_id) {
-        throw new MobileSaleRepoError(
-          'CUSTOMER_CREDIT refund requires a registered customer on the original sale',
-          400
-        );
-      }
-      const custRes = await client.query<{ id: string }>(
-        `SELECT id FROM customers WHERE id = $1 FOR UPDATE`,
-        [row.customer_id]
-      );
-      if (custRes.rows.length === 0) {
-        throw new MobileSaleRepoError('Original sale customer not found', 404);
-      }
+    }
+
+    // CL-4A: Registered-customer ledger posting for ALL refund methods (CASH, digital, CUSTOMER_CREDIT)
+    if (row.customer_id) {
       const balRes = await client.query<{ bal: string }>(
         `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS bal
          FROM customer_ledger_entries
@@ -1548,8 +1764,8 @@ export async function executeMobileReturn(
         [row.customer_id]
       );
       const currentBal = Number(balRes.rows[0]?.bal ?? 0);
-      const balanceAfter = currentBal - refundAmount;
-      if (!Number.isSafeInteger(currentBal) || !Number.isSafeInteger(balanceAfter)) {
+      const balAfterReturn = currentBal - refundAmount;
+      if (!Number.isSafeInteger(currentBal) || !Number.isSafeInteger(balAfterReturn)) {
         throw new MobileSaleRepoError(
           'Customer ledger balance exceeds safe integer bounds',
           400
@@ -1567,15 +1783,38 @@ export async function executeMobileReturn(
           returnId,
           row.invoice_number,
           refundAmount,
-          balanceAfter,
-          `Mobile Return Credit (${row.invoice_number})`,
+          balAfterReturn,
+          `Mobile Return (${row.invoice_number})`,
           authIdentity.userId,
           now,
         ]
       );
+      if (fundedOutflow > 0) {
+        const balAfterAdj = balAfterReturn + fundedOutflow;
+        await client.query(
+          `INSERT INTO customer_ledger_entries (
+             id, customer_id, reference_id, reference_number, entry_type,
+             debit, credit, balance_after, description, performed_by, created_at
+           ) VALUES ($1, $2, $3, $4, 'ADJUSTMENT', $5, 0, $6, $7, $8, $9)`,
+          [
+            uuidv4(),
+            row.customer_id,
+            returnId,
+            row.invoice_number,
+            fundedOutflow,
+            balAfterAdj,
+            `${dto.refundMethod} refund paid for Mobile Return (${row.invoice_number})`,
+            authIdentity.userId,
+            now,
+          ]
+        );
+        customerBalanceAfter = balAfterAdj;
+      } else {
+        customerBalanceAfter = balAfterReturn;
+      }
     }
 
-    // 7. Insert authoritative mobile_returns record
+    // 7. Insert authoritative mobile_returns record (with durable CL-4A 5-component allocation)
     try {
       await client.query(
         `INSERT INTO mobile_returns (
@@ -1583,13 +1822,15 @@ export async function executeMobileReturn(
            customer_id, invoice_number_snapshot, imei1_snapshot,
            original_sale_price, refund_amount, deduction_amount, refund_method,
            account_id, cash_movement_id, account_ledger_entry_id, customer_ledger_entry_id,
-           damage_notes, performed_by, created_at
+           damage_notes, performed_by, created_at,
+           unpaid_reversed, advance_restored, exchange_offset_restored, tender_credit_issued, funded_outflow
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
            $7, $8, $9,
            $10, $11, $12, $13,
            $14, $15, $16, $17,
-           $18, $19, $20
+           $18, $19, $20,
+           $21, $22, $23, $24, $25
          )`,
         [
           returnId,
@@ -1612,6 +1853,11 @@ export async function executeMobileReturn(
           damageNotes,
           authIdentity.userId,
           now,
+          unpaidReversed,
+          advanceRestored,
+          exchangeOffsetRestored,
+          tenderCreditIssued,
+          fundedOutflow,
         ]
       );
     } catch (pgErr: unknown) {
@@ -1642,6 +1888,12 @@ export async function executeMobileReturn(
       cashMovementId,
       accountLedgerEntryId,
       customerLedgerEntryId,
+      unpaidReversed,
+      advanceRestored,
+      exchangeOffsetRestored,
+      tenderCreditIssued,
+      fundedOutflow,
+      customerBalanceAfter,
       createdAt: now,
     };
   } catch (err) {
