@@ -1833,41 +1833,153 @@ export async function returnVoucherTx(
   const returnId = uuidv4();
   const returnNumber = `VRET-${Date.now().toString().slice(-8)}-${returnId.slice(0, 4).toUpperCase()}`;
 
-  // 3. Financial postings based on refund_method
+  // 3. Financial postings based on refund_method (CL-2: paid-cap guard + customer FOR UPDATE lock + ledger visibility)
   let cashMovementId: string | null = null;
   let customerLedgerId: string | null = null;
 
-  if (params.refund_method === 'CASH' && returnAmount > 0) {
-    const sessRes = await client.query<{ id: string }>(
-      `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1 FOR UPDATE`,
-      [params.branch_id]
-    );
-    if (sessRes.rows.length === 0) {
-      throw new VoucherRepoError('Cannot process CASH voucher refund: no open cash session for this branch.', 400);
+  // CL-2 (CL2-03): Lock registered customer row FOR UPDATE immediately after voucher lock
+  // and before any balance/ledger reads or writes to serialize concurrent customer ledger mutations.
+  if (voucher.customer_id) {
+    await client.query('SELECT id FROM customers WHERE id = $1 FOR UPDATE', [voucher.customer_id]);
+  }
+
+  // CL-2 (CL2-01 / CL2-AUD-03): Compute authoritative remaining paid-refundable & unpaid-receivable caps
+  // inside the transaction under the voucher advisory + FOR UPDATE lock.
+  // Explicitly filter CUSTOMER_CREDIT so EXCHANGE_OFFSET is never misclassified as CUSTOMER_CREDIT.
+  const PAID_REFUND_METHODS = new Set(['CASH', 'BANK', 'EASYPAISA', 'JAZZCASH']);
+  const priorRefundsRes = await client.query<{
+    prior_cash_digital_refunded: string;
+    prior_credit_returned: string;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN refund_method IN ('CASH', 'BANK', 'EASYPAISA', 'JAZZCASH') THEN return_amount ELSE 0 END), 0)::BIGINT AS prior_cash_digital_refunded,
+       COALESCE(SUM(CASE WHEN refund_method = 'CUSTOMER_CREDIT' THEN return_amount ELSE 0 END), 0)::BIGINT AS prior_credit_returned
+     FROM pos_voucher_returns
+     WHERE voucher_id = $1`,
+    [voucher.id]
+  );
+  const priorCashDigitalRefunded = Number(priorRefundsRes.rows[0]?.prior_cash_digital_refunded ?? 0);
+  const priorCreditReturns = Number(priorRefundsRes.rows[0]?.prior_credit_returned ?? 0);
+  // CL2-FIX-04: Walk-in vouchers (customer_id IS NULL) have no customer-ledger unpaid receivable layer,
+  // so every prior CASH/digital return consumes paid-refund capacity from the first rupee.
+  const voucherOriginalUnpaid = voucher.customer_id
+    ? Math.max(0, voucher.total_sale_amount - voucher.paid_amount)
+    : 0;
+  // CL2-AUD-07: Unified cumulative unpaid-first allocation across CASH/digital and CUSTOMER_CREDIT
+  // (excluding EXCHANGE_OFFSET). First voucherOriginalUnpaid of cumulative eligible returns reverses
+  // unpaid receivable; only cumulative returns exceeding voucherOriginalUnpaid consume paid capacity.
+  const eligiblePriorReturns = priorCashDigitalRefunded + priorCreditReturns;
+  const remainingVoucherUnpaid = Math.max(0, voucherOriginalUnpaid - eligiblePriorReturns);
+  const previouslyConsumedFundedCapacity = Math.max(0, eligiblePriorReturns - voucherOriginalUnpaid);
+  const remainingPaidRefundable = Math.max(0, voucher.paid_amount - previouslyConsumedFundedCapacity);
+
+  if (PAID_REFUND_METHODS.has(params.refund_method) && returnAmount > 0) {
+    // CL2-AUD-02: Unpaid-first allocation for CASH and digital refunds.
+    // Reverse unpaid customer receivable first; only the remaining funded portion may be refunded in cash/digital.
+    const unpaidReversal = voucher.customer_id ? Math.min(returnAmount, remainingVoucherUnpaid) : 0;
+    const fundedRefund = returnAmount - unpaidReversal;
+
+    if (fundedRefund > remainingPaidRefundable) {
+      throw new VoucherRepoError(
+        `Cannot refund Rs ${fundedRefund} via ${params.refund_method}: only Rs ${remainingPaidRefundable} of paid amount remains refundable on voucher ${voucher.voucher_number}. Use CUSTOMER_CREDIT for unpaid receivable reversal.`,
+        422
+      );
     }
-    cashMovementId = uuidv4();
-    const moveType = params.return_type === 'REPLACEMENT' ? 'EXCHANGE_REFUND' : 'RETURN_REFUND';
-    await client.query(
-      `INSERT INTO cash_movements
-         (id, session_id, branch_id, movement_type, direction, amount,
-          reference_id, reference_number, payment_method, description, performed_by, created_at)
-       VALUES ($1, $2, $3, $4, 'OUT', $5, $6, $7, 'CASH', $8, $9, $10)`,
-      [
-        cashMovementId,
-        sessRes.rows[0]!.id,
-        params.branch_id,
-        moveType,
-        returnAmount,
-        returnId,
-        returnNumber,
-        `Voucher ${params.return_type.toLowerCase()} refund for ${voucher.voucher_number}`,
-        params.performed_by,
-        now,
-      ]
-    );
+
+    if (params.refund_method === 'CASH' && fundedRefund > 0) {
+      const sessRes = await client.query<{ id: string }>(
+        `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1 FOR UPDATE`,
+        [params.branch_id]
+      );
+      if (sessRes.rows.length === 0) {
+        throw new VoucherRepoError('Cannot process CASH voucher refund: no open cash session for this branch.', 400);
+      }
+      cashMovementId = uuidv4();
+      const moveType = params.return_type === 'REPLACEMENT' ? 'EXCHANGE_REFUND' : 'RETURN_REFUND';
+      await client.query(
+        `INSERT INTO cash_movements
+           (id, session_id, branch_id, movement_type, direction, amount,
+            reference_id, reference_number, payment_method, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'OUT', $5, $6, $7, 'CASH', $8, $9, $10)`,
+        [
+          cashMovementId,
+          sessRes.rows[0]!.id,
+          params.branch_id,
+          moveType,
+          fundedRefund,
+          returnId,
+          returnNumber,
+          `Voucher ${params.return_type.toLowerCase()} refund for ${voucher.voucher_number}`,
+          params.performed_by,
+          now,
+        ]
+      );
+    }
+
+    // CL-2 (CL2-02 / CL2-AUD-02): Transparent ledger entries for registered-customer cash/digital refunds:
+    // - RETURN credit = full returnAmount (reverses unpaid receivable + original charge)
+    // - ADJUSTMENT debit = fundedRefund ONLY (when fundedRefund > 0), so net customer debt drops by unpaidReversal.
+    if (voucher.customer_id) {
+      const balRes = await client.query<{ balance: string }>(
+        `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::TEXT AS balance
+         FROM customer_ledger_entries WHERE customer_id = $1`,
+        [voucher.customer_id]
+      );
+      const currentBal = Number(balRes.rows[0]?.balance ?? 0);
+      const balAfterReturn = currentBal - returnAmount;
+      customerLedgerId = uuidv4();
+      await client.query(
+        `INSERT INTO customer_ledger_entries
+           (id, customer_id, reference_id, reference_number, entry_type,
+            debit, credit, balance_after, description, performed_by, created_at)
+         VALUES ($1, $2, $3, $4, 'RETURN', 0, $5, $6, $7, $8, $9)`,
+        [
+          customerLedgerId,
+          voucher.customer_id,
+          returnId,
+          returnNumber,
+          returnAmount,
+          balAfterReturn,
+          `Voucher return for ${voucher.voucher_number} (${voucher.product_name} x${params.returned_qty})`,
+          params.performed_by,
+          now,
+        ]
+      );
+      if (fundedRefund > 0) {
+        const balAfterRefund = balAfterReturn + fundedRefund;
+        await client.query(
+          `INSERT INTO customer_ledger_entries
+             (id, customer_id, reference_id, reference_number, entry_type,
+              debit, credit, balance_after, description, performed_by, created_at)
+           VALUES ($1, $2, $3, $4, 'ADJUSTMENT', $5, 0, $6, $7, $8, $9)`,
+          [
+            uuidv4(),
+            voucher.customer_id,
+            returnId,
+            returnNumber,
+            fundedRefund,
+            balAfterRefund,
+            `${params.refund_method} refund paid for voucher return ${returnNumber} (${voucher.voucher_number})`,
+            params.performed_by,
+            now,
+          ]
+        );
+      }
+    }
   } else if (params.refund_method === 'CUSTOMER_CREDIT' && returnAmount > 0) {
     if (!voucher.customer_id) {
       throw new VoucherRepoError('CUSTOMER_CREDIT refund requires a customer-linked voucher', 400);
+    }
+    // CL-2 policy (FIX-05A): reverse unpaid receivable first, then issue funded credit only up to remainingPaidRefundable.
+    // Reject with HTTP 422 if the full requested returnAmount cannot be allocated (never silently accept partial credit).
+    const unpaidReversal = Math.min(returnAmount, remainingVoucherUnpaid);
+    const fundedCredit = Math.min(returnAmount - unpaidReversal, remainingPaidRefundable);
+    const effectiveCredit = unpaidReversal + fundedCredit;
+    if (effectiveCredit !== returnAmount) {
+      throw new VoucherRepoError(
+        `Cannot issue CUSTOMER_CREDIT of Rs ${returnAmount} for voucher ${voucher.voucher_number}: only Rs ${effectiveCredit} of unpaid receivable + paid amount remains available.`,
+        422
+      );
     }
     const balRes = await client.query<{ balance: string }>(
       `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::TEXT AS balance
@@ -1875,8 +1987,14 @@ export async function returnVoucherTx(
       [voucher.customer_id]
     );
     const currentBal = Number(balRes.rows[0]?.balance ?? 0);
-    const nextBal = currentBal - returnAmount;
+    const nextBal = currentBal - effectiveCredit;
     customerLedgerId = uuidv4();
+    const creditDesc =
+      unpaidReversal > 0 && fundedCredit > 0
+        ? `Voucher return for ${voucher.voucher_number} (receivable reversal Rs ${unpaidReversal} + funded credit Rs ${fundedCredit})`
+        : unpaidReversal > 0
+          ? `Voucher return receivable reversal for ${voucher.voucher_number} (${voucher.product_name} x${params.returned_qty})`
+          : `Voucher return credit for ${voucher.voucher_number} (${voucher.product_name} x${params.returned_qty})`;
     await client.query(
       `INSERT INTO customer_ledger_entries
          (id, customer_id, reference_id, reference_number, entry_type,
@@ -1887,9 +2005,9 @@ export async function returnVoucherTx(
         voucher.customer_id,
         returnId,
         returnNumber,
-        returnAmount,
+        effectiveCredit,
         nextBal,
-        `Voucher return credit for ${voucher.voucher_number} (${voucher.product_name} x${params.returned_qty})`,
+        creditDesc,
         params.performed_by,
         now,
       ]
