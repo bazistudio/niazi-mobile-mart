@@ -49,7 +49,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   // -------------------------
   // LOGIN / SET AUTH
   // -------------------------
-  setAuth: (user, session, dailyWelcome = null) => {
+  setAuth: (user, session, dailyWelcome) => {
     setSession(session); // persist session
 
     set({
@@ -57,7 +57,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       session,
       isAuthenticated: true,
       isHydrated: true, // hydration complete — user is logged in
-      dailyWelcome: dailyWelcome ?? null,
+      dailyWelcome: dailyWelcome !== undefined ? dailyWelcome : get().dailyWelcome,
     });
   },
 
