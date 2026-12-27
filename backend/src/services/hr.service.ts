@@ -21,6 +21,9 @@ import { v4 as uuidv4 } from 'uuid';
 import {
   getAttendanceForUserMonth,
   recordLoginAttendance,
+  getTodayAttendanceForUser,
+  recordSelfCheckOutRow,
+  getDefaultOrgShiftTemplate,
   getAttendanceSummary,
   getActiveSalaryConfig,
   getSalaryConfigHistory,
@@ -132,48 +135,88 @@ function calculateLateMinutes(
  * Uses INSERT ... ON CONFLICT DO NOTHING for idempotency.
  * If a record already exists for today, the insert is silently skipped.
  */
+export interface DailyLoginAttendanceResult {
+  is_first_login_today: boolean;
+  message: string;
+  attendance_date: string;
+  check_in_at: string;
+  status: 'PRESENT' | 'LATE';
+  late_minutes: number;
+  late_threshold_minutes: number;
+}
+
+const DEFAULT_FALLBACK_SHIFT_START = '10:00';
+
 export async function recordLoginAttendanceForUser(
   pool: Pool,
   userId: string,
   explicitOrgId?: string | null
-): Promise<void> {
+): Promise<DailyLoginAttendanceResult | null> {
   let organizationId = explicitOrgId;
-  if (!organizationId) {
-    try {
-      const orgRes = await pool.query<{ organization_id: string }>(
-        'SELECT b.organization_id FROM users u JOIN branches b ON u.branch_id = b.id WHERE u.id = $1 LIMIT 1',
-        [userId]
+  let userBranchId: string | null = null;
+  try {
+    const orgRes = await pool.query<{ organization_id: string; branch_id: string | null }>(
+      'SELECT b.organization_id, u.branch_id FROM users u JOIN branches b ON u.branch_id = b.id WHERE u.id = $1 LIMIT 1',
+      [userId]
+    );
+    if (orgRes.rows[0]?.organization_id) {
+      if (!organizationId) organizationId = orgRes.rows[0].organization_id;
+      userBranchId = orgRes.rows[0].branch_id ?? null;
+    } else if (!organizationId) {
+      const fallbackRes = await pool.query<{ id: string }>(
+        'SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1'
       );
-      if (orgRes.rows[0]?.organization_id) {
-        organizationId = orgRes.rows[0].organization_id;
-      } else {
-        const fallbackRes = await pool.query<{ id: string }>(
-          'SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1'
-        );
-        organizationId = fallbackRes.rows[0]?.id || '00000000-0000-0000-0000-000000000001';
-      }
-    } catch {
-      organizationId = '00000000-0000-0000-0000-000000000001';
+      organizationId = fallbackRes.rows[0]?.id || '00000000-0000-0000-0000-000000000001';
     }
+  } catch {
+    if (!organizationId) organizationId = '00000000-0000-0000-0000-000000000001';
   }
   const now = new Date();
   const attendanceDate = getKarachiDate(now);
   const nowIso = now.toISOString();
 
-  // Try to get the user's active shift for today
+  // Resolve effective HR policy for grace threshold fallback
+  let effectiveLateThreshold = DEFAULT_LATE_THRESHOLD_MINUTES;
+  try {
+    const effectivePolicy = await resolveEffectivePolicyForCalculation(
+      pool,
+      organizationId,
+      userBranchId,
+      attendanceDate
+    );
+    if (typeof effectivePolicy.late_threshold_minutes === 'number') {
+      effectiveLateThreshold = effectivePolicy.late_threshold_minutes;
+    }
+  } catch {
+    // Policy lookup failure must not block attendance recording
+  }
+
+  // Try to get the user's active shift for today; fall back to org default shift template
+  // or default shop opening time so late threshold deduction works for every user.
   let shiftStartTime: string | null = null;
-  let lateThresholdMinutes = DEFAULT_LATE_THRESHOLD_MINUTES;
+  let lateThresholdMinutes = effectiveLateThreshold;
   let breakDurationMinutes = 0;
   let lateMinutes = 0;
   let status: 'PRESENT' | 'LATE' = 'PRESENT';
 
   try {
-    const shift = await getActiveShiftForUser(pool, userId, attendanceDate);
+    let shift = await getActiveShiftForUser(pool, userId, attendanceDate);
+    if (!shift) {
+      shift = await getDefaultOrgShiftTemplate(pool, organizationId);
+    }
     if (shift) {
       shiftStartTime = shift.shift_start_time;
-      lateThresholdMinutes = shift.late_threshold_minutes;
-      breakDurationMinutes = shift.break_duration_minutes;
+      lateThresholdMinutes =
+        typeof shift.late_threshold_minutes === 'number'
+          ? shift.late_threshold_minutes
+          : effectiveLateThreshold;
+      breakDurationMinutes = shift.break_duration_minutes ?? 0;
+    } else {
+      shiftStartTime = DEFAULT_FALLBACK_SHIFT_START;
+      lateThresholdMinutes = effectiveLateThreshold;
+    }
 
+    if (shiftStartTime) {
       lateMinutes = calculateLateMinutes(now, shiftStartTime, lateThresholdMinutes, attendanceDate);
       status = lateMinutes > 0 ? 'LATE' : 'PRESENT';
     }
@@ -181,7 +224,7 @@ export async function recordLoginAttendanceForUser(
     // Shift lookup failure must not block attendance recording
   }
 
-  await recordLoginAttendance(pool, {
+  const inserted = await recordLoginAttendance(pool, {
     id: uuidv4(),
     user_id: userId,
     organization_id: organizationId,
@@ -194,6 +237,115 @@ export async function recordLoginAttendanceForUser(
     late_minutes: lateMinutes,
     now_utc: nowIso,
   });
+
+  if (inserted) {
+    return {
+      is_first_login_today: true,
+      message: 'Welcome to Niazi Mobile Mart',
+      attendance_date: attendanceDate,
+      check_in_at: inserted.first_login_at,
+      status: (inserted.status as 'PRESENT' | 'LATE') || status,
+      late_minutes: inserted.late_minutes ?? lateMinutes,
+      late_threshold_minutes: lateThresholdMinutes,
+    };
+  }
+
+  return {
+    is_first_login_today: false,
+    message: 'Welcome to Niazi Mobile Mart',
+    attendance_date: attendanceDate,
+    check_in_at: nowIso,
+    status,
+    late_minutes: lateMinutes,
+    late_threshold_minutes: lateThresholdMinutes,
+  };
+}
+
+export interface SelfCheckOutResult {
+  id: string;
+  attendance_date: string;
+  check_in_at: string;
+  check_out_at: string;
+  worked_minutes: number;
+  status: string;
+  late_minutes: number;
+  late_threshold_minutes: number;
+  notes: string | null;
+}
+
+/**
+ * Strictly self-service daily check-out for an authenticated user.
+ * Completely separate from logout — records end-of-shift time for payroll.
+ */
+export async function recordSelfCheckOut(
+  pool: Pool,
+  params: {
+    user_id: string;
+    organization_id: string;
+    notes?: string | null;
+  }
+): Promise<SelfCheckOutResult> {
+  const now = new Date();
+  const attendanceDate = getKarachiDate(now);
+  const nowIso = now.toISOString();
+
+  const existing = await getTodayAttendanceForUser(
+    pool,
+    params.user_id,
+    params.organization_id,
+    attendanceDate
+  );
+
+  if (!existing || !existing.first_login_at) {
+    const err = new Error('No active check-in found for today. Please sign in first.') as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+
+  if (['ABSENT', 'LEAVE', 'HOLIDAY', 'WEEKLY_OFF', 'OFF'].includes(String(existing.status))) {
+    const err = new Error(`Cannot check out when today's attendance status is ${existing.status}.`) as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
+  if (existing.checked_out_at) {
+    const err = new Error('You have already checked out for today.') as Error & { status?: number };
+    err.status = 409;
+    throw err;
+  }
+
+  const checkInMs = new Date(existing.first_login_at).getTime();
+  const workedMinutes = !isNaN(checkInMs) && now.getTime() > checkInMs
+    ? Math.floor((now.getTime() - checkInMs) / 60_000)
+    : 0;
+
+  const updated = await recordSelfCheckOutRow(pool, {
+    user_id: params.user_id,
+    organization_id: params.organization_id,
+    attendance_date: attendanceDate,
+    checked_out_at: nowIso,
+    worked_minutes: workedMinutes,
+    notes: params.notes?.trim() || null,
+    now_utc: nowIso,
+  });
+
+  if (!updated) {
+    const err = new Error('You have already checked out for today.') as Error & { status?: number };
+    err.status = 409;
+    throw err;
+  }
+
+  return {
+    id: updated.id,
+    attendance_date: updated.attendance_date,
+    check_in_at: updated.first_login_at,
+    check_out_at: updated.checked_out_at ?? nowIso,
+    worked_minutes: updated.worked_minutes ?? workedMinutes,
+    status: updated.status,
+    late_minutes: updated.late_minutes ?? 0,
+    late_threshold_minutes: updated.late_threshold_minutes_snap ?? DEFAULT_LATE_THRESHOLD_MINUTES,
+    notes: updated.notes ?? null,
+  };
 }
 
 // ─── Salary Config ────────────────────────────────────────────────────────────
@@ -1200,6 +1352,17 @@ export interface SelfHrSummaryResult {
   }>;
   daily_accruals: StaffDailyPayrollAccrualRow[];
   running_net_accrued: number;
+  today_attendance?: {
+    id: string;
+    attendance_date: string;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    worked_minutes: number | null;
+    status: string;
+    late_minutes: number;
+    late_threshold_minutes: number;
+    can_check_out: boolean;
+  } | null;
 }
 
 /**
@@ -1304,6 +1467,25 @@ export async function getSelfHrSummary(
 
   const periodSummary = await getDailyAccrualSummaryForPeriod(pool, user_id, start_date, end_date);
 
+  const todayKarachi = getKarachiDate();
+  const todayRow = await getTodayAttendanceForUser(pool, user_id, organization_id, todayKarachi);
+  const isWorkingToday =
+    todayRow !== null &&
+    !['ABSENT', 'LEAVE', 'HOLIDAY', 'WEEKLY_OFF', 'OFF'].includes(String(todayRow.status));
+  const today_attendance = todayRow
+    ? {
+        id: todayRow.id,
+        attendance_date: todayRow.attendance_date,
+        check_in_at: isWorkingToday ? todayRow.first_login_at : null,
+        check_out_at: todayRow.checked_out_at ?? null,
+        worked_minutes: todayRow.worked_minutes ?? null,
+        status: todayRow.status,
+        late_minutes: todayRow.late_minutes ?? 0,
+        late_threshold_minutes: todayRow.late_threshold_minutes_snap ?? DEFAULT_LATE_THRESHOLD_MINUTES,
+        can_check_out: isWorkingToday && Boolean(todayRow.first_login_at) && !todayRow.checked_out_at,
+      }
+    : null;
+
   return {
     date_range: { start_date, end_date },
     profile: profileRes.rows[0] ?? null,
@@ -1319,5 +1501,6 @@ export async function getSelfHrSummary(
     attendance_records: attRowsRes.rows,
     daily_accruals: dailyAccruals,
     running_net_accrued: Math.round(periodSummary.total_net_daily * 100) / 100,
+    today_attendance,
   };
 }

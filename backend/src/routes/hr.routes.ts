@@ -80,6 +80,7 @@ import {
   getDailyAccrualsForOrg,
   reverseDailySalaryAccrual,
   getSelfHrSummary,
+  recordSelfCheckOut,
 } from '../services/hr.service';
 
 function getParamStr(param: string | string[] | undefined): string {
@@ -1415,6 +1416,36 @@ export function buildHrRouter(pool: Pool): Router {
         offset: rawOffset,
       });
       res.status(200).json(summary);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  // ── POST /me/check-out — Staff/Cashier self-service daily check-out (separate from Logout) ──
+  router.post('/me/check-out', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!identity || !SELF_SERVICE_ALLOWED_ROLES.has(String(identity.role || ''))) {
+      res.status(403).json({ error: 'Access denied: Self-service check-out requires an authorized staff role' });
+      return;
+    }
+    try {
+      const rawNotes = req.body?.notes;
+      if (rawNotes !== undefined && rawNotes !== null && typeof rawNotes !== 'string') {
+        res.status(400).json({ error: 'Invalid notes: must be a string' });
+        return;
+      }
+      const notes = typeof rawNotes === 'string' ? rawNotes.trim() : null;
+      if (notes && notes.length > 500) {
+        res.status(400).json({ error: 'Invalid notes: maximum length is 500 characters' });
+        return;
+      }
+
+      const result = await recordSelfCheckOut(pool, {
+        user_id: identity.user_id,
+        organization_id: identity.organization_id,
+        notes,
+      });
+      res.status(200).json(result);
     } catch (err) {
       sendError(res, err);
     }

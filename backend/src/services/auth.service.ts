@@ -32,7 +32,7 @@ import { verifyArgon2 } from './argon2.service';
 import { issueToken } from './jwt.service';
 import { BLOCKED_LEGACY_ADMIN_ROLES } from '../auth';
 import { Pool } from 'pg';
-import { recordLoginAttendanceForUser } from './hr.service';
+import { recordLoginAttendanceForUser, DailyLoginAttendanceResult } from './hr.service';
 
 // Organization ID constant for attendance recording
 const NIAZI_ORGANIZATION_ID_FOR_ATTENDANCE = '00000000-0000-0000-0000-000000000001';
@@ -81,6 +81,7 @@ export class AuthServiceError extends Error {
 export interface LoginResult {
   token: string;
   user: SafeUser;
+  daily_welcome?: DailyLoginAttendanceResult;
 }
 
 export interface SafeUser {
@@ -244,15 +245,22 @@ export class AuthService {
         branchId: user.branch_id,
       });
 
-      // Fire-and-forget attendance recording — login MUST NOT be blocked by this
+      // Non-fatal attendance recording — login MUST NOT be blocked by attendance errors
+      let dailyWelcome: DailyLoginAttendanceResult | undefined;
       if (this.pool) {
-        recordLoginAttendanceForUser(this.pool, user.id)
-          .catch((err: unknown) => {
-            console.error('[auth.service] Attendance recording failed (non-fatal):', err);
-          });
+        try {
+          const attResult = await recordLoginAttendanceForUser(this.pool, user.id);
+          if (attResult?.is_first_login_today) {
+            dailyWelcome = attResult;
+          }
+        } catch (err: unknown) {
+          console.error('[auth.service] Attendance recording failed (non-fatal):', err);
+        }
       }
 
-      return { token, user: sanitizeUser(user) };
+      return dailyWelcome
+        ? { token, user: sanitizeUser(user), daily_welcome: dailyWelcome }
+        : { token, user: sanitizeUser(user) };
     }
 
     // 5b. Try pin_hash (4-digit PIN login for desktop & browser users, matching Rust auth_service.rs)
@@ -288,15 +296,22 @@ export class AuthService {
           branchId: user.branch_id,
         });
 
-        // Fire-and-forget attendance recording — login MUST NOT be blocked by this
+        // Non-fatal attendance recording — login MUST NOT be blocked by attendance errors
+        let dailyWelcome: DailyLoginAttendanceResult | undefined;
         if (this.pool) {
-          recordLoginAttendanceForUser(this.pool, user.id)
-            .catch((err: unknown) => {
-              console.error('[auth.service] Attendance recording failed (non-fatal):', err);
-            });
+          try {
+            const attResult = await recordLoginAttendanceForUser(this.pool, user.id);
+            if (attResult?.is_first_login_today) {
+              dailyWelcome = attResult;
+            }
+          } catch (err: unknown) {
+            console.error('[auth.service] Attendance recording failed (non-fatal):', err);
+          }
         }
 
-        return { token, user: sanitizeUser(user) };
+        return dailyWelcome
+          ? { token, user: sanitizeUser(user), daily_welcome: dailyWelcome }
+          : { token, user: sanitizeUser(user) };
       }
     }
 

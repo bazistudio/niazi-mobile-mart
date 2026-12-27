@@ -206,6 +206,89 @@ export async function recordLoginAttendance(
 }
 
 /**
+ * Fetch today's attendance row for a specific user in an organization.
+ */
+export async function getTodayAttendanceForUser(
+  pool: Pool,
+  user_id: string,
+  organization_id: string,
+  attendance_date: string
+): Promise<StaffAttendanceRow | null> {
+  const result = await pool.query<StaffAttendanceRow>(
+    `SELECT *
+     FROM staff_attendance
+     WHERE user_id = $1
+       AND organization_id = $2
+       AND attendance_date = $3
+     LIMIT 1`,
+    [user_id, organization_id, attendance_date]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * Atomically record self-service daily check-out for a user.
+ * Only updates if checked_out_at IS NULL (prevents double check-out).
+ */
+export async function recordSelfCheckOutRow(
+  pool: Pool,
+  params: {
+    user_id: string;
+    organization_id: string;
+    attendance_date: string;
+    checked_out_at: string;
+    worked_minutes: number;
+    notes: string | null;
+    now_utc: string;
+  }
+): Promise<StaffAttendanceRow | null> {
+  const result = await pool.query<StaffAttendanceRow>(
+    `UPDATE staff_attendance
+     SET checked_out_at = $4,
+         worked_minutes = $5,
+         notes = CASE
+           WHEN $6::text IS NULL OR TRIM($6::text) = '' THEN notes
+           WHEN notes IS NULL OR TRIM(notes) = '' THEN $6::text
+           ELSE notes || ' | Check-out: ' || $6::text
+         END,
+         updated_at = $7
+     WHERE user_id = $1
+       AND organization_id = $2
+       AND attendance_date = $3
+       AND checked_out_at IS NULL
+     RETURNING *`,
+    [
+      params.user_id,
+      params.organization_id,
+      params.attendance_date,
+      params.checked_out_at,
+      params.worked_minutes,
+      params.notes,
+      params.now_utc,
+    ]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * Get the default active shift template for an organization (used as fallback
+ * when a user has no individual shift assignment).
+ */
+export async function getDefaultOrgShiftTemplate(
+  pool: Pool,
+  organization_id: string
+): Promise<ShiftTemplateRow | null> {
+  const result = await pool.query<ShiftTemplateRow>(
+    `SELECT * FROM staff_shift_templates
+     WHERE organization_id = $1 AND is_active = 1
+     ORDER BY created_at ASC
+     LIMIT 1`,
+    [organization_id]
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
  * Get attendance records for a user in a given month.
  */
 export async function getAttendanceForUserMonth(
