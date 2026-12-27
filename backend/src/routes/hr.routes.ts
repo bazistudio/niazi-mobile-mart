@@ -161,6 +161,20 @@ async function authorizeStaffTargetAccess(
 function sendError(res: Response, err: unknown): void {
   console.error('[hr.routes] Error:', err);
   const message = err instanceof Error ? err.message : 'Internal server error';
+  const rawStatus =
+    err && typeof err === 'object'
+      ? ((err as { status?: unknown; statusCode?: unknown }).status ??
+        (err as { statusCode?: unknown }).statusCode)
+      : undefined;
+  if (
+    typeof rawStatus === 'number' &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 400 &&
+    rawStatus <= 599
+  ) {
+    res.status(rawStatus).json({ error: message });
+    return;
+  }
   if (message.includes('not found')) {
     res.status(404).json({ error: message });
     return;
