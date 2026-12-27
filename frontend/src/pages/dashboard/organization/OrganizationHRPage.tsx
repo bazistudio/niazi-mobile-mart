@@ -10,7 +10,7 @@
  *   6. HR Settings
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Clock,
@@ -20,7 +20,12 @@ import {
   FileText,
   Settings,
   Plus,
+  LogOut,
+  CheckCircle2,
 } from 'lucide-react';
+import { hrApi, type SelfHrSummaryResponse } from '@/features/hr/services/hr.api';
+import { DailyAttendanceCardModal } from '@/features/hr/components/DailyAttendanceCardModal';
+import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { OrganizationPageShell } from '@/features/dashboard/components/organization/OrganizationPageShell';
 import { DEFAULT_ATTENDANCE_RULES } from '@/features/hr/types/hr.types';
 import { useHRPolicies } from '@/features/hr/hooks/useHR';
@@ -155,14 +160,7 @@ export const OrganizationHRPage: React.FC = () => {
       badge={orgBaseline}
       fullWidth
       action={
-        <button
-          type="button"
-          onClick={handleRequestAdvanceShortcut}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#006970] hover:bg-[#005a60] text-white shadow-xs transition-colors cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          New Advance Request
-        </button>
+        <OrgHRHeaderActions onNewAdvance={handleRequestAdvanceShortcut} />
       }
     >
       <div className="max-w-[1520px] mx-auto w-full min-w-0 space-y-5">
@@ -216,3 +214,62 @@ export const OrganizationHRPage: React.FC = () => {
 };
 
 export default OrganizationHRPage;
+
+const OrgHRHeaderActions: React.FC<{ onNewAdvance: () => void }> = ({ onNewAdvance }) => {
+  const user = useAuthStore((s) => s.user);
+  const [todayAtt, setTodayAtt] = useState<SelfHrSummaryResponse['today_attendance']>(null);
+  const [checkOutOpen, setCheckOutOpen] = useState(false);
+
+  const loadToday = useCallback(async () => {
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const res = await hrApi.getSelfHrSummary({ start_date: today, end_date: today, limit: 1, offset: 0 });
+      setTodayAtt(res.today_attendance ?? null);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadToday();
+  }, [loadToday]);
+
+  return (
+    <div className="flex items-center gap-2.5">
+      {todayAtt?.check_out_at ? (
+        <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800">
+          <CheckCircle2 className="w-3.5 h-3.5" />
+          Checked Out
+        </span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setCheckOutOpen(true)}
+          disabled={!todayAtt?.can_check_out}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#006970] text-[#006970] hover:bg-[#006970]/10 disabled:opacity-50 dark:text-[#33c9cf] dark:border-[#33c9cf] transition-colors cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Daily Check-Out
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={onNewAdvance}
+        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#006970] hover:bg-[#005a60] text-white shadow-xs transition-colors cursor-pointer"
+      >
+        <Plus className="w-3.5 h-3.5" />
+        New Advance Request
+      </button>
+      <DailyAttendanceCardModal
+        mode="checkout"
+        isOpen={checkOutOpen}
+        userName={user?.name || user?.username || 'Admin'}
+        todayAttendance={todayAtt ?? null}
+        onClose={() => setCheckOutOpen(false)}
+        onCheckOutSuccess={() => {
+          void loadToday();
+        }}
+      />
+    </div>
+  );
+};

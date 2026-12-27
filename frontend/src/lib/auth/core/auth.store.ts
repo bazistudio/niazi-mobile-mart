@@ -13,14 +13,26 @@ import { useInventoryStore } from "@/features/inventory/core/inventory.store";
 import { usePosStore } from "@/features/pos/store/usePosStore";
 import { useOrganizationStore } from "@/store/useOrganizationStore";
 
+export interface DailyWelcomePayload {
+  is_first_login_today: boolean;
+  message: string;
+  attendance_date: string;
+  check_in_at: string;
+  status: 'PRESENT' | 'LATE';
+  late_minutes: number;
+  late_threshold_minutes: number;
+}
+
 interface AuthState {
   user: AuthUser | null;
   session: AuthSession | null;
   isAuthenticated: boolean;
   isHydrated: boolean; // true once AuthHydrator has finished its first check
+  dailyWelcome: DailyWelcomePayload | null;
 
   // actions
-  setAuth: (user: AuthUser, session: AuthSession) => void;
+  setAuth: (user: AuthUser, session: AuthSession, dailyWelcome?: DailyWelcomePayload | null) => void;
+  dismissDailyWelcome: () => void;
   logout: () => void;        // sync for interceptor hard-logout
   logoutAsync: () => Promise<void>; // async with API call for UI logout
   updateUser: (user: Partial<AuthUser>) => void;
@@ -32,11 +44,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   session: null,
   isAuthenticated: false,
   isHydrated: false,
+  dailyWelcome: null,
 
   // -------------------------
   // LOGIN / SET AUTH
   // -------------------------
-  setAuth: (user, session) => {
+  setAuth: (user, session, dailyWelcome = null) => {
     setSession(session); // persist session
 
     set({
@@ -44,8 +57,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       session,
       isAuthenticated: true,
       isHydrated: true, // hydration complete — user is logged in
+      dailyWelcome: dailyWelcome ?? null,
     });
   },
+
+  dismissDailyWelcome: () => set({ dailyWelcome: null }),
 
   setHydrated: () => set({ isHydrated: true }),
 
@@ -105,7 +121,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     getQueryClient().clear();
 
     // 8. Reset in-memory auth state
-    set({ user: null, session: null, isAuthenticated: false, isHydrated: true });
+    set({ user: null, session: null, isAuthenticated: false, isHydrated: true, dailyWelcome: null });
   },
 
   // -------------------------
@@ -168,7 +184,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     getQueryClient().clear();
 
     // 8. Reset in-memory auth state
-    set({ user: null, session: null, isAuthenticated: false });
+    set({ user: null, session: null, isAuthenticated: false, dailyWelcome: null });
 
     // 9. Route cleanly to login screen
     window.location.href = "/auth/login";

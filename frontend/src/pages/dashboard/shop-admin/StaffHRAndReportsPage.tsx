@@ -10,12 +10,15 @@ import {
   RefreshCw,
   AlertCircle,
   UserCheck,
+  LogOut,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   hrApi,
   SelfHrSummaryResponse,
   SelfActivityReportResponse,
 } from '@/features/hr/services/hr.api';
+import { DailyAttendanceCardModal } from '@/features/hr/components/DailyAttendanceCardModal';
 
 type ActiveTab = 'hr' | 'reports';
 
@@ -37,6 +40,7 @@ export const StaffHRAndReportsPage: React.FC = () => {
   const [hrData, setHrData] = useState<SelfHrSummaryResponse | null>(null);
   const [hrLoading, setHrLoading] = useState<boolean>(false);
   const [hrError, setHrError] = useState<string | null>(null);
+  const [checkOutOpen, setCheckOutOpen] = useState<boolean>(false);
 
   // Reports tab state
   const [repStart, setRepStart] = useState<string>(todayIso());
@@ -89,15 +93,44 @@ export const StaffHRAndReportsPage: React.FC = () => {
             Your personal attendance, daily salary accruals, and daily work performance.
           </p>
         </div>
-        {hrData?.profile && (
-          <div className="text-sm bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg px-4 py-2">
-            <div className="font-semibold text-gray-900 dark:text-white">{hrData.profile.full_name}</div>
-            <div className="text-xs text-gray-500 dark:text-gray-400">
-              {hrData.profile.role} {hrData.profile.branch_name ? `• ${hrData.profile.branch_name}` : ''}
+        <div className="flex items-center gap-3">
+          {hrData?.today_attendance?.check_out_at ? (
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800">
+              <CheckCircle2 className="h-4 w-4" />
+              Checked Out Today
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCheckOutOpen(true)}
+              disabled={!hrData?.today_attendance?.can_check_out}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#006970] hover:bg-[#00555b] disabled:opacity-50 text-white shadow-sm transition-colors cursor-pointer"
+            >
+              <LogOut className="h-4 w-4" />
+              Daily Check-Out
+            </button>
+          )}
+          {hrData?.profile && (
+            <div className="text-sm bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg px-4 py-2">
+              <div className="font-semibold text-gray-900 dark:text-white">{hrData.profile.full_name}</div>
+              <div className="text-xs text-gray-500 dark:text-gray-400">
+                {hrData.profile.role} {hrData.profile.branch_name ? `• ${hrData.profile.branch_name}` : ''}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
+
+      <DailyAttendanceCardModal
+        mode="checkout"
+        isOpen={checkOutOpen}
+        userName={hrData?.profile?.full_name || 'Staff Member'}
+        todayAttendance={hrData?.today_attendance ?? null}
+        onClose={() => setCheckOutOpen(false)}
+        onCheckOutSuccess={() => {
+          void loadHr();
+        }}
+      />
 
       {/* Tabs */}
       <div className="flex items-center gap-2 border-b border-gray-200 dark:border-gray-700">
