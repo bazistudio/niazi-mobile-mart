@@ -39,14 +39,27 @@ export function buildOfflineDeviceRouter(pool: Pool): Router {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const deviceId = body['device_id'];
     const credential = body['credential'];
+    const rawAppVersion = body['app_version'];
 
     if (!isValidUuid(deviceId) || typeof credential !== 'string' || !credential.trim()) {
       res.status(401).json({ error: 'Invalid device credentials', code: 'AUTH_FAILED' });
       return;
     }
 
+    let appVersion: string | null = null;
+    if (rawAppVersion !== undefined && rawAppVersion !== null) {
+      if (typeof rawAppVersion !== 'string' || !rawAppVersion.trim() || rawAppVersion.trim().length > 32) {
+        res.status(400).json({
+          error: 'app_version must be a non-empty string of at most 32 characters',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      appVersion = rawAppVersion.trim();
+    }
+
     try {
-      const result = await repo.heartbeat(deviceId, credential);
+      const result = await repo.heartbeat(deviceId, credential, appVersion);
       res.status(200).json(result);
     } catch (err) {
       handleError(res, err);

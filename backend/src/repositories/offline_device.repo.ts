@@ -46,6 +46,7 @@ export interface OfflineDeviceDto {
   lease_expires_at: string | null;
   last_heartbeat_at: string | null;
   last_sync_at: string | null;
+  app_version: string | null;
   revoked_at: string | null;
   revoked_by: string | null;
   revocation_reason: string | null;
@@ -104,7 +105,7 @@ export function verifyDeviceCredential(presented: string, storedHexHash: string)
 const DEVICE_PUBLIC_COLUMNS = `
   id, organization_id, branch_id, assigned_user_id, device_label,
   status, lease_version, lease_issued_at, lease_expires_at,
-  last_heartbeat_at, last_sync_at, revoked_at, revoked_by,
+  last_heartbeat_at, last_sync_at, app_version, revoked_at, revoked_by,
   revocation_reason, created_at, updated_at
 `;
 
@@ -707,7 +708,24 @@ export class OfflineDeviceRepository {
     });
   }
 
-  async heartbeat(deviceId: string, presentedCredential: string): Promise<HeartbeatResultDto> {
+  async heartbeat(
+    deviceId: string,
+    presentedCredential: string,
+    appVersion?: string | null,
+  ): Promise<HeartbeatResultDto> {
+    let normalizedVersion: string | null = null;
+    if (appVersion !== undefined && appVersion !== null) {
+      const trimmed = String(appVersion).trim();
+      if (!trimmed || trimmed.length > 32) {
+        throw new OfflineDeviceError(
+          400,
+          'VALIDATION_ERROR',
+          'app_version must be a non-empty string of at most 32 characters',
+        );
+      }
+      normalizedVersion = trimmed;
+    }
+
     return this.withTransaction(async (client) => {
       const { device } = await this.authenticateAndValidateDevicePolicy(
         client,
@@ -724,9 +742,10 @@ export class OfflineDeviceRepository {
       await client.query(
         `UPDATE offline_authorized_devices
             SET last_heartbeat_at = $2,
+                app_version = COALESCE($3, app_version),
                 updated_at = $2
           WHERE id = $1`,
-        [device.id, now],
+        [device.id, now, normalizedVersion],
       );
 
       await this.insertAuditEvent(client, {
