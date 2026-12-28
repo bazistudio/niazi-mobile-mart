@@ -26,6 +26,7 @@ export interface OfflineDeviceRecord {
   revoke_reason?: string | null;
   last_heartbeat_at?: string | null;
   last_lease_granted_at?: string | null;
+  app_version?: string | null;
   created_at?: string;
   updated_at?: string;
 }

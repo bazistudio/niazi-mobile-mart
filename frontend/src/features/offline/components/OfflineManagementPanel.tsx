@@ -214,6 +214,39 @@ export const OfflineManagementPanel: React.FC = () => {
     return s ? `${s.full_name} (${s.username})` : id.slice(0, 8);
   };
 
+  const getConnectionStatus = (lastHeartbeatAt?: string | null) => {
+    if (!lastHeartbeatAt) {
+      return {
+        label: 'Not Recently Seen',
+        badgeClass: 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300',
+      };
+    }
+    const ms = Date.parse(lastHeartbeatAt);
+    if (Number.isNaN(ms)) {
+      return {
+        label: 'Not Recently Seen',
+        badgeClass: 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300',
+      };
+    }
+    const ageMs = Date.now() - ms;
+    if (ageMs <= 5 * 60 * 1000) {
+      return {
+        label: 'Online',
+        badgeClass: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
+      };
+    }
+    if (ageMs <= 24 * 60 * 60 * 1000) {
+      return {
+        label: 'Offline',
+        badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+      };
+    }
+    return {
+      label: 'Not Recently Seen',
+      badgeClass: 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300',
+    };
+  };
+
   if (!isCanonicalOrgAdmin) {
     return (
       <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-6 flex items-start gap-3">
@@ -489,7 +522,9 @@ export const OfflineManagementPanel: React.FC = () => {
                 <th className="py-3 px-4 font-semibold">PC / Server Label</th>
                 <th className="py-3 px-4 font-semibold">Branch</th>
                 <th className="py-3 px-4 font-semibold">Assigned User</th>
-                <th className="py-3 px-4 font-semibold">Status</th>
+                <th className="py-3 px-4 font-semibold">Installed Version</th>
+                <th className="py-3 px-4 font-semibold">Connection</th>
+                <th className="py-3 px-4 font-semibold">Auth Status</th>
                 <th className="py-3 px-4 font-semibold">Last Heartbeat</th>
                 <th className="py-3 px-4 font-semibold text-right">Actions</th>
               </tr>
@@ -497,7 +532,7 @@ export const OfflineManagementPanel: React.FC = () => {
             <tbody className="divide-y divide-gray-100 dark:divide-gray-700/60">
               {devices.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-gray-400">
+                  <td colSpan={8} className="py-8 text-center text-gray-400">
                     {loading ? 'Loading registered PCs...' : 'No PCs registered yet. Click "Register PC / Server" to add one.'}
                   </td>
                 </tr>
@@ -518,6 +553,32 @@ export const OfflineManagementPanel: React.FC = () => {
                       </td>
                       <td className="py-3 px-4 text-gray-700 dark:text-gray-300">
                         {staffNameById(d.assigned_user_id)}
+                      </td>
+                      <td className="py-3 px-4">
+                        {d.app_version ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                              v{d.app_version}
+                            </span>
+                            {d.app_version.startsWith('1.10.') && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300">
+                                Release 110
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400">Unknown</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {(() => {
+                          const conn = getConnectionStatus(d.last_heartbeat_at);
+                          return (
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${conn.badgeClass}`}>
+                              {conn.label}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-4">
                         <span
