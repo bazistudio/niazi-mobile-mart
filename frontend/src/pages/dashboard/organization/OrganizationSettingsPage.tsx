@@ -163,7 +163,7 @@ export function OrganizationSettingsPage() {
           </div>
         )}
 
-        {activeTab === 'branches' && <ShopsManagementPage />}
+        {activeTab === 'branches' && <ShopsManagementPage embedded />}
         {activeTab === 'appearance' && <AppearancePage />}
         {activeTab === 'printer' && <PrinterSettingsPage />}
         {activeTab === 'roles' && <RoleAccessPage />}
