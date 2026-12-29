@@ -145,6 +145,7 @@ export function OrganizationDashboardPage() {
         perms={cc.perms}
         headline={cc.headline}
         expenseCount={cc.expenseAnalytics.totalCount}
+        purchaseAnalytics={cc.purchaseAnalytics}
         partyPosition={cc.partyPosition}
         inventoryIntel={cc.inventoryIntel}
         liquidPosition={cc.liquidPosition}
@@ -155,6 +156,7 @@ export function OrganizationDashboardPage() {
           inventory: cc.loading.inventory,
           liquid: cc.loading.liquid,
           repairs: cc.loading.repairs,
+          purchases: cc.loading.purchases,
         }}
         onNavigate={handleNavigate}
       />

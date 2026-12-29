@@ -11,6 +11,7 @@ import {
   Wallet,
   Landmark,
   Wrench,
+  ShoppingBag,
 } from 'lucide-react';
 import { ExecutiveKpiCard } from './ExecutiveKpiCard';
 import { DashboardSectionHeader } from './DashboardSectionHeader';
@@ -19,6 +20,7 @@ import type {
   InventoryIntelligence,
   LiquidPositionAnalytics,
   PartyFinancialPosition,
+  PurchaseAnalytics,
   RepairsOperationalSummary,
 } from '../../utils/dashboardCalculations';
 
@@ -54,6 +56,7 @@ interface ExecutiveOverviewProps {
     returnRatePct: number;
   };
   expenseCount: number;
+  purchaseAnalytics: PurchaseAnalytics;
   partyPosition: PartyFinancialPosition;
   inventoryIntel: InventoryIntelligence;
   liquidPosition: LiquidPositionAnalytics;
@@ -64,6 +67,7 @@ interface ExecutiveOverviewProps {
     inventory: boolean;
     liquid: boolean;
     repairs: boolean;
+    purchases: boolean;
   };
   onNavigate: (href: string) => void;
 }
@@ -74,6 +78,7 @@ export const ExecutiveOverview: React.FC<ExecutiveOverviewProps> = ({
   perms,
   headline,
   expenseCount,
+  purchaseAnalytics,
   partyPosition,
   inventoryIntel,
   liquidPosition,
@@ -257,6 +262,20 @@ export const ExecutiveOverview: React.FC<ExecutiveOverviewProps> = ({
             accentColor="slate"
             isLoading={loading.liquid}
             onClick={() => onNavigate('/dashboard/organization/cash')}
+          />
+        ) : perms.canViewPurchases ? (
+          <ExecutiveKpiCard
+            title="Purchases"
+            value={formatPkr(purchaseAnalytics.totalPurchaseValue)}
+            subtitle={
+              purchaseAnalytics.invoiceCount > 0
+                ? `${purchaseAnalytics.invoiceCount} invoice(s) • Paid ${formatPkr(purchaseAnalytics.paidAtPurchase)}`
+                : 'No completed purchases in period'
+            }
+            icon={<ShoppingBag className="w-4 h-4" />}
+            accentColor="amber"
+            isLoading={loading.purchases}
+            onClick={() => onNavigate('/dashboard/shop-admin/inventory/purchases')}
           />
         ) : perms.canViewProfit && headline.grossProfit !== null && perms.canViewExpenses ? (
           <ExecutiveKpiCard

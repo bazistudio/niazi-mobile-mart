@@ -117,6 +117,7 @@ export const ShopAdminDashboard = () => {
         perms={cc.perms}
         headline={cc.headline}
         expenseCount={cc.expenseAnalytics.totalCount}
+        purchaseAnalytics={cc.purchaseAnalytics}
         partyPosition={cc.partyPosition}
         inventoryIntel={cc.inventoryIntel}
         liquidPosition={cc.liquidPosition}
@@ -127,6 +128,7 @@ export const ShopAdminDashboard = () => {
           inventory: cc.loading.inventory,
           liquid: cc.loading.liquid,
           repairs: cc.loading.repairs,
+          purchases: cc.loading.purchases,
         }}
         onNavigate={(href) => navigate(href)}
       />
