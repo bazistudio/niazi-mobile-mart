@@ -44,7 +44,9 @@ import {
   validateCreateCustomer,
   validateUpdateCustomer,
   recordCustomerPayment,
+  recordBatchRecoveryPayments,
   RecordCustomerPaymentDto,
+  BatchRecoveryPaymentDto,
   setCustomerOpeningBalance,
   SetOpeningBalanceDto,
   listRecoveryCustomers,
@@ -257,6 +259,73 @@ export function createCustomerRouter(pool: Pool): Router {
       }
       const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: 'SERVER_ERROR', message: msg });
+    }
+  });
+
+  // ── POST /api/customers/recovery-list/batch-payments ───────────────────────
+  // Atomically records payments for multiple recovery customers in one transaction
+  // with durable idempotency protection.
+  router.post('/recovery-list/batch-payments', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!requireRecoveryAccess(identity, res)) return;
+
+    try {
+      const body = (req.body ?? {}) as BatchRecoveryPaymentDto & { branch_id?: string };
+
+      const requestedBranchId =
+        (req.query['branch_id'] as string | undefined)?.trim() ||
+        (typeof body.branch_id === 'string' ? body.branch_id.trim() : '') ||
+        (req.headers['x-branch-id'] as string | undefined)?.trim() ||
+        undefined;
+
+      let effectiveBranchId = identity.branch_id ?? null;
+      if (isOrgAdmin(identity)) {
+        if (requestedBranchId) {
+          if (!canAccessBranch(identity, requestedBranchId)) {
+            res.status(403).json({ error: 'FORBIDDEN', message: 'Access to this branch is not authorized' });
+            return;
+          }
+          effectiveBranchId = requestedBranchId;
+        }
+      } else if (requestedBranchId && requestedBranchId !== identity.branch_id) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'Cannot record batch recovery payments for a foreign branch' });
+        return;
+      }
+
+      if (!effectiveBranchId) {
+        res.status(400).json({ error: 'VALIDATION_ERROR', message: 'branch_id is required for batch recovery payments' });
+        return;
+      }
+
+      const result = await recordBatchRecoveryPayments(
+        pool,
+        {
+          idempotency_key: body.idempotency_key,
+          payment_method: body.payment_method,
+          notes: body.notes ?? null,
+          account_id: typeof body.account_id === 'string' && body.account_id.trim() ? body.account_id.trim() : null,
+          items: body.items,
+        },
+        identity.user_id ?? null,
+        effectiveBranchId,
+        identity.organization_id ?? null
+      );
+
+      res.status(result.replayed ? 200 : 201).json(result);
+    } catch (err) {
+      if (err instanceof CustomerRepoError) {
+        const code =
+          err.statusCode === 404
+            ? 'NOT_FOUND'
+            : err.statusCode === 409
+              ? 'IDEMPOTENCY_CONFLICT'
+              : err.statusCode === 403
+                ? 'FORBIDDEN'
+                : 'VALIDATION_ERROR';
+        res.status(err.statusCode).json({ error: code, message: err.message });
+        return;
+      }
+      sendError(req, res, err);
     }
   });
 

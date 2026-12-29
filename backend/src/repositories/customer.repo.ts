@@ -1222,6 +1222,238 @@ export interface CustomerPaymentResult {
  *
  * Mirrors the Tauri / SQLite path in postgres_customer_repo.rs::record_payment().
  */
+export interface BatchRecoveryPaymentItemDto {
+  customer_id: string;
+  amount: number;
+}
+
+export interface BatchRecoveryPaymentDto {
+  idempotency_key: string;
+  payment_method: string;
+  notes?: string | null;
+  account_id?: string | null;
+  items: BatchRecoveryPaymentItemDto[];
+}
+
+export interface BatchRecoveryPaymentItemResult extends CustomerPaymentResult {
+  customer_id: string;
+  amount: number;
+}
+
+export interface BatchRecoveryPaymentResult {
+  idempotency_key: string;
+  batch_count: number;
+  total_amount: number;
+  payment_method: string;
+  results: BatchRecoveryPaymentItemResult[];
+  replayed?: boolean;
+}
+
+const SUPPORTED_BATCH_PAYMENT_METHODS = new Set<string>([
+  'CASH',
+  'BANK',
+  'BANK_TRANSFER',
+  'EASYPAISA',
+  'JAZZCASH',
+]);
+
+/**
+ * Transaction-aware single-customer payment helper.
+ * Caller owns BEGIN / COMMIT / ROLLBACK and client.release().
+ */
+export async function recordCustomerPaymentInClient(
+  client: PoolClient,
+  customerId: string,
+  dto: RecordCustomerPaymentDto,
+  performedBy?: string | null,
+  branchId?: string | null
+): Promise<CustomerPaymentResult> {
+  if (!dto.amount || dto.amount <= 0) {
+    throw new CustomerRepoError('Payment amount must be greater than zero', 400);
+  }
+
+  const { v4: uuidv4 } = await import('uuid');
+
+  // 1. Lock customer row to ensure serializable payment ordering
+  const custResult = await client.query(
+    `SELECT id, name FROM customers WHERE id = $1 FOR UPDATE`,
+    [customerId]
+  );
+  if (!custResult.rows[0]) {
+    throw new CustomerRepoError(`Customer '${customerId}' not found`, 404);
+  }
+  const customerName = custResult.rows[0].name as string;
+
+  // 2. Compute current balance
+  const balResult = await client.query<{ balance: string }>(
+    `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance
+     FROM customer_ledger_entries
+     WHERE customer_id = $1`,
+    [customerId]
+  );
+  const currentBalance = Number(balResult.rows[0]?.balance ?? 0);
+
+  // 3. balance_after = receivable decreases when customer pays
+  const balanceAfter = currentBalance - dto.amount;
+
+  // 4. Atomic receipt number: RCP-000001
+  const counterResult = await client.query<{ value: number }>(
+    `INSERT INTO counters (name, value)
+     VALUES ('receipt_number', 1)
+     ON CONFLICT (name)
+     DO UPDATE SET value = counters.value + 1
+     RETURNING value`
+  );
+  const counterValue = Number(counterResult.rows[0]?.value ?? 1);
+  const receiptNumber = dto.reference_number?.trim() || `RCP-${String(counterValue).padStart(6, '0')}`;
+
+  // 5. INSERT customer_ledger_entries
+  const entryId = uuidv4();
+  const now = new Date().toISOString();
+  const paymentMethod = (dto.payment_method ?? 'CASH').toUpperCase();
+  const description = dto.notes?.trim()
+    ? `Payment received (${paymentMethod}) - ${dto.notes.trim()}`
+    : `Payment received (${paymentMethod})`;
+
+  await client.query(
+    `INSERT INTO customer_ledger_entries
+       (id, customer_id, reference_id, reference_number, entry_type,
+        debit, credit, balance_after, description, performed_by, created_at)
+     VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+    [
+      entryId,
+      customerId,
+      entryId,
+      receiptNumber,
+      dto.amount,
+      balanceAfter,
+      description,
+      performedBy ?? null,
+      now,
+    ]
+  );
+
+  // 6. Cash movement (IN) for CASH payments
+  if (paymentMethod === 'CASH') {
+    if (!branchId) {
+      throw new CustomerRepoError('branch_id is required for cash customer payments', 400);
+    }
+    const sessionResult = await client.query<{ id: string }>(
+      `SELECT id FROM cash_sessions
+       WHERE status = 'OPEN' AND branch_id = $1
+       ORDER BY opened_at DESC LIMIT 1`,
+      [branchId]
+    );
+    if (!sessionResult.rows[0]) {
+      throw new CustomerRepoError(
+        'No open cash session found for this branch. Please open a cash session before recording cash payments.',
+        400
+      );
+    }
+    const sessionId = sessionResult.rows[0].id;
+    const movementId = uuidv4();
+
+    await client.query(
+      `INSERT INTO cash_movements
+         (id, session_id, branch_id, movement_type, direction, amount,
+          reference_id, reference_number, payment_method, description, performed_by, created_at)
+       VALUES ($1, $2,
+         (SELECT branch_id FROM cash_sessions WHERE id = $2),
+         'CUSTOMER_PAYMENT', 'IN', $3, $4, $5, 'CASH', $6, $7, $8)`,
+      [
+        movementId,
+        sessionId,
+        dto.amount,
+        entryId,
+        receiptNumber,
+        `Customer payment: ${customerName} - ${receiptNumber}`,
+        performedBy ?? null,
+        now,
+      ]
+    );
+  } else if (
+    paymentMethod === 'BANK' ||
+    paymentMethod === 'BANK_TRANSFER' ||
+    paymentMethod === 'EASYPAISA' ||
+    paymentMethod === 'JAZZCASH'
+  ) {
+    const acctId = dto.account_id?.trim();
+    if (!acctId) {
+      throw new CustomerRepoError(
+        `A valid business account (account_id) is required for ${paymentMethod} customer receipts.`,
+        400
+      );
+    }
+    const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
+      `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
+      [acctId]
+    );
+    if (!acctRes.rowCount || acctRes.rowCount === 0) {
+      throw new CustomerRepoError('Selected business account not found', 404);
+    }
+    const acct = acctRes.rows[0];
+    if (!acct.is_active) {
+      throw new CustomerRepoError('Selected business account is inactive', 400);
+    }
+    if (dto.organization_id && acct.organization_id !== dto.organization_id) {
+      throw new CustomerRepoError('Selected business account belongs to a different organization', 403);
+    }
+    const acctBalRes = await client.query<{ balance: string }>(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+       FROM account_ledger_entries WHERE account_id = $1`,
+      [acct.id]
+    );
+    const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) + dto.amount;
+    await client.query(
+      `INSERT INTO account_ledger_entries
+         (organization_id, account_id, branch_id, entry_type, direction,
+          amount, balance_after, reference_type, reference_number, description, performed_by)
+       VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'CUSTOMER_PAYMENT', $6, $7, $8)`,
+      [
+        acct.organization_id,
+        acct.id,
+        branchId ?? null,
+        dto.amount,
+        acctBalAfter,
+        receiptNumber,
+        `Customer receipt: ${customerName} (${paymentMethod}) - ${receiptNumber}`,
+        performedBy ?? null,
+      ]
+    );
+  }
+
+  if (!branchId) {
+    throw new CustomerRepoError('branch_id is required for payment recording', 400);
+  }
+  const orgRow = await client.query<{ organization_id: string }>(
+    'SELECT organization_id FROM branches WHERE id = $1',
+    [branchId]
+  );
+  const orgId = orgRow.rows[0]?.organization_id;
+  if (orgId) {
+    await writeChangeLogEntry(client, {
+      organizationId: orgId,
+      branchId,
+      eventType: 'PAYMENT_RECEIVED',
+      entityType: 'customer_payment',
+      entityId: entryId,
+      payloadStr: JSON.stringify({
+        customer_id: customerId,
+        amount: dto.amount,
+        payment_method: paymentMethod,
+        receipt_number: receiptNumber,
+        balance_after: balanceAfter,
+      }),
+    });
+  }
+
+  return {
+    payment_id: entryId,
+    reference_number: receiptNumber,
+    new_balance: balanceAfter,
+  };
+}
+
 export async function recordCustomerPayment(
   pool: Pool,
   customerId: string,
@@ -1233,203 +1465,14 @@ export async function recordCustomerPayment(
     throw new CustomerRepoError('Payment amount must be greater than zero', 400);
   }
 
-  const { v4: uuidv4 } = await import('uuid');
   const client: PoolClient = await pool.connect();
   let rollbackErr: Error | undefined;
 
   try {
     await client.query('BEGIN');
-
-    // 1. Lock customer row to ensure serializable payment ordering
-    const custResult = await client.query(
-      `SELECT id, name FROM customers WHERE id = $1 FOR UPDATE`,
-      [customerId]
-    );
-    if (!custResult.rows[0]) {
-      throw new CustomerRepoError(`Customer '${customerId}' not found`, 404);
-    }
-    const customerName = custResult.rows[0].name as string;
-
-    // 2. Compute current balance
-    const balResult = await client.query<{ balance: string }>(
-      `SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS balance
-       FROM customer_ledger_entries
-       WHERE customer_id = $1`,
-      [customerId]
-    );
-    const currentBalance = Number(balResult.rows[0]?.balance ?? 0);
-
-    // 3. balance_after = receivable decreases when customer pays
-    const balanceAfter = currentBalance - dto.amount;
-
-    // 4. Atomic receipt number: RCP-000001
-    // Gate 3 (G3-CUST-01): Use single atomic UPDATE ... RETURNING value statement to prevent
-    // race conditions resulting in duplicate receipt numbers under concurrent payment recording.
-    // If counters row doesn't exist, INSERT ... ON CONFLICT ensures safe initialization.
-    const counterResult = await client.query<{ value: number }>(
-      `INSERT INTO counters (name, value)
-       VALUES ('receipt_number', 1)
-       ON CONFLICT (name)
-       DO UPDATE SET value = counters.value + 1
-       RETURNING value`
-    );
-    const counterValue = Number(counterResult.rows[0]?.value ?? 1);
-    const receiptNumber = dto.reference_number?.trim() || `RCP-${String(counterValue).padStart(6, '0')}`;
-
-    // 5. INSERT customer_ledger_entries
-    const entryId = uuidv4();
-    const now = new Date().toISOString();
-    const paymentMethod = (dto.payment_method ?? 'CASH').toUpperCase();
-    const description = dto.notes?.trim()
-      ? `Payment received (${paymentMethod}) - ${dto.notes.trim()}`
-      : `Payment received (${paymentMethod})`;
-
-    await client.query(
-      `INSERT INTO customer_ledger_entries
-         (id, customer_id, reference_id, reference_number, entry_type,
-          debit, credit, balance_after, description, performed_by, created_at)
-       VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
-      [
-        entryId,
-        customerId,
-        entryId,           // self-reference for direct payments
-        receiptNumber,
-        dto.amount,
-        balanceAfter,
-        description,
-        performedBy ?? null,
-        now,
-      ]
-    );
-
-    // 6. Cash movement (IN) for CASH payments
-    if (paymentMethod === 'CASH') {
-      if (!branchId) {
-        throw new CustomerRepoError('branch_id is required for cash customer payments', 400);
-      }
-      // Scope session lookup to the authenticated branch — prevents cross-branch till selection
-      const sessionResult = await client.query<{ id: string }>(
-        `SELECT id FROM cash_sessions
-         WHERE status = 'OPEN' AND branch_id = $1
-         ORDER BY opened_at DESC LIMIT 1`,
-        [branchId]
-      );
-      if (!sessionResult.rows[0]) {
-        throw new CustomerRepoError(
-          'No open cash session found for this branch. Please open a cash session before recording cash payments.',
-          400
-        );
-      }
-      const sessionId = sessionResult.rows[0].id;
-      const movementId = uuidv4();
-
-      await client.query(
-        `INSERT INTO cash_movements
-           (id, session_id, branch_id, movement_type, direction, amount,
-            reference_id, reference_number, payment_method, description, performed_by, created_at)
-         VALUES ($1, $2,
-           (SELECT branch_id FROM cash_sessions WHERE id = $2),
-           'CUSTOMER_PAYMENT', 'IN', $3, $4, $5, 'CASH', $6, $7, $8)`,
-        [
-          movementId,
-          sessionId,
-          dto.amount,
-          entryId,
-          receiptNumber,
-          `Customer payment: ${customerName} - ${receiptNumber}`,
-          performedBy ?? null,
-          now,
-        ]
-      );
-    } else if (
-      paymentMethod === 'BANK' ||
-      paymentMethod === 'BANK_TRANSFER' ||
-      paymentMethod === 'EASYPAISA' ||
-      paymentMethod === 'JAZZCASH'
-    ) {
-      // Digital receipt — require valid active business_account and credit account_ledger_entries atomically
-      const acctId = dto.account_id?.trim();
-      if (!acctId) {
-        throw new CustomerRepoError(
-          `A valid business account (account_id) is required for ${paymentMethod} customer receipts.`,
-          400
-        );
-      }
-      const acctRes = await client.query<{ id: string; organization_id: string; is_active: boolean }>(
-        `SELECT id, organization_id, is_active FROM business_accounts WHERE id = $1 FOR UPDATE`,
-        [acctId]
-      );
-      if (!acctRes.rowCount || acctRes.rowCount === 0) {
-        throw new CustomerRepoError('Selected business account not found', 404);
-      }
-      const acct = acctRes.rows[0];
-      if (!acct.is_active) {
-        throw new CustomerRepoError('Selected business account is inactive', 400);
-      }
-      if (dto.organization_id && acct.organization_id !== dto.organization_id) {
-        throw new CustomerRepoError('Selected business account belongs to a different organization', 403);
-      }
-      const acctBalRes = await client.query<{ balance: string }>(
-        `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
-         FROM account_ledger_entries WHERE account_id = $1`,
-        [acct.id]
-      );
-      const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) + dto.amount;
-      await client.query(
-        `INSERT INTO account_ledger_entries
-           (organization_id, account_id, branch_id, entry_type, direction,
-            amount, balance_after, reference_type, reference_number, description, performed_by)
-         VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'CUSTOMER_PAYMENT', $6, $7, $8)`,
-        [
-          acct.organization_id,
-          acct.id,
-          branchId ?? null,
-          dto.amount,
-          acctBalAfter,
-          receiptNumber,
-          `Customer receipt: ${customerName} (${paymentMethod}) - ${receiptNumber}`,
-          performedBy ?? null,
-        ]
-      );
-    }
-
-    // Gate 4 (G4-FIX-02 / CL-01 / NEW-CL-02): Remove try/catch wrapper around
-    // writeChangeLogEntry so a change_log failure aborts the transaction (ROLLBACK)
-    // rather than silently committing a payment with no sync event.
-    // The null-branchId bypass is closed: branchId is now a hard precondition for all
-    // payment methods (CASH already throws above; non-CASH now also requires branchId).
-    if (!branchId) {
-      throw new CustomerRepoError('branch_id is required for payment recording', 400);
-    }
-    const orgRow = await client.query<{ organization_id: string }>(
-      'SELECT organization_id FROM branches WHERE id = $1',
-      [branchId]
-    );
-    const orgId = orgRow.rows[0]?.organization_id;
-    if (orgId) {
-      await writeChangeLogEntry(client, {
-        organizationId: orgId,
-        branchId,
-        eventType: 'PAYMENT_RECEIVED',
-        entityType: 'customer_payment',
-        entityId: entryId,
-        payloadStr: JSON.stringify({
-          customer_id: customerId,
-          amount: dto.amount,
-          payment_method: paymentMethod,
-          receipt_number: receiptNumber,
-          balance_after: balanceAfter,
-        }),
-      });
-    }
-
+    const result = await recordCustomerPaymentInClient(client, customerId, dto, performedBy, branchId);
     await client.query('COMMIT');
-
-    return {
-      payment_id: entryId,
-      reference_number: receiptNumber,
-      new_balance: balanceAfter,
-    };
+    return result;
   } catch (err: unknown) {
     try {
       await client.query('ROLLBACK');
@@ -1439,6 +1482,191 @@ export async function recordCustomerPayment(
     if (err instanceof CustomerRepoError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     throw new CustomerRepoError(`Failed to record customer payment: ${msg}`, 500);
+  } finally {
+    client.release(rollbackErr);
+  }
+}
+
+export async function recordBatchRecoveryPayments(
+  pool: Pool,
+  dto: BatchRecoveryPaymentDto,
+  performedBy?: string | null,
+  branchId?: string | null,
+  organizationId?: string | null
+): Promise<BatchRecoveryPaymentResult> {
+  const idempotencyKey = typeof dto.idempotency_key === 'string' ? dto.idempotency_key.trim() : '';
+  if (!idempotencyKey || idempotencyKey.length < 8 || idempotencyKey.length > 128 || /\s/.test(idempotencyKey)) {
+    throw new CustomerRepoError('idempotency_key must be an 8-128 character non-whitespace string', 400);
+  }
+
+  if (!branchId || !branchId.trim()) {
+    throw new CustomerRepoError('branch_id is required for batch recovery payments', 400);
+  }
+  const normalizedBranchId = branchId.trim();
+
+  const paymentMethod = typeof dto.payment_method === 'string' ? dto.payment_method.trim().toUpperCase() : '';
+  if (!SUPPORTED_BATCH_PAYMENT_METHODS.has(paymentMethod)) {
+    throw new CustomerRepoError(
+      `Unsupported payment_method '${paymentMethod}'. Allowed: ${Array.from(SUPPORTED_BATCH_PAYMENT_METHODS).join(', ')}`,
+      400
+    );
+  }
+
+  if (!Array.isArray(dto.items) || dto.items.length === 0) {
+    throw new CustomerRepoError('items must be a non-empty array of customer payments', 400);
+  }
+
+  const seenCustomers = new Set<string>();
+  const normalizedItems: BatchRecoveryPaymentItemDto[] = [];
+  for (const raw of dto.items) {
+    const cid = typeof raw?.customer_id === 'string' ? raw.customer_id.trim() : '';
+    if (!cid) {
+      throw new CustomerRepoError('Every item must include a valid customer_id', 400);
+    }
+    if (seenCustomers.has(cid)) {
+      throw new CustomerRepoError(`Duplicate customer_id '${cid}' in batch`, 400);
+    }
+    if (typeof raw.amount !== 'number' || !Number.isFinite(raw.amount) || raw.amount <= 0) {
+      throw new CustomerRepoError(`Invalid payment amount for customer '${cid}': must be a positive number`, 400);
+    }
+    const rounded = Math.round(raw.amount);
+    if (rounded <= 0) {
+      throw new CustomerRepoError(`Invalid payment amount for customer '${cid}': must be greater than zero`, 400);
+    }
+    seenCustomers.add(cid);
+    normalizedItems.push({ customer_id: cid, amount: rounded });
+  }
+
+  // Deterministic ascending customer_id sort prevents deadlocks across concurrent batches
+  const sortedItems = [...normalizedItems].sort((a, b) => a.customer_id.localeCompare(b.customer_id));
+
+  const crypto = await import('crypto');
+  const notes = typeof dto.notes === 'string' && dto.notes.trim() ? dto.notes.trim() : 'Recovery List Collection';
+  const accountId = typeof dto.account_id === 'string' && dto.account_id.trim() ? dto.account_id.trim() : null;
+
+  const client: PoolClient = await pool.connect();
+  let rollbackErr: Error | undefined;
+
+  try {
+    await client.query('BEGIN');
+
+    // Resolve authoritative organization_id from branch
+    const branchRow = await client.query<{ organization_id: string }>(
+      'SELECT organization_id FROM branches WHERE id = $1',
+      [normalizedBranchId]
+    );
+    const effectiveOrgId = branchRow.rows[0]?.organization_id || organizationId || '00000000-0000-0000-0000-000000000001';
+    if (organizationId && branchRow.rows[0]?.organization_id && branchRow.rows[0].organization_id !== organizationId) {
+      throw new CustomerRepoError('Branch does not belong to the authorized organization', 403);
+    }
+
+    const canonicalPayload = JSON.stringify({
+      organization_id: effectiveOrgId,
+      branch_id: normalizedBranchId,
+      payment_method: paymentMethod,
+      account_id: accountId,
+      notes,
+      items: sortedItems,
+    });
+    const payloadHash = crypto.createHash('sha256').update(canonicalPayload).digest('hex');
+
+    // 1. Atomic durable idempotency claim (temporary {} updated before COMMIT; rolled back on failure)
+    const claimRes = await client.query<{ idempotency_key: string }>(
+      `INSERT INTO customer_recovery_batch_idempotency
+         (idempotency_key, organization_id, branch_id, performed_by, payload_hash, response_json)
+       VALUES ($1, $2, $3, $4, $5, '{}'::jsonb)
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING idempotency_key`,
+      [idempotencyKey, effectiveOrgId, normalizedBranchId, performedBy ?? null, payloadHash]
+    );
+
+    if (!claimRes.rows[0]) {
+      const existingRes = await client.query<{
+        organization_id: string;
+        branch_id: string;
+        payload_hash: string;
+        response_json: BatchRecoveryPaymentResult;
+      }>(
+        `SELECT organization_id, branch_id, payload_hash, response_json
+         FROM customer_recovery_batch_idempotency
+         WHERE idempotency_key = $1
+         FOR UPDATE`,
+        [idempotencyKey]
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        throw new CustomerRepoError('Concurrent batch submission failed; please retry', 409);
+      }
+      if (
+        existing.organization_id !== effectiveOrgId ||
+        existing.branch_id !== normalizedBranchId ||
+        existing.payload_hash !== payloadHash
+      ) {
+        throw new CustomerRepoError(
+          'Idempotency key already used with a different payload or branch/organization scope',
+          409
+        );
+      }
+      await client.query('COMMIT');
+      return {
+        ...existing.response_json,
+        replayed: true,
+      };
+    }
+
+    // 2. Process all payments sequentially in deterministic ascending customer_id order
+    const results: BatchRecoveryPaymentItemResult[] = [];
+    let totalAmount = 0;
+
+    for (const item of sortedItems) {
+      const payRes = await recordCustomerPaymentInClient(
+        client,
+        item.customer_id,
+        {
+          amount: item.amount,
+          payment_method: paymentMethod,
+          notes,
+          account_id: accountId,
+          organization_id: effectiveOrgId,
+        },
+        performedBy ?? null,
+        normalizedBranchId
+      );
+      totalAmount += item.amount;
+      results.push({
+        customer_id: item.customer_id,
+        amount: item.amount,
+        ...payRes,
+      });
+    }
+
+    const finalResponse: BatchRecoveryPaymentResult = {
+      idempotency_key: idempotencyKey,
+      batch_count: results.length,
+      total_amount: totalAmount,
+      payment_method: paymentMethod,
+      results,
+    };
+
+    // 3. Persist final committed response before COMMIT
+    await client.query(
+      `UPDATE customer_recovery_batch_idempotency
+       SET response_json = $1::jsonb
+       WHERE idempotency_key = $2`,
+      [JSON.stringify(finalResponse), idempotencyKey]
+    );
+
+    await client.query('COMMIT');
+    return finalResponse;
+  } catch (err: unknown) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+    }
+    if (err instanceof CustomerRepoError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CustomerRepoError(`Failed to record batch recovery payments: ${msg}`, 500);
   } finally {
     client.release(rollbackErr);
   }
