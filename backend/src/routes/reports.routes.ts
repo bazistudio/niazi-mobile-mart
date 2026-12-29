@@ -8,6 +8,17 @@ import { Pool } from 'pg';
 
 import { buildAuthMiddleware, authorizePermission, isBranchAdmin, isOrgAdmin, canAccessBranch, RequestIdentity } from '../auth';
 import { getProfitSummary, getDashboardProfitSummary, ProfitRepoError } from '../repositories/profit.repo';
+import {
+  getDailyClosingReport,
+  getMonthlyLedgerReport,
+  getAnnualClosingReport,
+  approveFinancialPeriodClosing,
+  reopenFinancialPeriodClosing,
+  listFinancialPeriodClosings,
+  getPktTodayYmd,
+  FinancialClosingRepoError,
+  type FinancialPeriodType,
+} from '../repositories/financial_closing.repo';
 
 function isDbConnectionError(err: unknown): boolean {
   if (!err) return false;
@@ -36,6 +47,10 @@ function sendError(_req: Request, res: Response, err: unknown): void {
     return;
   }
   if (err instanceof ProfitRepoError) {
+    res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+  if (err instanceof FinancialClosingRepoError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
@@ -515,6 +530,227 @@ export function createReportsRouter(pool: Pool): Router {
           created_at: r.created_at,
         })),
       });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── Helper: resolve authorized branch scope for financial closing reports ──
+  function resolveFinancialReportBranch(
+    identity: RequestIdentity,
+    requestedRaw: unknown,
+    res: Response
+  ): { ok: true; branchId: string | null } | { ok: false } {
+    const raw = typeof requestedRaw === 'string' ? requestedRaw.trim() : '';
+    const normalized = raw === 'all' || raw === '' ? null : raw;
+    if (isOrgAdmin(identity)) {
+      if (normalized && !canAccessBranch(identity, normalized)) {
+        res.status(403).json({ error: 'Access denied: You do not have permission to view reports for this branch' });
+        return { ok: false };
+      }
+      return { ok: true, branchId: normalized };
+    }
+    if (!identity.branch_id) {
+      res.status(403).json({ error: 'Access denied: No branch assigned to your account' });
+      return { ok: false };
+    }
+    if (normalized && normalized !== identity.branch_id) {
+      res.status(403).json({ error: 'Access denied: Branch users cannot access foreign branch reports' });
+      return { ok: false };
+    }
+    return { ok: true, branchId: identity.branch_id };
+  }
+
+  // ── GET /api/reports/daily-closing ────────────────────────────────────────
+  router.get('/daily-closing', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!canAccessProfitReports(identity)) {
+      res.status(403).json({ error: 'Access denied: Financial closing reports require Admin, ShopAdmin, or Manager role' });
+      return;
+    }
+    const scope = resolveFinancialReportBranch(identity, req.query['branch_id'], res);
+    if (!scope.ok) return;
+
+    try {
+      const date = (typeof req.query['date'] === 'string' && req.query['date'].trim()) || getPktTodayYmd();
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const report = await getDailyClosingReport(pool, {
+        organizationId: orgId,
+        branchId: scope.branchId,
+        date,
+      });
+      res.status(200).json(report);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /api/reports/monthly-ledger ───────────────────────────────────────
+  router.get('/monthly-ledger', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!canAccessProfitReports(identity)) {
+      res.status(403).json({ error: 'Access denied: Monthly ledger reports require Admin, ShopAdmin, or Manager role' });
+      return;
+    }
+    const scope = resolveFinancialReportBranch(identity, req.query['branch_id'], res);
+    if (!scope.ok) return;
+
+    try {
+      const todayParts = getPktTodayYmd().split('-').map(Number);
+      const year = req.query['year'] !== undefined ? Number(req.query['year']) : todayParts[0];
+      const month = req.query['month'] !== undefined ? Number(req.query['month']) : todayParts[1];
+      if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+        res.status(400).json({ error: 'Invalid year or month parameter' });
+        return;
+      }
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const report = await getMonthlyLedgerReport(pool, {
+        organizationId: orgId,
+        branchId: scope.branchId,
+        year,
+        month,
+      });
+      res.status(200).json(report);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /api/reports/annual-summary ───────────────────────────────────────
+  router.get('/annual-summary', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!canAccessProfitReports(identity)) {
+      res.status(403).json({ error: 'Access denied: Annual financial summaries require Admin, ShopAdmin, or Manager role' });
+      return;
+    }
+    const scope = resolveFinancialReportBranch(identity, req.query['branch_id'], res);
+    if (!scope.ok) return;
+
+    try {
+      const todayYear = Number(getPktTodayYmd().slice(0, 4));
+      const year = req.query['year'] !== undefined ? Number(req.query['year']) : todayYear;
+      if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+        res.status(400).json({ error: 'Invalid year parameter (expected 2000-2100)' });
+        return;
+      }
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const report = await getAnnualClosingReport(pool, {
+        organizationId: orgId,
+        branchId: scope.branchId,
+        year,
+      });
+      res.status(200).json(report);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/reports/closings/approve ────────────────────────────────────
+  router.post('/closings/approve', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isBranchAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Period closing approval requires Admin or ShopAdmin role' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      period_type?: string;
+      period_key?: string;
+      branch_id?: string | null;
+      notes?: string | null;
+    };
+    const periodType = String(body.period_type || '').trim().toUpperCase() as FinancialPeriodType;
+    const periodKey = String(body.period_key || '').trim();
+    if (!['DAILY', 'MONTHLY', 'ANNUAL'].includes(periodType)) {
+      res.status(400).json({ error: 'period_type must be DAILY, MONTHLY, or ANNUAL' });
+      return;
+    }
+    if (!periodKey) {
+      res.status(400).json({ error: 'period_key is required' });
+      return;
+    }
+
+    const scope = resolveFinancialReportBranch(identity, body.branch_id, res);
+    if (!scope.ok) return;
+
+    // Organization-wide closings (branch_id IS NULL) and ANNUAL closings strictly require Org Admin
+    if ((scope.branchId === null || periodType === 'ANNUAL') && !isOrgAdmin(identity)) {
+      res.status(403).json({
+        error: 'Access denied: Annual and organization-wide financial closings require Organization Admin role',
+      });
+      return;
+    }
+
+    try {
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const record = await approveFinancialPeriodClosing(pool, {
+        organizationId: orgId,
+        branchId: scope.branchId,
+        periodType,
+        periodKey,
+        approvedBy: identity.user_id,
+        notes: body.notes ?? null,
+      });
+      res.status(201).json(record);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── POST /api/reports/closings/reopen (Org Admin only, audited) ───────────
+  router.post('/closings/reopen', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!isOrgAdmin(identity)) {
+      res.status(403).json({ error: 'Access denied: Reopening a closed financial period requires Organization Admin role' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { closing_id?: string; reason?: string };
+    const closingId = String(body.closing_id || '').trim();
+    const reason = String(body.reason || '').trim();
+    if (!closingId) {
+      res.status(400).json({ error: 'closing_id is required' });
+      return;
+    }
+
+    try {
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const updated = await reopenFinancialPeriodClosing(pool, {
+        organizationId: orgId,
+        closingId,
+        reopenedBy: identity.user_id,
+        reason,
+      });
+      res.status(200).json(updated);
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /api/reports/closings/history ─────────────────────────────────────
+  router.get('/closings/history', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!canAccessProfitReports(identity)) {
+      res.status(403).json({ error: 'Access denied: Closing history requires Admin, ShopAdmin, or Manager role' });
+      return;
+    }
+    const scope = resolveFinancialReportBranch(identity, req.query['branch_id'], res);
+    if (!scope.ok) return;
+
+    try {
+      const ptRaw = typeof req.query['period_type'] === 'string' ? req.query['period_type'].trim().toUpperCase() : '';
+      const periodType = ['DAILY', 'MONTHLY', 'ANNUAL'].includes(ptRaw)
+        ? (ptRaw as FinancialPeriodType)
+        : undefined;
+      const limit = req.query['limit'] !== undefined ? Number(req.query['limit']) : 50;
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const rows = await listFinancialPeriodClosings(pool, {
+        organizationId: orgId,
+        branchId: scope.branchId,
+        periodType,
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      res.status(200).json({ closings: rows });
     } catch (err) {
       sendError(req, res, err);
     }
