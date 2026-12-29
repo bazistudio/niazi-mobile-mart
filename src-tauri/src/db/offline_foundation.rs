@@ -28,7 +28,7 @@ pub struct LocalInstallationMetadata {
     pub updated_at: String,
 }
 
-/// Outbox synchronization status.
+/// Outbox synchronization status (legacy combined status preserved for backward compatibility).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OutboxSyncStatus {
     Pending,
@@ -55,6 +55,93 @@ impl OutboxSyncStatus {
             "CONFLICT" => Ok(Self::Conflict),
             other => Err(DbError::ValidationError(format!(
                 "Invalid offline outbox sync_status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Independent local durability status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LocalDeliveryStatus {
+    LocalSaved,
+}
+
+impl LocalDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalSaved => "LOCAL_SAVED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> DbResult<Self> {
+        match raw {
+            "LOCAL_SAVED" => Ok(Self::LocalSaved),
+            other => Err(DbError::ValidationError(format!(
+                "Invalid local_status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Independent branch-LAN delivery status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LanDeliveryStatus {
+    NotSent,
+    LanDelivered,
+    LanFailed,
+}
+
+impl LanDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSent => "NOT_SENT",
+            Self::LanDelivered => "LAN_DELIVERED",
+            Self::LanFailed => "LAN_FAILED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> DbResult<Self> {
+        match raw {
+            "NOT_SENT" => Ok(Self::NotSent),
+            "LAN_DELIVERED" => Ok(Self::LanDelivered),
+            "LAN_FAILED" => Ok(Self::LanFailed),
+            other => Err(DbError::ValidationError(format!(
+                "Invalid lan_status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Independent central-cloud delivery status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CloudDeliveryStatus {
+    NotSent,
+    CloudSyncing,
+    CloudConfirmed,
+    SyncFailed,
+    ConflictReview,
+}
+
+impl CloudDeliveryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSent => "NOT_SENT",
+            Self::CloudSyncing => "CLOUD_SYNCING",
+            Self::CloudConfirmed => "CLOUD_CONFIRMED",
+            Self::SyncFailed => "SYNC_FAILED",
+            Self::ConflictReview => "CONFLICT_REVIEW",
+        }
+    }
+
+    pub fn parse(raw: &str) -> DbResult<Self> {
+        match raw {
+            "NOT_SENT" => Ok(Self::NotSent),
+            "CLOUD_SYNCING" => Ok(Self::CloudSyncing),
+            "CLOUD_CONFIRMED" => Ok(Self::CloudConfirmed),
+            "SYNC_FAILED" => Ok(Self::SyncFailed),
+            "CONFLICT_REVIEW" => Ok(Self::ConflictReview),
+            other => Err(DbError::ValidationError(format!(
+                "Invalid cloud_status: {other}"
             ))),
         }
     }
@@ -105,6 +192,8 @@ impl OfflineEventPayload {
 #[derive(Debug, Clone)]
 pub struct EnqueueOfflineEventInput {
     pub event_id: Option<String>,
+    pub transaction_id: Option<String>,
+    pub schema_version: u32,
     pub idempotency_key: String,
     pub organization_id: String,
     pub branch_id: String,
@@ -114,11 +203,13 @@ pub struct EnqueueOfflineEventInput {
     pub payload: OfflineEventPayload,
 }
 
-/// Persisted offline outbox row.
+/// Persisted offline outbox row with independent LAN & Cloud delivery tracking.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OfflineOutboxEvent {
     pub local_seq: i64,
     pub event_id: String,
+    pub transaction_id: String,
+    pub schema_version: u32,
     pub idempotency_key: String,
     pub payload_fingerprint: String,
     pub organization_id: String,
@@ -128,6 +219,10 @@ pub struct OfflineOutboxEvent {
     pub event_type: String,
     pub payload_json: String,
     pub sync_status: OutboxSyncStatus,
+    pub local_status: LocalDeliveryStatus,
+    pub lan_status: LanDeliveryStatus,
+    pub cloud_status: CloudDeliveryStatus,
+    pub server_ack_json: Option<String>,
     pub retry_count: i64,
     pub last_error: Option<String>,
     pub local_created_at: String,
@@ -304,6 +399,39 @@ pub fn initialize_installation_metadata(
     })
 }
 
+const OUTBOX_SELECT_COLS: &str = "local_seq, event_id, idempotency_key, payload_fingerprint, organization_id, branch_id,
+       device_id, user_id, event_type, payload_json, sync_status, retry_count, last_error,
+       local_created_at, synced_at,
+       COALESCE(transaction_id, event_id) AS transaction_id,
+       COALESCE(schema_version, 1) AS schema_version,
+       COALESCE(local_status, 'LOCAL_SAVED') AS local_status,
+       COALESCE(lan_status, 'NOT_SENT') AS lan_status,
+       COALESCE(cloud_status, 'NOT_SENT') AS cloud_status,
+       server_ack_json";
+
+/// Idempotently ensures the dual-path tracking columns exist on `offline_pos_outbox`.
+pub fn ensure_dual_path_outbox_columns(conn: &Connection) -> DbResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(offline_pos_outbox)")?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+
+    let alters = [
+        ("transaction_id", "ALTER TABLE offline_pos_outbox ADD COLUMN transaction_id TEXT"),
+        ("schema_version", "ALTER TABLE offline_pos_outbox ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1"),
+        ("local_status", "ALTER TABLE offline_pos_outbox ADD COLUMN local_status TEXT NOT NULL DEFAULT 'LOCAL_SAVED'"),
+        ("lan_status", "ALTER TABLE offline_pos_outbox ADD COLUMN lan_status TEXT NOT NULL DEFAULT 'NOT_SENT'"),
+        ("cloud_status", "ALTER TABLE offline_pos_outbox ADD COLUMN cloud_status TEXT NOT NULL DEFAULT 'NOT_SENT'"),
+        ("server_ack_json", "ALTER TABLE offline_pos_outbox ADD COLUMN server_ack_json TEXT"),
+    ];
+    for (col, sql) in alters {
+        if !existing.contains(col) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
 fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OfflineOutboxEvent> {
     let status_str: String = r.get(10)?;
     let sync_status = OutboxSyncStatus::parse(&status_str).map_err(|e| {
@@ -313,9 +441,36 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OfflineOutboxEvent>
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
         )
     })?;
+    let local_str: String = r.get(17)?;
+    let local_status = LocalDeliveryStatus::parse(&local_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            17,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        )
+    })?;
+    let lan_str: String = r.get(18)?;
+    let lan_status = LanDeliveryStatus::parse(&lan_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            18,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        )
+    })?;
+    let cloud_str: String = r.get(19)?;
+    let cloud_status = CloudDeliveryStatus::parse(&cloud_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            19,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        )
+    })?;
+    let schema_ver_i64: i64 = r.get(16)?;
     Ok(OfflineOutboxEvent {
         local_seq: r.get(0)?,
         event_id: r.get(1)?,
+        transaction_id: r.get(15)?,
+        schema_version: schema_ver_i64.max(1) as u32,
         idempotency_key: r.get(2)?,
         payload_fingerprint: r.get(3)?,
         organization_id: r.get(4)?,
@@ -325,6 +480,10 @@ fn map_outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OfflineOutboxEvent>
         event_type: r.get(8)?,
         payload_json: r.get(9)?,
         sync_status,
+        local_status,
+        lan_status,
+        cloud_status,
+        server_ack_json: r.get(20)?,
         retry_count: r.get(11)?,
         last_error: r.get(12)?,
         local_created_at: r.get(13)?,
@@ -342,6 +501,12 @@ pub fn enqueue_offline_event(
     tx: &Transaction<'_>,
     input: &EnqueueOfflineEventInput,
 ) -> DbResult<OfflineOutboxEvent> {
+    if input.schema_version == 0 {
+        return Err(DbError::ValidationError(
+            "schema_version must be >= 1".to_string(),
+        ));
+    }
+    ensure_dual_path_outbox_columns(tx)?;
     let idem_key = input.idempotency_key.trim();
     if idem_key.is_empty() {
         return Err(DbError::ValidationError(
@@ -430,16 +595,9 @@ pub fn enqueue_offline_event(
     let (canonical_json, fingerprint) = canonical_json_and_sha256(&raw_val)?;
 
     // 5. Idempotency check
+    let existing_sql = format!("SELECT {OUTBOX_SELECT_COLS} FROM offline_pos_outbox WHERE idempotency_key = ?1");
     let existing: Option<OfflineOutboxEvent> = tx
-        .query_row(
-            "SELECT local_seq, event_id, idempotency_key, payload_fingerprint, organization_id, branch_id,
-                    device_id, user_id, event_type, payload_json, sync_status, retry_count, last_error,
-                    local_created_at, synced_at
-               FROM offline_pos_outbox
-              WHERE idempotency_key = ?1",
-            params![idem_key],
-            map_outbox_row,
-        )
+        .query_row(&existing_sql, params![idem_key], map_outbox_row)
         .optional()?;
 
     if let Some(ex) = existing {
@@ -458,13 +616,21 @@ pub fn enqueue_offline_event(
         }
         None => generate_uuid_v4(),
     };
+    let transaction_id = match input.transaction_id.as_deref() {
+        Some(tid) => {
+            validate_uuid(tid)?;
+            tid.to_string()
+        }
+        None => event_id.clone(),
+    };
     let now = utc_now();
 
     tx.execute(
         "INSERT INTO offline_pos_outbox
             (event_id, idempotency_key, payload_fingerprint, organization_id, branch_id, device_id,
-             user_id, event_type, payload_json, sync_status, retry_count, last_error, local_created_at, synced_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'PENDING', 0, NULL, ?10, NULL)",
+             user_id, event_type, payload_json, sync_status, retry_count, last_error, local_created_at, synced_at,
+             transaction_id, schema_version, local_status, lan_status, cloud_status, server_ack_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'PENDING', 0, NULL, ?10, NULL, ?11, ?12, 'LOCAL_SAVED', 'NOT_SENT', 'NOT_SENT', NULL)",
         params![
             event_id,
             idem_key,
@@ -475,7 +641,9 @@ pub fn enqueue_offline_event(
             input.user_id,
             event_type,
             canonical_json,
-            now
+            now,
+            transaction_id,
+            input.schema_version as i64
         ],
     )?;
 
@@ -484,6 +652,8 @@ pub fn enqueue_offline_event(
     Ok(OfflineOutboxEvent {
         local_seq,
         event_id,
+        transaction_id,
+        schema_version: input.schema_version,
         idempotency_key: idem_key.to_string(),
         payload_fingerprint: fingerprint,
         organization_id: input.organization_id.clone(),
@@ -493,6 +663,10 @@ pub fn enqueue_offline_event(
         event_type: event_type.to_string(),
         payload_json: canonical_json,
         sync_status: OutboxSyncStatus::Pending,
+        local_status: LocalDeliveryStatus::LocalSaved,
+        lan_status: LanDeliveryStatus::NotSent,
+        cloud_status: CloudDeliveryStatus::NotSent,
+        server_ack_json: None,
         retry_count: 0,
         last_error: None,
         local_created_at: now,
@@ -500,21 +674,163 @@ pub fn enqueue_offline_event(
     })
 }
 
+/// Fetches a single outbox event by `event_id`.
+pub fn get_offline_event_by_id(
+    conn: &Connection,
+    event_id: &str,
+) -> DbResult<Option<OfflineOutboxEvent>> {
+    validate_uuid(event_id)?;
+    ensure_dual_path_outbox_columns(conn)?;
+    let sql = format!("SELECT {OUTBOX_SELECT_COLS} FROM offline_pos_outbox WHERE event_id = ?1");
+    let row = conn.query_row(&sql, params![event_id], map_outbox_row).optional()?;
+    Ok(row)
+}
+
+/// Marks LAN delivery as `LAN_DELIVERED` without altering `cloud_status` or deleting the event.
+/// Idempotent on repeated calls.
+pub fn mark_lan_delivered(
+    tx: &Transaction<'_>,
+    event_id: &str,
+) -> DbResult<OfflineOutboxEvent> {
+    let current = get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
+    if current.lan_status == LanDeliveryStatus::LanDelivered {
+        return Ok(current);
+    }
+    tx.execute(
+        "UPDATE offline_pos_outbox SET lan_status = 'LAN_DELIVERED' WHERE event_id = ?1",
+        params![event_id],
+    )?;
+    get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))
+}
+
+/// Marks LAN delivery as `LAN_FAILED` without altering `cloud_status` or deleting the event.
+pub fn mark_lan_failed(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    error_message: &str,
+) -> DbResult<OfflineOutboxEvent> {
+    let _ = get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
+    tx.execute(
+        "UPDATE offline_pos_outbox SET lan_status = 'LAN_FAILED', last_error = ?2 WHERE event_id = ?1",
+        params![event_id, error_message.trim()],
+    )?;
+    get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))
+}
+
+/// Marks central cloud delivery as `CLOUD_CONFIRMED` with a validated JSON acknowledgment.
+/// Preserves `lan_status` independently. Idempotent for identical ack; rejects conflicting ack.
+pub fn mark_cloud_confirmed(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    server_ack_json: &str,
+) -> DbResult<OfflineOutboxEvent> {
+    let trimmed = server_ack_json.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::ValidationError(
+            "server_ack_json cannot be empty".to_string(),
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        DbError::ValidationError(format!("Invalid server_ack_json: {e}"))
+    })?;
+    let (canonical_ack, _) = canonical_json_and_sha256(&parsed)?;
+
+    let current = get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
+
+    if current.cloud_status == CloudDeliveryStatus::CloudConfirmed {
+        if let Some(ref existing_ack) = current.server_ack_json {
+            if existing_ack == &canonical_ack {
+                return Ok(current);
+            }
+            return Err(DbError::ConstraintViolation(
+                "Conflicting server_ack_json for already CLOUD_CONFIRMED event".to_string(),
+            ));
+        }
+    }
+
+    let now = utc_now();
+    tx.execute(
+        "UPDATE offline_pos_outbox
+            SET cloud_status = 'CLOUD_CONFIRMED',
+                sync_status = 'SYNCED',
+                server_ack_json = ?2,
+                synced_at = COALESCE(synced_at, ?3),
+                last_error = NULL
+          WHERE event_id = ?1",
+        params![event_id, canonical_ack, now],
+    )?;
+    get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))
+}
+
+/// Marks cloud delivery as `SYNC_FAILED`, increments `retry_count`, preserves `lan_status` and `transaction_id`.
+/// Never deletes the event.
+pub fn mark_sync_failed(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    error_message: &str,
+) -> DbResult<OfflineOutboxEvent> {
+    let current = get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
+    if current.cloud_status == CloudDeliveryStatus::CloudConfirmed {
+        return Err(DbError::ConstraintViolation(
+            "Cannot mark already CLOUD_CONFIRMED event as SYNC_FAILED".to_string(),
+        ));
+    }
+    tx.execute(
+        "UPDATE offline_pos_outbox
+            SET cloud_status = 'SYNC_FAILED',
+                sync_status = 'FAILED',
+                retry_count = retry_count + 1,
+                last_error = ?2
+          WHERE event_id = ?1",
+        params![event_id, error_message.trim()],
+    )?;
+    get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))
+}
+
+/// Transitions cloud delivery to `CONFLICT_REVIEW`, preserving `lan_status` and never deleting the event.
+pub fn mark_conflict_review(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    reason: &str,
+) -> DbResult<OfflineOutboxEvent> {
+    let current = get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
+    if current.cloud_status == CloudDeliveryStatus::CloudConfirmed {
+        return Err(DbError::ConstraintViolation(
+            "Cannot mark already CLOUD_CONFIRMED event as CONFLICT_REVIEW".to_string(),
+        ));
+    }
+    tx.execute(
+        "UPDATE offline_pos_outbox
+            SET cloud_status = 'CONFLICT_REVIEW',
+                sync_status = 'CONFLICT',
+                last_error = ?2
+          WHERE event_id = ?1",
+        params![event_id, reason.trim()],
+    )?;
+    get_offline_event_by_id(tx, event_id)?
+        .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))
+}
+
 /// Lists only `PENDING` offline outbox events in deterministic `local_seq ASC` order.
 pub fn list_pending_offline_events(
     conn: &Connection,
     limit: usize,
 ) -> DbResult<Vec<OfflineOutboxEvent>> {
+    ensure_dual_path_outbox_columns(conn)?;
     let bounded = limit.clamp(1, MAX_PENDING_LIMIT) as i64;
-    let mut stmt = conn.prepare(
-        "SELECT local_seq, event_id, idempotency_key, payload_fingerprint, organization_id, branch_id,
-                device_id, user_id, event_type, payload_json, sync_status, retry_count, last_error,
-                local_created_at, synced_at
-           FROM offline_pos_outbox
-          WHERE sync_status = 'PENDING'
-          ORDER BY local_seq ASC
-          LIMIT ?1",
-    )?;
+    let sql = format!(
+        "SELECT {OUTBOX_SELECT_COLS} FROM offline_pos_outbox WHERE sync_status = 'PENDING' ORDER BY local_seq ASC LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(params![bounded], map_outbox_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -534,17 +850,7 @@ pub fn mark_offline_event_status(
 ) -> DbResult<OfflineOutboxEvent> {
     validate_uuid(event_id)?;
 
-    let current: OfflineOutboxEvent = tx
-        .query_row(
-            "SELECT local_seq, event_id, idempotency_key, payload_fingerprint, organization_id, branch_id,
-                    device_id, user_id, event_type, payload_json, sync_status, retry_count, last_error,
-                    local_created_at, synced_at
-               FROM offline_pos_outbox
-              WHERE event_id = ?1",
-            params![event_id],
-            map_outbox_row,
-        )
-        .optional()?
+    let current: OfflineOutboxEvent = get_offline_event_by_id(tx, event_id)?
         .ok_or_else(|| DbError::NotFound(format!("Offline outbox event '{event_id}' not found")))?;
 
     let allowed = matches!(
@@ -726,6 +1032,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "key-no-meta".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -752,6 +1060,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "key-inactive".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -771,6 +1081,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "key-branchless".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -790,6 +1102,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-001".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -808,6 +1122,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-001".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -827,6 +1143,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-001".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -846,6 +1164,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-002".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -876,6 +1196,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-rollback".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -903,6 +1225,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-life-1".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -965,6 +1289,8 @@ mod tests {
                 tx,
                 &EnqueueOfflineEventInput {
                     event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
                     idempotency_key: "idem-life-2".to_string(),
                     organization_id: ORG_ID.to_string(),
                     branch_id: BRANCH_MAIN.to_string(),
@@ -988,5 +1314,170 @@ mod tests {
             list_pending_offline_events(&guard, 10).unwrap()
         };
         assert!(pending_end.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stage2b1_dual_path_independent_lan_and_cloud_tracking() {
+        let db = setup_db().await;
+        with_transaction(&db, |tx| {
+            initialize_installation_metadata(tx, None, ORG_ID, BRANCH_MAIN, None, None)
+        })
+        .await
+        .unwrap();
+        let txn_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string();
+        let ev = with_transaction(&db, |tx| {
+            enqueue_offline_event(
+                tx,
+                &EnqueueOfflineEventInput {
+                    event_id: None,
+                    transaction_id: Some(txn_id.clone()),
+                    schema_version: 2,
+                    idempotency_key: "idem-2b1-1".to_string(),
+                    organization_id: ORG_ID.to_string(),
+                    branch_id: BRANCH_MAIN.to_string(),
+                    device_id: None,
+                    user_id: USER_ACTIVE.to_string(),
+                    event_type: "SALE_CREATED".to_string(),
+                    payload: sample_payload("INV-2B1-1", 5000),
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(ev.transaction_id, txn_id);
+        assert_eq!(ev.schema_version, 2);
+        assert_eq!(ev.local_status, LocalDeliveryStatus::LocalSaved);
+        assert_eq!(ev.lan_status, LanDeliveryStatus::NotSent);
+        assert_eq!(ev.cloud_status, CloudDeliveryStatus::NotSent);
+        assert!(ev.server_ack_json.is_none());
+
+        // LAN delivery does not alter cloud_status; repeated call is idempotent
+        let after_lan = with_transaction(&db, |tx| mark_lan_delivered(tx, &ev.event_id))
+            .await
+            .unwrap();
+        assert_eq!(after_lan.lan_status, LanDeliveryStatus::LanDelivered);
+        assert_eq!(after_lan.cloud_status, CloudDeliveryStatus::NotSent);
+        let after_lan_2 = with_transaction(&db, |tx| mark_lan_delivered(tx, &ev.event_id))
+            .await
+            .unwrap();
+        assert_eq!(after_lan_2.lan_status, LanDeliveryStatus::LanDelivered);
+
+        // Cloud failure updates cloud_status & retry_count, preserves lan_status and event
+        let after_fail = with_transaction(&db, |tx| mark_sync_failed(tx, &ev.event_id, "timeout"))
+            .await
+            .unwrap();
+        assert_eq!(after_fail.cloud_status, CloudDeliveryStatus::SyncFailed);
+        assert_eq!(after_fail.lan_status, LanDeliveryStatus::LanDelivered);
+        assert_eq!(after_fail.retry_count, 1);
+
+        // Invalid ack rejected
+        let bad_ack = with_transaction(&db, |tx| mark_cloud_confirmed(tx, &ev.event_id, "not-json"))
+            .await;
+        assert!(bad_ack.is_err());
+
+        // Valid cloud confirmation preserves lan_status, stores canonical ack, idempotent on same ack
+        let ack = r#"{"server_event_id":"srv-1","status":"CONFIRMED"}"#;
+        let confirmed = with_transaction(&db, |tx| mark_cloud_confirmed(tx, &ev.event_id, ack))
+            .await
+            .unwrap();
+        assert_eq!(confirmed.cloud_status, CloudDeliveryStatus::CloudConfirmed);
+        assert_eq!(confirmed.lan_status, LanDeliveryStatus::LanDelivered);
+        assert!(confirmed.server_ack_json.is_some());
+
+        let confirmed_again = with_transaction(&db, |tx| mark_cloud_confirmed(tx, &ev.event_id, ack))
+            .await
+            .unwrap();
+        assert_eq!(confirmed_again.server_ack_json, confirmed.server_ack_json);
+
+        // Conflicting ack rejected
+        let conflict_ack = with_transaction(&db, |tx| {
+            mark_cloud_confirmed(tx, &ev.event_id, r#"{"server_event_id":"srv-2"}"#)
+        })
+        .await;
+        assert!(conflict_ack.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_stage2b1_atomic_business_and_outbox_rollback_and_conflict() {
+        let db = setup_db().await;
+        with_transaction(&db, |tx| {
+            initialize_installation_metadata(tx, None, ORG_ID, BRANCH_MAIN, None, None)
+        })
+        .await
+        .unwrap();
+        {
+            let conn = db.inner();
+            let guard = conn.lock().await;
+            guard
+                .execute(
+                    "CREATE TABLE test_business_tx (id TEXT PRIMARY KEY, amount INTEGER NOT NULL)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // Rollback both business row and outbox event when business step fails
+        let res = with_transaction(&db, |tx| {
+            tx.execute("INSERT INTO test_business_tx (id, amount) VALUES ('b1', 5000)", [])?;
+            let _ = enqueue_offline_event(
+                tx,
+                &EnqueueOfflineEventInput {
+                    event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
+                    idempotency_key: "idem-rb-1".to_string(),
+                    organization_id: ORG_ID.to_string(),
+                    branch_id: BRANCH_MAIN.to_string(),
+                    device_id: None,
+                    user_id: USER_ACTIVE.to_string(),
+                    event_type: "SALE_CREATED".to_string(),
+                    payload: sample_payload("INV-RB", 5000),
+                },
+            )?;
+            Err::<(), DbError>(DbError::Internal("Simulated crash".to_string()))
+        })
+        .await;
+        assert!(res.is_err());
+
+        let (biz_count, outbox_count): (i64, i64) = {
+            let conn = db.inner();
+            let guard = conn.lock().await;
+            let b: i64 = guard.query_row("SELECT COUNT(*) FROM test_business_tx", [], |r| r.get(0)).unwrap();
+            let o: i64 = guard.query_row("SELECT COUNT(*) FROM offline_pos_outbox", [], |r| r.get(0)).unwrap();
+            (b, o)
+        };
+        assert_eq!(biz_count, 0);
+        assert_eq!(outbox_count, 0);
+
+        // Commit both, then mark CONFLICT_REVIEW and verify event is preserved
+        let ev = with_transaction(&db, |tx| {
+            tx.execute("INSERT INTO test_business_tx (id, amount) VALUES ('b2', 3000)", [])?;
+            enqueue_offline_event(
+                tx,
+                &EnqueueOfflineEventInput {
+                    event_id: None,
+                    transaction_id: None,
+                    schema_version: 1,
+                    idempotency_key: "idem-ok-1".to_string(),
+                    organization_id: ORG_ID.to_string(),
+                    branch_id: BRANCH_MAIN.to_string(),
+                    device_id: None,
+                    user_id: USER_ACTIVE.to_string(),
+                    event_type: "SALE_CREATED".to_string(),
+                    payload: sample_payload("INV-OK", 3000),
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        let conflicted = with_transaction(&db, |tx| {
+            mark_conflict_review(tx, &ev.event_id, "Stock mismatch")
+        })
+        .await
+        .unwrap();
+        assert_eq!(conflicted.cloud_status, CloudDeliveryStatus::ConflictReview);
+        assert_eq!(conflicted.lan_status, LanDeliveryStatus::NotSent);
     }
 }

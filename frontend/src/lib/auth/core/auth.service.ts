@@ -143,7 +143,8 @@ export class AuthService {
 
         // Single Point of Session Persistence & UI State Update
         setSession(session);
-        useAuthStore.getState().setAuth(user, session);
+        const dailyWelcome = data?.daily_welcome?.is_first_login_today ? data.daily_welcome : null;
+        useAuthStore.getState().setAuth(user, session, dailyWelcome);
 
         return { user, token, session };
       }

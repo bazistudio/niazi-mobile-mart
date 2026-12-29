@@ -59,6 +59,11 @@ export interface SalesReturnResultDto {
   lines: SalesReturnLine[];
   customer_balance_after: number | null;
   cash_refunded: number | null;
+  unpaid_reversed?: number;
+  advance_restored?: number;
+  exchange_offset_restored?: number;
+  tender_credit_issued?: number;
+  funded_outflow?: number;
 }
 
 export interface ReturnableLineDto {
@@ -313,6 +318,122 @@ export async function createSalesReturn(
       });
     }
 
+    // CL-4A: Fail-fast walk-in CREDIT rejection before any mutation
+    if (refundMethod === 'CREDIT' && !customerId) {
+      throw new ReturnsRepoError(
+        'CREDIT refund requires a registered customer on the original sale',
+        422
+      );
+    }
+
+    // CL-4A: Validate original sale monetary values & classify sale_payments into 5 mutually exclusive buckets
+    const saleTotalAmount = Number(sale['total_amount'] ?? 0);
+    const salePaidAmount = Number(sale['paid_amount'] ?? 0);
+    const saleChangeAmount = Number(sale['change_amount'] ?? 0);
+    if (
+      !Number.isSafeInteger(saleTotalAmount) || saleTotalAmount < 0 ||
+      !Number.isSafeInteger(salePaidAmount) || salePaidAmount < 0 ||
+      !Number.isSafeInteger(saleChangeAmount) || saleChangeAmount < 0 ||
+      salePaidAmount > saleTotalAmount
+    ) {
+      throw new ReturnsRepoError('Original sale monetary fields are invalid or exceed safe integer bounds', 422);
+    }
+
+    const payClassRes = await client.query<{
+      invalid_rows: string;
+      advance_sum: string;
+      exchange_sum: string;
+      raw_tender_sum: string;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (
+           WHERE payment_method IS NULL
+              OR amount IS NULL
+              OR payment_method NOT IN ('CASH','CARD','BANK_TRANSFER','EASYPAISA','JAZZCASH','OTHER','CREDIT')
+              OR (payment_method = 'CREDIT' AND amount < 0)
+              OR (payment_method <> 'CREDIT' AND amount <= 0)
+              OR (payment_method = 'OTHER' AND notes IS NOT NULL AND btrim(notes) <> ''
+                  AND notes NOT LIKE 'Customer Advance Applied:%'
+                  AND notes NOT LIKE 'Exchange Return Offset:%')
+         )::INT AS invalid_rows,
+         COALESCE(SUM(amount) FILTER (
+           WHERE payment_method = 'OTHER' AND notes LIKE 'Customer Advance Applied:%' AND amount > 0
+         ), 0)::BIGINT AS advance_sum,
+         COALESCE(SUM(amount) FILTER (
+           WHERE payment_method = 'OTHER' AND notes LIKE 'Exchange Return Offset:%' AND amount > 0
+         ), 0)::BIGINT AS exchange_sum,
+         COALESCE(SUM(amount) FILTER (
+           WHERE (payment_method IN ('CASH','CARD','BANK_TRANSFER','EASYPAISA','JAZZCASH') AND amount > 0)
+              OR (payment_method = 'OTHER' AND (notes IS NULL OR btrim(notes) = '') AND amount > 0)
+         ), 0)::BIGINT AS raw_tender_sum
+       FROM sale_payments
+       WHERE sale_id = $1`,
+      [dto.sale_id]
+    );
+    const pRow = payClassRes.rows[0];
+    const invalidPayRows = Number(pRow?.invalid_rows ?? 0);
+    const saleA = Number(pRow?.advance_sum ?? 0);
+    const saleX = Number(pRow?.exchange_sum ?? 0);
+    const rawTender = Number(pRow?.raw_tender_sum ?? 0);
+
+    if (
+      invalidPayRows > 0 ||
+      !Number.isSafeInteger(saleA) || saleA < 0 ||
+      !Number.isSafeInteger(saleX) || saleX < 0 ||
+      !Number.isSafeInteger(rawTender) || rawTender < 0 ||
+      saleChangeAmount > rawTender
+    ) {
+      throw new ReturnsRepoError('Original sale payment records are malformed or ambiguous; refund blocked', 422);
+    }
+
+    const saleT = rawTender - saleChangeAmount;
+    if (saleA + saleX + saleT !== salePaidAmount) {
+      throw new ReturnsRepoError(
+        `Original sale payment reconciliation failed (A=${saleA} + X=${saleX} + T=${saleT} != paid=${salePaidAmount}); refund blocked`,
+        422
+      );
+    }
+
+    const saleU = customerId ? saleTotalAmount - salePaidAmount : 0;
+
+    // CL-4A: Compute cumulative prior eligible returns (excluding EXCHANGE_OFFSET) under locked sales row
+    const priorRetRes = await client.query<{ prior_eligible: string }>(
+      `SELECT COALESCE(SUM(total_amount), 0)::BIGINT AS prior_eligible
+       FROM sales_returns
+       WHERE sale_id = $1
+         AND refund_method IN ('CASH', 'CREDIT', 'CUSTOMER_CREDIT')`,
+      [dto.sale_id]
+    );
+    const priorEligible = Number(priorRetRes.rows[0]?.prior_eligible ?? 0);
+    const remU = Math.max(0, saleU - priorEligible);
+    const remA = customerId ? Math.max(0, saleA - Math.max(0, priorEligible - saleU)) : 0;
+    const remX = customerId ? Math.max(0, saleX - Math.max(0, priorEligible - saleU - saleA)) : 0;
+    const remT = Math.max(0, saleT - Math.max(0, priorEligible - saleU - saleA - saleX));
+    const totalRemainingCap = remU + remA + remX + remT;
+
+    if (totalReturnAmount > totalRemainingCap) {
+      throw new ReturnsRepoError(
+        `Cannot process return of Rs ${totalReturnAmount}: only Rs ${totalRemainingCap} of eligible sale capacity remains`,
+        422
+      );
+    }
+
+    const unpaidReversed = customerId ? Math.min(totalReturnAmount, remU) : 0;
+    const afterU = totalReturnAmount - unpaidReversed;
+    const advanceRestored = customerId ? Math.min(afterU, remA) : 0;
+    const afterA = afterU - advanceRestored;
+    const exchangeOffsetRestored = customerId ? Math.min(afterA, remX) : 0;
+    const tenderPortion = afterA - exchangeOffsetRestored;
+    const tenderCreditIssued = refundMethod === 'CREDIT' ? tenderPortion : 0;
+    const fundedOutflow = refundMethod === 'CASH' ? tenderPortion : 0;
+
+    if (refundMethod === 'CASH' && fundedOutflow > remT) {
+      throw new ReturnsRepoError(
+        `Cannot refund Rs ${fundedOutflow} in CASH: only Rs ${remT} of retained tender remains refundable`,
+        422
+      );
+    }
+
     // 3. Generate Return Number (RET-BRANCH-YYYYMM-SEQ)
     const branchCodeRes = await client.query('SELECT code FROM branches WHERE id = $1', [branchId]);
     const branchCode = (branchCodeRes.rows[0]?.['code'] as string) || 'MAIN';
@@ -332,12 +453,13 @@ export async function createSalesReturn(
     // Note: refundMethod is resolved at the top of createSalesReturn() via validateRefundMethod()
     // (Phase 1 fix — moved before any DB writes to ensure fail-fast on unsupported methods)
 
-    // 4. Insert sales_returns header
+    // 4. Insert sales_returns header (with durable CL-4A 5-component allocation)
     await client.query(
       `INSERT INTO sales_returns (
          id, return_number, sale_id, branch_id, customer_id, customer_name_snapshot,
-         total_amount, refund_method, status, reason, notes, performed_by, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'COMPLETED', $9, $10, $11, $12, $13)`,
+         total_amount, refund_method, status, reason, notes, performed_by, created_at, updated_at,
+         unpaid_reversed, advance_restored, exchange_offset_restored, tender_credit_issued, funded_outflow
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'COMPLETED', $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
       [
         returnId,
         returnNumber,
@@ -352,6 +474,11 @@ export async function createSalesReturn(
         userId ?? null,
         now,
         now,
+        unpaidReversed,
+        advanceRestored,
+        exchangeOffsetRestored,
+        tenderCreditIssued,
+        fundedOutflow,
       ]
     );
 
@@ -497,48 +624,79 @@ export async function createSalesReturn(
         created_at: now,
       };
     } else if (refundMethod === 'CASH') {
-      cashRefunded = totalReturnAmount;
-      const openSessRes = await client.query(
-        "SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' LIMIT 1",
-        [branchId]
-      );
-      const sessionId = ((openSessRes.rows[0] as Record<string, unknown>)?.['id'] as string) ?? null;
-
-      // Phase 1 — Policy 1.5: CASH refund requires an open cash session.
-      // Without a valid session_id the cash_movements row cannot be tied to a session
-      // for reconciliation. The entire transaction rolls back at this point.
-      if (!sessionId) {
-        throw new ReturnsRepoError(
-          'No open cash session found for this branch. Please open a cash session before processing cash refunds.',
-          400
+      cashRefunded = fundedOutflow;
+      if (fundedOutflow > 0) {
+        const openSessRes = await client.query(
+          "SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' ORDER BY opened_at DESC LIMIT 1 FOR UPDATE",
+          [branchId]
         );
+        const sessionId = ((openSessRes.rows[0] as Record<string, unknown>)?.['id'] as string) ?? null;
+
+        if (!sessionId) {
+          throw new ReturnsRepoError(
+            'No open cash session found for this branch. Please open a cash session before processing cash refunds.',
+            400
+          );
+        }
+
+        const cashMvId = uuidv4();
+        const desc = `Sales Return Cash Refund ${returnNumber}`;
+        await client.query(
+          `INSERT INTO cash_movements (
+             id, session_id, branch_id, movement_type, direction, amount, reference_id, reference_number,
+             payment_method, description, performed_by, created_at
+           ) VALUES ($1, $2, $3, 'RETURN_REFUND', 'OUT', $4, $5, $6, 'CASH', $7, $8, $9)`,
+          [cashMvId, sessionId, branchId, fundedOutflow, returnId, returnNumber, desc, userId ?? null, now]
+        );
+
+        syncCashMovement = {
+          id: cashMvId,
+          session_id: sessionId,
+          branch_id: branchId,
+          movement_type: 'SALE_PAYMENT',
+          direction: 'OUT',
+          amount: fundedOutflow,
+          reference_id: returnId,
+          reference_number: returnNumber,
+          payment_method: 'CASH',
+          description: desc,
+          performed_by: userId ?? null,
+          performed_by_name: null,
+          created_at: now,
+        };
       }
 
-      const cashMvId = uuidv4();
-      const desc = `Sales Return Cash Refund ${returnNumber}`;
-      await client.query(
-        `INSERT INTO cash_movements (
-           id, session_id, branch_id, movement_type, direction, amount, reference_id, reference_number,
-           payment_method, description, performed_by, created_at
-         ) VALUES ($1, $2, $3, 'RETURN_REFUND', 'OUT', $4, $5, $6, 'CASH', $7, $8, $9)`,
-        [cashMvId, sessionId, branchId, totalReturnAmount, returnId, returnNumber, desc, userId ?? null, now]
-      );
-
-      syncCashMovement = {
-        id: cashMvId,
-        session_id: sessionId,
-        branch_id: branchId,
-        movement_type: 'SALE_PAYMENT',
-        direction: 'OUT',
-        amount: totalReturnAmount,
-        reference_id: returnId,
-        reference_number: returnNumber,
-        payment_method: 'CASH',
-        description: desc,
-        performed_by: userId ?? null,
-        performed_by_name: null,
-        created_at: now,
-      };
+      // CL-4A: Registered-customer CASH return posts RETURN CR = totalReturnAmount
+      // and (when fundedOutflow > 0) ADJUSTMENT DR = fundedOutflow so net debt drops by unpaidReversed + advanceRestored + exchangeOffsetRestored.
+      if (customerId) {
+        const outRes = await client.query(
+          'SELECT COALESCE(SUM(debit) - SUM(credit), 0)::BIGINT AS bal FROM customer_ledger_entries WHERE customer_id = $1',
+          [customerId]
+        );
+        const currentBal = Number((outRes.rows[0] as Record<string, unknown>)?.['bal'] ?? 0);
+        const balAfterReturn = currentBal - totalReturnAmount;
+        const retLedgerId = uuidv4();
+        await client.query(
+          `INSERT INTO customer_ledger_entries (
+             id, customer_id, reference_id, reference_number, entry_type, debit, credit,
+             balance_after, description, performed_by, created_at
+           ) VALUES ($1, $2, $3, $4, 'RETURN', 0, $5, $6, $7, $8, $9)`,
+          [retLedgerId, customerId, returnId, returnNumber, totalReturnAmount, balAfterReturn, `Sales Return ${returnNumber}`, userId ?? null, now]
+        );
+        if (fundedOutflow > 0) {
+          const balAfterAdj = balAfterReturn + fundedOutflow;
+          await client.query(
+            `INSERT INTO customer_ledger_entries (
+               id, customer_id, reference_id, reference_number, entry_type, debit, credit,
+               balance_after, description, performed_by, created_at
+             ) VALUES ($1, $2, $3, $4, 'ADJUSTMENT', $5, 0, $6, $7, $8, $9)`,
+            [uuidv4(), customerId, returnId, returnNumber, fundedOutflow, balAfterAdj, `CASH refund paid for Sales Return ${returnNumber}`, userId ?? null, now]
+          );
+          customerBalanceAfter = balAfterAdj;
+        } else {
+          customerBalanceAfter = balAfterReturn;
+        }
+      }
     }
 
     // Check whether the entire sale is fully refunded across all sale_lines
@@ -601,6 +759,11 @@ export async function createSalesReturn(
       lines: insertedReturnLines,
       customer_balance_after: customerBalanceAfter,
       cash_refunded: cashRefunded,
+      unpaid_reversed: unpaidReversed,
+      advance_restored: advanceRestored,
+      exchange_offset_restored: exchangeOffsetRestored,
+      tender_credit_issued: tenderCreditIssued,
+      funded_outflow: fundedOutflow,
     };
   } catch (err) {
     try {

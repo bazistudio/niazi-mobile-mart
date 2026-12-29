@@ -454,6 +454,29 @@ export interface SelfHrSummaryResponse {
   }>;
   daily_accruals: SelfDailyAccrualItem[];
   running_net_accrued: number;
+  today_attendance?: {
+    id: string;
+    attendance_date: string;
+    check_in_at: string | null;
+    check_out_at: string | null;
+    worked_minutes: number | null;
+    status: string;
+    late_minutes: number;
+    late_threshold_minutes: number;
+    can_check_out: boolean;
+  } | null;
+}
+
+export interface SelfCheckOutResponse {
+  id: string;
+  attendance_date: string;
+  check_in_at: string;
+  check_out_at: string;
+  worked_minutes: number;
+  status: string;
+  late_minutes: number;
+  late_threshold_minutes: number;
+  notes: string | null;
 }
 
 export interface SelfActivityReportResponse {
@@ -506,5 +529,11 @@ export const hrApi = {
     if (params?.offset !== undefined) query.set('offset', String(params.offset));
     const qStr = query.toString();
     return httpClient.get<SelfActivityReportResponse>(`/api/v1/reports/me/activity${qStr ? `?${qStr}` : ''}`);
+  },
+
+  checkOutToday: async (notes?: string): Promise<SelfCheckOutResponse> => {
+    return httpClient.post<SelfCheckOutResponse>('/api/v1/hr/me/check-out', {
+      notes: notes?.trim() || undefined,
+    });
   },
 };

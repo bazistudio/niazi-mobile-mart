@@ -918,6 +918,34 @@ export async function completeSaleTx(
         customerBalanceAfter = currentOutstanding;
       }
     }
+  } else if (
+    customerId &&
+    totalAmount > 0 &&
+    creditAmount === 0 &&
+    existingAdvanceApplied === 0 &&
+    excessTenderedForSettlement === 0 &&
+    recordedPaid > 0
+  ) {
+    // CL-1: Gross double-entry for fully-paid CASH/digital registered-customer sales.
+    // Both legs share the exact transaction timestamp `now` (ordered deterministically by
+    // (created_at, reference_id, entry_type) in getCustomerStatement) and commit atomically
+    // inside the same sale transaction. Uses `recordedPaid` (invoice-allocated, excluding change).
+    const cid = customerId;
+    const currentOutstanding = customerOpt?.balance ?? 0;
+    const balanceAfterSale = currentOutstanding + totalAmount;
+    const balanceAfterPayment = balanceAfterSale - recordedPaid;
+
+    await client.query(
+      `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+       VALUES ($1, $2, $3, $4, 'SALE', $5, 0, $6, $7, $8, $9)`,
+      [uuidv4(), cid, saleId, invoiceNumber, totalAmount, balanceAfterSale, `Sale ${invoiceNumber}`, uid, now]
+    );
+    await client.query(
+      `INSERT INTO customer_ledger_entries (id, customer_id, reference_id, reference_number, entry_type, debit, credit, balance_after, description, performed_by, created_at)
+       VALUES ($1, $2, $3, $4, 'PAYMENT', 0, $5, $6, $7, $8, $9)`,
+      [uuidv4(), cid, saleId, invoiceNumber, recordedPaid, balanceAfterPayment, `Payment received on Sale ${invoiceNumber}`, uid, now]
+    );
+    customerBalanceAfter = balanceAfterPayment;
   }
 
   // Step 12: Insert Sale Header
