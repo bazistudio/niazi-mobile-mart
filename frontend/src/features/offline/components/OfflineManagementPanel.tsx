@@ -560,7 +560,7 @@ export const OfflineManagementPanel: React.FC = () => {
                             <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
                               v{d.app_version}
                             </span>
-                            {d.app_version.startsWith('1.10.') && (
+                            {d.app_version.startsWith('1.5.') && (
                               <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300">
                                 Release 110
                               </span>
