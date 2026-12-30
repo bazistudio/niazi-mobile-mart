@@ -668,10 +668,11 @@ export const mobileApi = {
   completeMobileSale: async (payload: {
     items: Array<{ deviceId: string; salePrice: number }>;
     payments: Array<{
-      method: 'CASH' | 'CARD' | 'BANK_TRANSFER' | 'EASYPAISA' | 'JAZZCASH' | 'OTHER' | 'CREDIT';
+      method: 'CASH' | 'CARD' | 'BANK_TRANSFER' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'OTHER' | 'CREDIT';
       amount: number;
       referenceNumber?: string | null;
       notes?: string | null;
+      accountId?: string | null;
     }>;
     customerId?: string | null;
     branchId?: string | null;

@@ -55,6 +55,18 @@ import { useAuthStore } from '@/lib/auth/core/auth.store';
 import { mobileApi } from '../services/mobile.api';
 import type { MobileDeviceRow } from '../services/mobile.api';
 import { customerApi } from '@/services/customer.api';
+import { accountsApi, type SelectableAccount } from '@/services/accounts.api';
+import {
+  applyPaymentLinePatch,
+  buildMobileSalePaymentsPayload,
+  filterCompatibleAccounts,
+  formatSelectableAccountLabel,
+  getRequiredAccountTypeForMethod,
+  isDigitalMobilePaymentMethod,
+  validateDigitalPaymentAccounts,
+  type MobileSalePaymentMethod,
+  type MobileSplitPaymentLine,
+} from '../utils/mobileSalePaymentAccounts';
 import type { DBCustomer } from '@/types/db.types';
 import { useLedger } from '@/features/ledger/hooks/useLedger';
 import { LedgerSettlementModal } from '@/features/pos/components/modals/LedgerSettlementModal';
@@ -80,20 +92,9 @@ interface CartItem {
   bucket: MobileItemBucket;
 }
 
-export type PaymentMethod =
-  | 'CASH'
-  | 'JAZZCASH'
-  | 'EASYPAISA'
-  | 'BANK_TRANSFER'
-  | 'CARD'
-  | 'CREDIT';
+export type PaymentMethod = MobileSalePaymentMethod;
 
-export interface SplitPaymentLine {
-  id: string;
-  method: PaymentMethod;
-  amount: number;
-  reference?: string;
-}
+export type SplitPaymentLine = MobileSplitPaymentLine;
 
 export type MobilePosMode = 'SALE' | 'RETURN' | 'REPLACE';
 
@@ -111,6 +112,7 @@ const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   JAZZCASH: '📱 JazzCash',
   EASYPAISA: '📲 EasyPaisa',
   BANK_TRANSFER: '🏦 Bank Transfer',
+  BANK: '🏦 Bank',
   CARD: '💳 Card / POS',
   CREDIT: '📒 Credit / Ledger',
 };
@@ -584,12 +586,71 @@ export const MobileSaleDashboard: React.FC = () => {
 
   const handleUpdatePaymentLine = (
     id: string,
-    patch: Partial<Pick<SplitPaymentLine, 'method' | 'amount' | 'reference'>>
+    patch: Partial<Pick<SplitPaymentLine, 'method' | 'amount' | 'reference' | 'accountId'>>
   ) => {
     setPayments((prev) =>
-      prev.map((line) => (line.id === id ? { ...line, ...patch } : line))
+      prev.map((line) =>
+        line.id === id ? applyPaymentLinePatch(line, patch, selectableAccounts) : line
+      )
     );
   };
+
+  // Stage 1D-2 / 1D-2A: Selectable business accounts for digital Mobile POS payment legs
+  // with monotonic request-sequence & mount guards against out-of-order/post-unmount writes.
+  const [selectableAccounts, setSelectableAccounts] = useState<SelectableAccount[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState<boolean>(false);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
+  const accountsRequestSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const submitLockRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      accountsRequestSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadSelectableAccounts = useCallback(async () => {
+    const reqSeq = ++accountsRequestSeqRef.current;
+    setAccountsLoading(true);
+    setAccountsError(null);
+    try {
+      const list = await accountsApi.listSelectableAccounts();
+      if (!isMountedRef.current || reqSeq !== accountsRequestSeqRef.current) {
+        return;
+      }
+      setSelectableAccounts(list);
+    } catch (err: unknown) {
+      if (!isMountedRef.current || reqSeq !== accountsRequestSeqRef.current) {
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : 'Failed to load business accounts';
+      setAccountsError(msg);
+      setSelectableAccounts([]);
+    } finally {
+      if (isMountedRef.current && reqSeq === accountsRequestSeqRef.current) {
+        setAccountsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSelectableAccounts();
+  }, [loadSelectableAccounts]);
+
+  const digitalAccountValidationError = useMemo(
+    () =>
+      validateDigitalPaymentAccounts(
+        payments,
+        selectableAccounts,
+        accountsLoading,
+        accountsError
+      ),
+    [payments, selectableAccounts, accountsLoading, accountsError]
+  );
 
   const handleRemovePaymentLine = (id: string) => {
     setPayments((prev) => {
@@ -602,21 +663,33 @@ export const MobileSaleDashboard: React.FC = () => {
 
   // ── Execute Live Mobile POS Sale ──
   const handleExecuteMobileSale = async () => {
-    if (cart.length === 0) {
-      toast.error("Mobile cart is empty");
-      return;
-    }
-    if (hasErrors) {
-      toast.error("Please correct price errors before submitting");
-      return;
-    }
-    if (remainingBalance > 0 && !customer) {
-      toast.error("Credit sales require a selected customer. Walk-in customers cannot have due balance.");
-      return;
-    }
-
-    setIsSubmitting(true);
+    if (submitLockRef.current || isSubmitting) return;
+    submitLockRef.current = true;
     try {
+      if (cart.length === 0) {
+        toast.error("Mobile cart is empty");
+        return;
+      }
+      if (hasErrors) {
+        toast.error("Please correct price errors before submitting");
+        return;
+      }
+      if (remainingBalance > 0 && !customer) {
+        toast.error("Credit sales require a selected customer. Walk-in customers cannot have due balance.");
+        return;
+      }
+      const digitalAcctErr = validateDigitalPaymentAccounts(
+        payments,
+        selectableAccounts,
+        accountsLoading,
+        accountsError
+      );
+      if (digitalAcctErr) {
+        toast.error(digitalAcctErr);
+        return;
+      }
+
+      setIsSubmitting(true);
       // Correction C: Enforce final safe advance amount at submission boundary
       const safeAdvanceApplied = Math.min(
         Math.max(0, Math.floor(advanceApplied)),
@@ -628,11 +701,7 @@ export const MobileSaleDashboard: React.FC = () => {
           deviceId: c.device.id,
           salePrice: c.salePrice,
         })),
-        payments: payments.map((p) => ({
-          method: p.method,
-          amount: p.amount,
-          referenceNumber: p.reference ?? null,
-        })),
+        payments: buildMobileSalePaymentsPayload(payments),
         customerId: customer?.id ?? null,
         branchId: branchId ?? null,
         notes: saleNotes.trim() || null,
@@ -733,12 +802,17 @@ export const MobileSaleDashboard: React.FC = () => {
       const msg = err?.message || err?.error || "Failed to process mobile sale";
       toast.error(msg);
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };
 
     const hasErrors = Object.keys(priceErrors).length > 0;
-  const canReview = cart.length > 0 && !hasErrors && totalReceived >= 0;
+  const canReview =
+    cart.length > 0 &&
+    !hasErrors &&
+    totalReceived >= 0 &&
+    !digitalAccountValidationError;
 
   // ── Omnibox Keyboard Navigation (Matches ProductSearch.tsx) ──
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1642,66 +1716,139 @@ export const MobileSaleDashboard: React.FC = () => {
                 )}
 
                 {/* Split Payment Lines List */}
-                <div className="max-h-24 overflow-y-auto space-y-1 pr-0.5">
-                  {payments.map((line) => (
-                    <div
-                      key={line.id}
-                      className="grid grid-cols-12 gap-1.5 items-center bg-surface px-2 py-1 rounded-lg border border-border"
-                    >
-                      <div className="col-span-5">
-                        <select
-                          value={line.method}
-                          onChange={(e) =>
-                            handleUpdatePaymentLine(line.id, {
-                              method: e.target.value as PaymentMethod,
-                            })
-                          }
-                          className="w-full bg-background text-text-primary text-xs font-bold rounded px-2 py-1 border border-border focus:outline-none"
-                        >
-                          {Object.entries(PAYMENT_METHOD_LABELS).map(([val, label]) => (
-                            <option key={val} value={val}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+                  {payments.map((line) => {
+                    const isDigital = isDigitalMobilePaymentMethod(line.method);
+                    const requiredAcctType = getRequiredAccountTypeForMethod(line.method);
+                    const compatibleAccounts = isDigital
+                      ? filterCompatibleAccounts(selectableAccounts, line.method)
+                      : [];
+                    return (
+                      <div
+                        key={line.id}
+                        className="bg-surface px-2 py-1.5 rounded-lg border border-border space-y-1.5"
+                      >
+                        <div className="grid grid-cols-12 gap-1.5 items-center">
+                          <div className="col-span-5">
+                            <select
+                              aria-label="Payment method"
+                              value={line.method}
+                              onChange={(e) =>
+                                handleUpdatePaymentLine(line.id, {
+                                  method: e.target.value as PaymentMethod,
+                                })
+                              }
+                              className="w-full bg-background text-text-primary text-xs font-bold rounded px-2 py-1 border border-border focus:outline-none"
+                            >
+                              {Object.entries(PAYMENT_METHOD_LABELS).map(([val, label]) => (
+                                <option key={val} value={val}>
+                                  {label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
 
-                      <div className="col-span-6">
-                        <div className="relative flex items-center">
-                          <span className="absolute left-2 text-[10px] text-text-muted font-mono">
-                            Rs.
-                          </span>
-                          <input
-                            type="number"
-                            min="0"
-                            step="500"
-                            value={line.amount || ''}
-                            placeholder="0"
-                            onChange={(e) => {
-                              const val =
-                                e.target.value === '' ? 0 : parseFloat(e.target.value);
-                              handleUpdatePaymentLine(line.id, {
-                                amount: Number.isFinite(val) ? Math.max(0, val) : 0,
-                              });
-                            }}
-                            className="w-full bg-background border border-border rounded pl-7 pr-2 py-1 text-xs text-emerald-500 font-bold font-mono text-right focus:outline-none focus:border-[#006970]"
-                          />
+                          <div className="col-span-6">
+                            <div className="relative flex items-center">
+                              <span className="absolute left-2 text-[10px] text-text-muted font-mono">
+                                Rs.
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="500"
+                                value={line.amount || ''}
+                                placeholder="0"
+                                onChange={(e) => {
+                                  const val =
+                                    e.target.value === '' ? 0 : parseFloat(e.target.value);
+                                  handleUpdatePaymentLine(line.id, {
+                                    amount: Number.isFinite(val) ? Math.max(0, val) : 0,
+                                  });
+                                }}
+                                className="w-full bg-background border border-border rounded pl-7 pr-2 py-1 text-xs text-emerald-500 font-bold font-mono text-right focus:outline-none focus:border-[#006970]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="col-span-1 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleRemovePaymentLine(line.id)}
+                              className="text-text-muted hover:text-danger text-xs font-bold cursor-pointer"
+                              title="Remove payment method"
+                            >
+                              ✕
+                            </button>
+                          </div>
                         </div>
-                      </div>
 
-                      <div className="col-span-1 text-center">
-                        <button
-                          type="button"
-                          onClick={() => handleRemovePaymentLine(line.id)}
-                          className="text-text-muted hover:text-danger text-xs font-bold cursor-pointer"
-                          title="Remove payment method"
-                        >
-                          ✕
-                        </button>
+                        {isDigital && (
+                          <div className="flex flex-col gap-1 pt-0.5 border-t border-border/60">
+                            {accountsLoading ? (
+                              <div className="flex items-center gap-1.5 text-[11px] text-text-muted py-0.5">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>Loading {requiredAcctType} accounts…</span>
+                              </div>
+                            ) : accountsError ? (
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-danger bg-danger/10 border border-danger/30 rounded px-2 py-1">
+                                <span className="truncate">
+                                  Failed to load accounts: {accountsError}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void loadSelectableAccounts()}
+                                  className="shrink-0 underline font-bold hover:opacity-80 cursor-pointer"
+                                >
+                                  Retry
+                                </button>
+                              </div>
+                            ) : compatibleAccounts.length === 0 ? (
+                              <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>
+                                  No active {requiredAcctType} business account found for{' '}
+                                  {line.method}.
+                                </span>
+                              </div>
+                            ) : (
+                              <select
+                                aria-label={`Business account for ${line.method}`}
+                                value={line.accountId ?? ''}
+                                onChange={(e) =>
+                                  handleUpdatePaymentLine(line.id, {
+                                    accountId: e.target.value || null,
+                                  })
+                                }
+                                className={`w-full bg-background text-text-primary text-[11px] font-semibold rounded px-2 py-1 border focus:outline-none focus:border-[#006970] ${
+                                  line.amount > 0 && !line.accountId
+                                    ? 'border-amber-500/70'
+                                    : 'border-border'
+                                }`}
+                              >
+                                <option value="">
+                                  Select {requiredAcctType} account (required)…
+                                </option>
+                                {compatibleAccounts.map((acc) => (
+                                  <option key={acc.id} value={acc.id}>
+                                    {formatSelectableAccountLabel(acc)}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
+
+                {digitalAccountValidationError && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2 py-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{digitalAccountValidationError}</span>
+                  </div>
+                )}
 
                 {/* Live Total Received vs Remaining Footer */}
                 <div className="border-t border-border/70 pt-1 flex items-center justify-between text-xs">
@@ -2309,18 +2456,28 @@ export const MobileSaleDashboard: React.FC = () => {
                   </span>
                 </div>
                 <div className="space-y-1.5">
-                  {payments.map((p) => (
-                    <div key={p.id} className="flex items-center justify-between text-xs">
-                      <span className="text-text-secondary font-medium flex items-center gap-1.5">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                        {PAYMENT_METHOD_LABELS[p.method]}
-                        {p.reference && <span className="text-[10px] text-text-muted">({p.reference})</span>}
-                      </span>
-                      <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                        {fmtPKR(p.amount)}
-                      </span>
-                    </div>
-                  ))}
+                  {payments.map((p) => {
+                    const selectedAcct = p.accountId
+                      ? selectableAccounts.find((a) => a.id === p.accountId)
+                      : null;
+                    return (
+                      <div key={p.id} className="flex items-center justify-between text-xs gap-2">
+                        <span className="text-text-secondary font-medium flex flex-wrap items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          {PAYMENT_METHOD_LABELS[p.method]}
+                          {selectedAcct && (
+                            <span className="text-[10px] text-[#006970] dark:text-[#00B4BB] font-semibold">
+                              [{formatSelectableAccountLabel(selectedAcct)}]
+                            </span>
+                          )}
+                          {p.reference && <span className="text-[10px] text-text-muted">({p.reference})</span>}
+                        </span>
+                        <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                          {fmtPKR(p.amount)}
+                        </span>
+                      </div>
+                    );
+                  })}
 
                   {advanceApplied > 0 && (
                     <div className="flex items-center justify-between text-xs">
@@ -2386,7 +2543,7 @@ export const MobileSaleDashboard: React.FC = () => {
               <Button
                 variant="primary"
                 size="sm"
-                disabled={isSubmitting}
+                disabled={isSubmitting || Boolean(digitalAccountValidationError)}
                 onClick={handleExecuteMobileSale}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 shadow-sm"
               >
