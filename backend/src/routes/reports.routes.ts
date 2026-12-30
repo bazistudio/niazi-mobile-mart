@@ -15,6 +15,7 @@ import {
   approveFinancialPeriodClosing,
   reopenFinancialPeriodClosing,
   listFinancialPeriodClosings,
+  getFinancialPeriodClosingDetail,
   getPktTodayYmd,
   FinancialClosingRepoError,
   type FinancialPeriodType,
@@ -742,15 +743,48 @@ export function createReportsRouter(pool: Pool): Router {
       const periodType = ['DAILY', 'MONTHLY', 'ANNUAL'].includes(ptRaw)
         ? (ptRaw as FinancialPeriodType)
         : undefined;
+      const stRaw = typeof req.query['status'] === 'string' ? req.query['status'].trim().toUpperCase() : '';
+      const status = stRaw === 'CLOSED' || stRaw === 'REOPENED' ? stRaw : undefined;
+      const search = typeof req.query['search'] === 'string' ? req.query['search'].trim() : undefined;
       const limit = req.query['limit'] !== undefined ? Number(req.query['limit']) : 50;
       const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
       const rows = await listFinancialPeriodClosings(pool, {
         organizationId: orgId,
         branchId: scope.branchId,
         periodType,
+        status,
+        search,
         limit: Number.isFinite(limit) ? limit : 50,
       });
       res.status(200).json({ closings: rows });
+    } catch (err) {
+      sendError(req, res, err);
+    }
+  });
+
+  // ── GET /api/reports/closings/:id (Immutable Frozen Snapshot + Audit Events)
+  router.get('/closings/:id', async (req: Request, res: Response): Promise<void> => {
+    const identity = req.identity as RequestIdentity;
+    if (!canAccessProfitReports(identity)) {
+      res.status(403).json({ error: 'Access denied: Closing snapshot detail requires Admin, ShopAdmin, or Manager role' });
+      return;
+    }
+
+    const closingId = String(req.params['id'] || '').trim();
+    if (!closingId) {
+      res.status(400).json({ error: 'closing_id is required' });
+      return;
+    }
+
+    try {
+      const orgId = identity.organization_id || '00000000-0000-0000-0000-000000000001';
+      const detail = await getFinancialPeriodClosingDetail(pool, {
+        organizationId: orgId,
+        closingId,
+        callerIsOrgAdmin: isOrgAdmin(identity),
+        callerBranchId: identity.branch_id ?? null,
+      });
+      res.status(200).json(detail);
     } catch (err) {
       sendError(req, res, err);
     }

@@ -92,17 +92,37 @@ export interface ClosingRecordSummary {
   id: string;
   organization_id: string;
   branch_id: string | null;
+  branch_name?: string;
   period_type: FinancialPeriodType;
   period_key: string;
   status: 'CLOSED' | 'REOPENED';
   snapshot_hash: string;
   exception_count: number;
   approved_by: string;
+  approved_by_name?: string;
   approved_at: string;
   reopened_by: string | null;
+  reopened_by_name?: string | null;
   reopened_at: string | null;
   reopen_reason: string | null;
   notes: string | null;
+}
+
+export interface ClosingEventDto {
+  id: string;
+  closing_id: string;
+  action: 'APPROVED' | 'REOPENED';
+  actor_user_id: string;
+  actor_name: string;
+  reason: string | null;
+  snapshot_hash: string;
+  created_at: string;
+}
+
+export interface ClosingRecordDetailDto extends ClosingRecordSummary {
+  snapshot_json: DailyClosingReportDto | MonthlyLedgerReportDto | AnnualClosingReportDto | Record<string, unknown>;
+  carry_forward_json: BalanceSheetSnapshot | Record<string, unknown>;
+  events: ClosingEventDto[];
 }
 
 export interface DailyClosingReportDto {
@@ -110,6 +130,7 @@ export interface DailyClosingReportDto {
   organization_id: string;
   branch_id: string | null;
   scope: 'BRANCH' | 'ORGANIZATION';
+  cash_session_status: 'OPEN' | 'CLOSED';
   opening_balances: BalanceSheetSnapshot;
   flows: PeriodFlowMetrics;
   closing_balances: BalanceSheetSnapshot;
@@ -120,6 +141,7 @@ export interface DailyClosingReportDto {
 export interface MonthlyDayRowDto {
   date_pkt: string;
   invoiced_sales: number;
+  discounts: number;
   sales_returns: number;
   net_sales: number;
   operating_expenses: number;
@@ -338,6 +360,10 @@ export function reconcileAnnualFlowsFromMonths(months: AnnualMonthSummaryDto[]):
 
 // ─── Internal PostgreSQL Aggregation Queries ─────────────────────────────────
 
+function isPostgresUndefinedTableError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === '42P01');
+}
+
 async function fetchActiveClosingRecord(
   pool: Pool | PoolClient,
   organizationId: string,
@@ -347,22 +373,34 @@ async function fetchActiveClosingRecord(
 ): Promise<ClosingRecordSummary | null> {
   try {
     const res = await pool.query<ClosingRecordSummary>(
-      `SELECT id, organization_id, branch_id, period_type, period_key, status,
-              snapshot_hash, exception_count, approved_by, approved_at,
-              reopened_by, reopened_at, reopen_reason, notes
-       FROM financial_period_closings
-       WHERE organization_id = $1
-         AND COALESCE(branch_id, '__ORG_WIDE__') = COALESCE($2::text, '__ORG_WIDE__')
-         AND period_type = $3
-         AND period_key = $4
-         AND status = 'CLOSED'
+      `SELECT c.id, c.organization_id, c.branch_id,
+              COALESCE(b.name, 'All Branches (Consolidated)') AS branch_name,
+              c.period_type, c.period_key, c.status,
+              c.snapshot_hash, c.exception_count,
+              c.approved_by,
+              COALESCE(NULLIF(u_app.name, ''), u_app.username, c.approved_by) AS approved_by_name,
+              c.approved_at,
+              c.reopened_by,
+              CASE WHEN c.reopened_by IS NOT NULL
+                   THEN COALESCE(NULLIF(u_reo.name, ''), u_reo.username, c.reopened_by)
+                   ELSE NULL END AS reopened_by_name,
+              c.reopened_at, c.reopen_reason, c.notes
+       FROM financial_period_closings c
+       LEFT JOIN branches b ON b.id = c.branch_id
+       LEFT JOIN users u_app ON u_app.id = c.approved_by
+       LEFT JOIN users u_reo ON u_reo.id = c.reopened_by
+       WHERE c.organization_id = $1
+         AND COALESCE(c.branch_id, '__ORG_WIDE__') = COALESCE($2::text, '__ORG_WIDE__')
+         AND c.period_type = $3
+         AND c.period_key = $4
+         AND c.status = 'CLOSED'
        LIMIT 1`,
       [organizationId, branchId, periodType, periodKey]
     );
     return res.rows[0] ?? null;
-  } catch (err: any) {
-    // Gracefully handle environments before Migration 076 is applied
-    if (err?.code === '42P01') return null;
+  } catch (err: unknown) {
+    // Pre-Migration-076 deployment compatibility: financial_period_closings is optional for read-only reports
+    if (isPostgresUndefinedTableError(err)) return null;
     throw err;
   }
 }
@@ -448,7 +486,7 @@ async function computePeriodFlows(
          AND ($2::text IS NULL OR ale.branch_id = $2)
          AND ale.created_at >= $3 AND ale.created_at < $4`,
       [organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
-    ).catch(() => ({ rows: [{ inflow: '0', outflow: '0' }] })),
+    ),
   ]);
 
   const operating_expenses = Number(expRes.rows[0]?.total ?? 0);
@@ -504,10 +542,10 @@ async function computeBalanceSheetAsOf(
       `WITH per_customer AS (
          SELECT cle.customer_id, COALESCE(SUM(cle.debit) - SUM(cle.credit), 0)::BIGINT AS bal
          FROM customer_ledger_entries cle
-         JOIN customers c ON c.id = cle.customer_id
-         LEFT JOIN branches b ON b.id = c.branch_id
-         WHERE (b.organization_id = $1 OR c.branch_id IS NULL)
-           AND ($2::text IS NULL OR c.branch_id = $2)
+         LEFT JOIN users u ON u.id = cle.performed_by
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE (b.organization_id = $1 OR u.branch_id IS NULL)
+           AND ($2::text IS NULL OR u.branch_id = $2)
            AND cle.created_at < $3
          GROUP BY cle.customer_id
        )
@@ -522,15 +560,17 @@ async function computeBalanceSheetAsOf(
       `WITH per_supplier AS (
          SELECT sle.supplier_id, COALESCE(SUM(sle.credit) - SUM(sle.debit), 0)::BIGINT AS bal
          FROM supplier_ledger_entries sle
-         JOIN suppliers s ON s.id = sle.supplier_id
-         WHERE ($1::text IS NULL OR s.organization_id = $1)
-           AND sle.created_at < $2
+         LEFT JOIN users u ON u.id = sle.performed_by
+         LEFT JOIN branches b ON b.id = u.branch_id
+         WHERE (b.organization_id = $1 OR u.branch_id IS NULL)
+           AND ($2::text IS NULL OR u.branch_id = $2)
+           AND sle.created_at < $3
          GROUP BY sle.supplier_id
        )
        SELECT COALESCE(SUM(CASE WHEN bal > 0 THEN bal ELSE 0 END), 0)::BIGINT AS payables
        FROM per_supplier`,
-      [organizationId, asOfExclusiveIso]
-    ).catch(() => ({ rows: [{ payables: '0' }] })),
+      [organizationId, branchId, asOfExclusiveIso]
+    ),
     pool.query<{ cash_balance: string }>(
       `SELECT (
          COALESCE((
@@ -556,7 +596,7 @@ async function computeBalanceSheetAsOf(
          AND ($2::text IS NULL OR ale.branch_id = $2)
          AND ale.created_at < $3`,
       [organizationId, branchId, asOfExclusiveIso]
-    ).catch(() => ({ rows: [{ digital_balance: '0' }] })),
+    ),
   ]);
 
   let inventory_valuation_wac: number | null = null;
@@ -575,24 +615,23 @@ async function computeBalanceSheetAsOf(
   } else if (asOfDatePkt === getPktTodayYmd()) {
     const [catRes, mobRes] = await Promise.all([
       pool.query<{ total: string }>(
-        `SELECT COALESCE(SUM(ib.quantity * COALESCE(NULLIF(p.average_cost, 0), p.purchase_price, 0)), 0)::BIGINT AS total
-         FROM inventory_balances ib
-         JOIN products p ON p.id = ib.product_id
-         JOIN branches b ON b.id = ib.branch_id
+        `SELECT COALESCE(SUM(st.quantity * COALESCE(NULLIF(p.average_cost, 0), p.purchase_price, 0)), 0)::BIGINT AS total
+         FROM stock st
+         JOIN products p ON p.id = st.product_id
+         JOIN branches b ON b.id = st.branch_id
          WHERE b.organization_id = $1
-           AND ($2::text IS NULL OR ib.branch_id = $2)
-           AND ib.quantity > 0`,
+           AND ($2::text IS NULL OR st.branch_id = $2)
+           AND st.quantity > 0`,
         [organizationId, branchId]
-      ).catch(() => ({ rows: [{ total: '0' }] })),
+      ),
       pool.query<{ total: string }>(
-        `SELECT COALESCE(SUM(msi.purchase_price), 0)::BIGINT AS total
-         FROM mobile_stock_items msi
-         JOIN branches b ON b.id = msi.branch_id
-         WHERE b.organization_id = $1
-           AND ($2::text IS NULL OR msi.branch_id = $2)
-           AND msi.status = 'IN_STOCK'`,
+        `SELECT COALESCE(SUM(md.cost_price), 0)::BIGINT AS total
+         FROM mobile_devices md
+         WHERE md.organization_id = $1
+           AND ($2::text IS NULL OR md.branch_id = $2)
+           AND md.status IN ('IN_STOCK', 'AVAILABLE')`,
         [organizationId, branchId]
-      ).catch(() => ({ rows: [{ total: '0' }] })),
+      ),
     ]);
     inventory_catalog_wac = Number(catRes.rows[0]?.total ?? 0);
     inventory_mobile_cost = Number(mobRes.rows[0]?.total ?? 0);
@@ -635,7 +674,7 @@ async function computeReconciliationExceptions(
          AND cs.status = 'OPEN'
          AND cs.opened_at < $3`,
       [organizationId, branchId, bounds.next_start_iso]
-    ).catch(() => ({ rows: [{ cnt: '0' }] })),
+    ),
     pool.query<{ cnt: string }>(
       `SELECT COUNT(*)::BIGINT AS cnt
        FROM sales
@@ -643,16 +682,16 @@ async function computeReconciliationExceptions(
          AND sale_status != 'VOIDED'
          AND created_at >= $1 AND created_at < $2`,
       [bounds.start_iso, bounds.next_start_iso]
-    ).catch(() => ({ rows: [{ cnt: '0' }] })),
+    ),
     pool.query<{ cnt: string }>(
       `SELECT COUNT(*)::BIGINT AS cnt
-       FROM inventory_balances ib
-       JOIN branches b ON b.id = ib.branch_id
+       FROM stock st
+       JOIN branches b ON b.id = st.branch_id
        WHERE b.organization_id = $1
-         AND ($2::text IS NULL OR ib.branch_id = $2)
-         AND ib.quantity < 0`,
+         AND ($2::text IS NULL OR st.branch_id = $2)
+         AND st.quantity < 0`,
       [organizationId, branchId]
-    ).catch(() => ({ rows: [{ cnt: '0' }] })),
+    ),
   ]);
 
   const openSessions = Number(openSessRes.rows[0]?.cnt ?? 0);
@@ -721,11 +760,16 @@ export async function getDailyClosingReport(
     closing_balances
   );
 
+  const cash_session_status: 'OPEN' | 'CLOSED' = exceptions.some((e) => e.code === 'OPEN_CASH_SESSIONS')
+    ? 'OPEN'
+    : 'CLOSED';
+
   return {
     period: bounds,
     organization_id: params.organizationId,
     branch_id: branchId,
     scope: branchId ? 'BRANCH' : 'ORGANIZATION',
+    cash_session_status,
     opening_balances,
     flows,
     closing_balances,
@@ -742,49 +786,137 @@ export async function getMonthlyLedgerReport(
   const bounds = pktMonthBounds(yyyyMm);
   const branchId = params.branchId?.trim() || null;
 
-  const [flows, opening_balances, closing_balances, closing_record, dailySalesRes, dailyExpRes, dailyPurchRes] =
-    await Promise.all([
-      computePeriodFlows(pool, params.organizationId, branchId, bounds),
-      computeBalanceSheetAsOf(pool, params.organizationId, branchId, bounds.start_iso, ''),
-      computeBalanceSheetAsOf(pool, params.organizationId, branchId, bounds.next_start_iso, bounds.end_date_pkt),
-      fetchActiveClosingRecord(pool, params.organizationId, branchId, 'MONTHLY', bounds.period_key),
-      pool.query<{ day: string; sales: string }>(
-        `SELECT to_char((s.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
-                COALESCE(SUM(s.total_amount), 0)::BIGINT AS sales
-         FROM sales s
-         JOIN branches b ON b.id = s.branch_id
-         WHERE b.organization_id = $1
-           AND ($2::text IS NULL OR s.branch_id = $2)
-           AND s.sale_status != 'VOIDED'
-           AND s.created_at >= $3 AND s.created_at < $4
-         GROUP BY 1 ORDER BY 1`,
-        [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
-      ).catch(() => ({ rows: [] as Array<{ day: string; sales: string }> })),
-      pool.query<{ day: string; expenses: string }>(
-        `SELECT to_char((e.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
-                COALESCE(SUM(e.amount), 0)::BIGINT AS expenses
-         FROM expenses e
-         JOIN branches b ON b.id = e.branch_id
-         WHERE b.organization_id = $1
-           AND ($2::text IS NULL OR e.branch_id = $2)
-           AND e.status = 'COMPLETED'
-           AND e.created_at >= $3 AND e.created_at < $4
-         GROUP BY 1 ORDER BY 1`,
-        [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
-      ).catch(() => ({ rows: [] as Array<{ day: string; expenses: string }> })),
-      pool.query<{ day: string; purchases: string }>(
-        `SELECT to_char((p.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
-                COALESCE(SUM(p.total_amount), 0)::BIGINT AS purchases
-         FROM purchases p
-         JOIN branches b ON b.id = p.branch_id
-         WHERE b.organization_id = $1
-           AND ($2::text IS NULL OR p.branch_id = $2)
-           AND p.status != 'CANCELLED'
-           AND p.created_at >= $3 AND p.created_at < $4
-         GROUP BY 1 ORDER BY 1`,
-        [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
-      ).catch(() => ({ rows: [] as Array<{ day: string; purchases: string }> })),
-    ]);
+  const [
+    flows,
+    opening_balances,
+    closing_balances,
+    closing_record,
+    dailySalesRes,
+    dailyVoucherSalesRes,
+    dailyReturnsRes,
+    dailyVoucherRetRes,
+    dailyMobileRetRes,
+    dailyExpRes,
+    dailyPurchRes,
+    dailyCustPayRes,
+    dailySupPayRes,
+  ] = await Promise.all([
+    computePeriodFlows(pool, params.organizationId, branchId, bounds),
+    computeBalanceSheetAsOf(pool, params.organizationId, branchId, bounds.start_iso, ''),
+    computeBalanceSheetAsOf(pool, params.organizationId, branchId, bounds.next_start_iso, bounds.end_date_pkt),
+    fetchActiveClosingRecord(pool, params.organizationId, branchId, 'MONTHLY', bounds.period_key),
+    pool.query<{ day: string; gross_sales: string; discounts: string }>(
+      `SELECT to_char((s.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(s.subtotal), 0)::BIGINT AS gross_sales,
+              COALESCE(SUM(s.discount), 0)::BIGINT AS discounts
+       FROM sales s
+       JOIN branches b ON b.id = s.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR s.branch_id = $2)
+         AND s.sale_status != 'VOIDED'
+         AND s.created_at >= $3 AND s.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; voucher_sales: string }>(
+      `SELECT to_char((v.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(v.voucher_sale_price * v.delivered_qty), 0)::BIGINT AS voucher_sales
+       FROM pos_direct_vouchers v
+       JOIN branches b ON b.id = v.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR v.branch_id = $2)
+         AND v.voucher_type != 'INSTANT_INVENTORY'
+         AND v.status != 'CANCELLED'
+         AND (v.voucher_type = 'DIRECT_ADVANCE' OR (v.voucher_type = 'PRE_BOOKING' AND v.delivered_qty > 0))
+         AND v.created_at >= $3 AND v.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; returns: string }>(
+      `SELECT to_char((sr.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(sr.total_amount), 0)::BIGINT AS returns
+       FROM sales_returns sr
+       JOIN branches b ON b.id = sr.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR sr.branch_id = $2)
+         AND sr.status = 'COMPLETED'
+         AND sr.created_at >= $3 AND sr.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; returns: string }>(
+      `SELECT to_char((vr.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(vr.return_amount), 0)::BIGINT AS returns
+       FROM pos_voucher_returns vr
+       JOIN branches b ON b.id = vr.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR vr.branch_id = $2)
+         AND vr.created_at >= $3 AND vr.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; returns: string }>(
+      `SELECT to_char((mr.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(mr.refund_amount), 0)::BIGINT AS returns
+       FROM mobile_returns mr
+       JOIN branches b ON b.id = mr.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR mr.branch_id = $2)
+         AND mr.created_at >= $3 AND mr.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; expenses: string }>(
+      `SELECT to_char((e.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(e.amount), 0)::BIGINT AS expenses
+       FROM expenses e
+       JOIN branches b ON b.id = e.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR e.branch_id = $2)
+         AND e.status = 'COMPLETED'
+         AND e.created_at >= $3 AND e.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; purchases: string }>(
+      `SELECT to_char((p.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(p.total_amount), 0)::BIGINT AS purchases
+       FROM purchases p
+       JOIN branches b ON b.id = p.branch_id
+       WHERE b.organization_id = $1
+         AND ($2::text IS NULL OR p.branch_id = $2)
+         AND p.status != 'CANCELLED'
+         AND p.created_at >= $3 AND p.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; collections: string }>(
+      `SELECT to_char((cle.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(cle.credit), 0)::BIGINT AS collections
+       FROM customer_ledger_entries cle
+       LEFT JOIN users u ON u.id = cle.performed_by
+       LEFT JOIN branches b ON b.id = u.branch_id
+       WHERE cle.entry_type = 'PAYMENT'
+         AND (b.organization_id = $1 OR u.branch_id IS NULL)
+         AND ($2::text IS NULL OR u.branch_id = $2)
+         AND cle.created_at >= $3 AND cle.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+    pool.query<{ day: string; payments: string }>(
+      `SELECT to_char((sle.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
+              COALESCE(SUM(sle.debit), 0)::BIGINT AS payments
+       FROM supplier_ledger_entries sle
+       LEFT JOIN users u ON u.id = sle.performed_by
+       LEFT JOIN branches b ON b.id = u.branch_id
+       WHERE sle.entry_type = 'PAYMENT'
+         AND (b.organization_id = $1 OR u.branch_id IS NULL)
+         AND ($2::text IS NULL OR u.branch_id = $2)
+         AND sle.created_at >= $3 AND sle.created_at < $4
+       GROUP BY 1 ORDER BY 1`,
+      [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
+    ),
+  ]);
 
   const dayMap = new Map<string, MonthlyDayRowDto>();
   const ensureDay = (day: string) => {
@@ -793,6 +925,7 @@ export async function getMonthlyLedgerReport(
       row = {
         date_pkt: day,
         invoiced_sales: 0,
+        discounts: 0,
         sales_returns: 0,
         net_sales: 0,
         operating_expenses: 0,
@@ -805,15 +938,46 @@ export async function getMonthlyLedgerReport(
     return row;
   };
   for (const r of dailySalesRes.rows) {
+    if (!r.day) continue;
     const d = ensureDay(r.day);
-    d.invoiced_sales = Number(r.sales ?? 0);
-    d.net_sales = d.invoiced_sales - d.sales_returns;
+    d.invoiced_sales += Number(r.gross_sales ?? 0);
+    d.discounts += Number(r.discounts ?? 0);
+  }
+  for (const r of dailyVoucherSalesRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).invoiced_sales += Number(r.voucher_sales ?? 0);
+  }
+  for (const r of dailyReturnsRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).sales_returns += Number(r.returns ?? 0);
+  }
+  for (const r of dailyVoucherRetRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).sales_returns += Number(r.returns ?? 0);
+  }
+  for (const r of dailyMobileRetRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).sales_returns += Number(r.returns ?? 0);
   }
   for (const r of dailyExpRes.rows) {
-    ensureDay(r.day).operating_expenses = Number(r.expenses ?? 0);
+    if (!r.day) continue;
+    ensureDay(r.day).operating_expenses += Number(r.expenses ?? 0);
   }
   for (const r of dailyPurchRes.rows) {
-    ensureDay(r.day).purchases_total = Number(r.purchases ?? 0);
+    if (!r.day) continue;
+    ensureDay(r.day).purchases_total += Number(r.purchases ?? 0);
+  }
+  for (const r of dailyCustPayRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).customer_collections += Number(r.collections ?? 0);
+  }
+  for (const r of dailySupPayRes.rows) {
+    if (!r.day) continue;
+    ensureDay(r.day).supplier_payments += Number(r.payments ?? 0);
+  }
+
+  for (const d of dayMap.values()) {
+    d.net_sales = d.invoiced_sales - d.discounts - d.sales_returns;
   }
 
   const daily_breakdown = Array.from(dayMap.values()).sort((a, b) => a.date_pkt.localeCompare(b.date_pkt));
@@ -948,16 +1112,26 @@ export async function approveFinancialPeriodClosing(
     carryForward = snapshot.closing_balances;
   }
 
+  const blockingErrors = snapshot.exceptions.filter((e) => e.severity === 'ERROR');
+  if (blockingErrors.length > 0) {
+    throw new FinancialClosingRepoError(
+      `Cannot approve closing while ${blockingErrors.length} blocking reconciliation error(s) remain unresolved: ${blockingErrors[0].message}`,
+      409
+    );
+  }
+
   const { v4: uuidv4 } = await import('uuid');
   const closingId = uuidv4();
   const eventId = uuidv4();
   const snapshotStr = JSON.stringify(snapshot);
   const snapshotHash = crypto.createHash('sha256').update(snapshotStr).digest('hex');
 
+  const lockKey = `nmm_fin_close:${params.organizationId}:${branchId ?? '__ORG_WIDE__'}:${params.periodType}:${params.periodKey}`;
   const client: PoolClient = await pool.connect();
   let rollbackErr: Error | undefined;
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [lockKey]);
 
     const insertRes = await client.query<ClosingRecordSummary>(
       `INSERT INTO financial_period_closings
@@ -1103,26 +1277,135 @@ export async function listFinancialPeriodClosings(
     organizationId: string;
     branchId?: string | null;
     periodType?: FinancialPeriodType;
+    status?: 'CLOSED' | 'REOPENED';
+    search?: string;
     limit?: number;
   }
 ): Promise<ClosingRecordSummary[]> {
   const limit = Math.min(200, Math.max(1, params.limit ?? 50));
+  const searchPattern = params.search?.trim() ? `%${params.search.trim()}%` : null;
   try {
     const res = await pool.query<ClosingRecordSummary>(
-      `SELECT id, organization_id, branch_id, period_type, period_key, status,
-              snapshot_hash, exception_count, approved_by, approved_at,
-              reopened_by, reopened_at, reopen_reason, notes
-       FROM financial_period_closings
-       WHERE organization_id = $1
-         AND ($2::text IS NULL OR branch_id = $2)
-         AND ($3::text IS NULL OR period_type = $3)
-       ORDER BY approved_at DESC
-       LIMIT $4`,
-      [params.organizationId, params.branchId ?? null, params.periodType ?? null, limit]
+      `SELECT c.id, c.organization_id, c.branch_id,
+              COALESCE(b.name, 'All Branches (Consolidated)') AS branch_name,
+              c.period_type, c.period_key, c.status,
+              c.snapshot_hash, c.exception_count,
+              c.approved_by,
+              COALESCE(NULLIF(u_app.name, ''), u_app.username, c.approved_by) AS approved_by_name,
+              c.approved_at,
+              c.reopened_by,
+              CASE WHEN c.reopened_by IS NOT NULL
+                   THEN COALESCE(NULLIF(u_reo.name, ''), u_reo.username, c.reopened_by)
+                   ELSE NULL END AS reopened_by_name,
+              c.reopened_at, c.reopen_reason, c.notes
+       FROM financial_period_closings c
+       LEFT JOIN branches b ON b.id = c.branch_id
+       LEFT JOIN users u_app ON u_app.id = c.approved_by
+       LEFT JOIN users u_reo ON u_reo.id = c.reopened_by
+       WHERE c.organization_id = $1
+         AND ($2::text IS NULL OR c.branch_id = $2)
+         AND ($3::text IS NULL OR c.period_type = $3)
+         AND ($4::text IS NULL OR c.status = $4)
+         AND ($5::text IS NULL OR (
+              c.period_key ILIKE $5
+              OR c.snapshot_hash ILIKE $5
+              OR COALESCE(b.name, 'All Branches (Consolidated)') ILIKE $5
+              OR COALESCE(u_app.name, u_app.username, c.approved_by) ILIKE $5
+              OR COALESCE(c.notes, '') ILIKE $5
+              OR COALESCE(c.reopen_reason, '') ILIKE $5
+         ))
+       ORDER BY c.approved_at DESC
+       LIMIT $6`,
+      [
+        params.organizationId,
+        params.branchId ?? null,
+        params.periodType ?? null,
+        params.status ?? null,
+        searchPattern,
+        limit,
+      ]
     );
     return res.rows;
-  } catch (err: any) {
-    if (err?.code === '42P01') return [];
+  } catch (err: unknown) {
+    // Pre-Migration-076 deployment compatibility: history table may not exist prior to DDL
+    if (isPostgresUndefinedTableError(err)) return [];
     throw err;
   }
+}
+
+export async function getFinancialPeriodClosingDetail(
+  pool: Pool,
+  params: {
+    organizationId: string;
+    closingId: string;
+    callerIsOrgAdmin: boolean;
+    callerBranchId: string | null;
+  }
+): Promise<ClosingRecordDetailDto> {
+  const cleanId = params.closingId.trim();
+  if (!cleanId) {
+    throw new FinancialClosingRepoError('closing_id is required', 400);
+  }
+
+  let row: (ClosingRecordSummary & { snapshot_json: any; carry_forward_json: any }) | undefined;
+  try {
+    const res = await pool.query<ClosingRecordSummary & { snapshot_json: any; carry_forward_json: any }>(
+      `SELECT c.id, c.organization_id, c.branch_id,
+              COALESCE(b.name, 'All Branches (Consolidated)') AS branch_name,
+              c.period_type, c.period_key, c.status,
+              c.snapshot_json, c.carry_forward_json,
+              c.snapshot_hash, c.exception_count,
+              c.approved_by,
+              COALESCE(NULLIF(u_app.name, ''), u_app.username, c.approved_by) AS approved_by_name,
+              c.approved_at,
+              c.reopened_by,
+              CASE WHEN c.reopened_by IS NOT NULL
+                   THEN COALESCE(NULLIF(u_reo.name, ''), u_reo.username, c.reopened_by)
+                   ELSE NULL END AS reopened_by_name,
+              c.reopened_at, c.reopen_reason, c.notes
+       FROM financial_period_closings c
+       LEFT JOIN branches b ON b.id = c.branch_id
+       LEFT JOIN users u_app ON u_app.id = c.approved_by
+       LEFT JOIN users u_reo ON u_reo.id = c.reopened_by
+       WHERE c.id = $1 AND c.organization_id = $2
+       LIMIT 1`,
+      [cleanId, params.organizationId]
+    );
+    row = res.rows[0];
+  } catch (err: unknown) {
+    if (isPostgresUndefinedTableError(err)) {
+      throw new FinancialClosingRepoError('Financial period closing tables are not yet initialized.', 404);
+    }
+    throw err;
+  }
+
+  if (!row) {
+    throw new FinancialClosingRepoError('Financial period closing record not found.', 404);
+  }
+
+  // Enforce branch scope strictly for non-org-admins: cannot view org-wide or foreign-branch snapshots
+  if (!params.callerIsOrgAdmin) {
+    if (!params.callerBranchId || row.branch_id !== params.callerBranchId) {
+      throw new FinancialClosingRepoError(
+        'Access denied: You do not have permission to view this financial closing snapshot.',
+        403
+      );
+    }
+  }
+
+  const eventsRes = await pool.query<ClosingEventDto>(
+    `SELECT e.id, e.closing_id, e.action, e.actor_user_id,
+            COALESCE(NULLIF(u.name, ''), u.username, e.actor_user_id) AS actor_name,
+            e.reason, e.snapshot_hash, e.created_at
+     FROM financial_period_closing_events e
+     LEFT JOIN users u ON u.id = e.actor_user_id
+     WHERE e.closing_id = $1 AND e.organization_id = $2
+     ORDER BY e.created_at ASC`,
+    [row.id, params.organizationId]
+  );
+
+  return {
+    ...row,
+    events: eventsRes.rows,
+  };
 }

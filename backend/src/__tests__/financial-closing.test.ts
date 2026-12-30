@@ -8,6 +8,9 @@ import {
   pktYearBounds,
   reconcileAnnualFlowsFromMonths,
   getDailyClosingReport,
+  getMonthlyLedgerReport,
+  listFinancialPeriodClosings,
+  getFinancialPeriodClosingDetail,
   approveFinancialPeriodClosing,
   reopenFinancialPeriodClosing,
   FinancialClosingRepoError,
@@ -247,5 +250,257 @@ describe('Phase 1.1 — PKT Financial Closing Backend', () => {
     assert.ok(sql.includes("COALESCE(branch_id, '__ORG_WIDE__')"));
     assert.ok(sql.includes("WHERE status = 'CLOSED'"));
     assert.ok(sql.includes('financial_period_closing_events'));
+  });
+
+  it('reconciles monthly daily_breakdown returns, discounts, collections and supplier payments without placeholder zeros', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM sales s') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', gross_sales: '50000', discounts: '2000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM pos_direct_vouchers v') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', voucher_sales: '5000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM sales_returns sr') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', returns: '3000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM mobile_returns mr') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', returns: '1000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM customer_ledger_entries cle') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', collections: '18000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM supplier_ledger_entries sle') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', payments: '12000' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM expenses e') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', expenses: '2500' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM purchases p') && sql.includes('GROUP BY 1')) {
+        return { rows: [{ day: '2026-12-05', purchases: '20000' }], rowCount: 1 };
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    const monthly = await getMonthlyLedgerReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      year: 2026,
+      month: 12,
+    });
+
+    assert.equal(monthly.daily_breakdown.length, 1);
+    const day = monthly.daily_breakdown[0];
+    assert.equal(day.date_pkt, '2026-12-05');
+    assert.equal(day.invoiced_sales, 55000);
+    assert.equal(day.discounts, 2000);
+    assert.equal(day.sales_returns, 4000);
+    assert.equal(day.net_sales, 49000);
+    assert.equal(day.customer_collections, 18000);
+    assert.equal(day.supplier_payments, 12000);
+    assert.equal(day.operating_expenses, 2500);
+    assert.equal(day.purchases_total, 20000);
+  });
+
+  it('rejects approval with 409 when blocking ERROR reconciliation exception exists', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('WHERE branch_id IS NULL')) {
+        return { rows: [{ cnt: '2' }], rowCount: 1 };
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      () =>
+        approveFinancialPeriodClosing(pool, {
+          organizationId: 'org-1',
+          branchId: 'branch-1',
+          periodType: 'DAILY',
+          periodKey: '2026-12-20',
+          approvedBy: 'admin-1',
+        }),
+      (err: unknown) => err instanceof FinancialClosingRepoError && err.statusCode === 409
+    );
+  });
+
+  it('enforces branch isolation on frozen snapshot detail retrieval (GET /closings/:id)', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM financial_period_closings c')) {
+        return {
+          rows: [
+            {
+              id: 'close-org-1',
+              organization_id: 'org-1',
+              branch_id: null,
+              branch_name: 'All Branches (Consolidated)',
+              period_type: 'ANNUAL',
+              period_key: '2026',
+              status: 'CLOSED',
+              snapshot_json: { year: 2026, annual_flows: { net_sales_revenue: 999000 } },
+              carry_forward_json: { customer_receivables_dr: 50000 },
+              snapshot_hash: 'deadbeef',
+              exception_count: 0,
+              approved_by: 'admin-1',
+              approved_by_name: 'Imran Khan',
+              approved_at: '2027-01-01T00:00:00Z',
+              reopened_by: null,
+              reopened_by_name: null,
+              reopened_at: null,
+              reopen_reason: null,
+              notes: null,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('FROM financial_period_closing_events e')) {
+        return {
+          rows: [
+            {
+              id: 'evt-1',
+              closing_id: 'close-org-1',
+              action: 'APPROVED',
+              actor_user_id: 'admin-1',
+              actor_name: 'Imran Khan',
+              reason: null,
+              snapshot_hash: 'deadbeef',
+              created_at: '2027-01-01T00:00:00Z',
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    // Branch user cannot access org-wide snapshot
+    await assert.rejects(
+      () =>
+        getFinancialPeriodClosingDetail(pool, {
+          organizationId: 'org-1',
+          closingId: 'close-org-1',
+          callerIsOrgAdmin: false,
+          callerBranchId: 'branch-1',
+        }),
+      (err: unknown) => err instanceof FinancialClosingRepoError && err.statusCode === 403
+    );
+
+    // Org Admin retrieves frozen snapshot + append-only event trail
+    const detail = await getFinancialPeriodClosingDetail(pool, {
+      organizationId: 'org-1',
+      closingId: 'close-org-1',
+      callerIsOrgAdmin: true,
+      callerBranchId: null,
+    });
+    assert.equal(detail.snapshot_hash, 'deadbeef');
+    assert.equal(detail.events.length, 1);
+    assert.equal(detail.events[0].action, 'APPROVED');
+  });
+
+  it('Test A: propagates unexpected PostgreSQL errors from authoritative financial queries instead of returning zero', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM account_ledger_entries ale')) {
+        const err: any = new Error('canceling statement due to statement timeout');
+        err.code = '57014';
+        throw err;
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      () =>
+        getDailyClosingReport(pool, {
+          organizationId: 'org-1',
+          branchId: 'branch-1',
+          date: '2026-06-15',
+        }),
+      (err: any) => err?.code === '57014'
+    );
+  });
+
+  it('Test B: propagates 42P01 when an authoritative financial table is missing (no silent fallback)', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM cash_sessions cs') && sql.includes("cs.status = 'OPEN'")) {
+        const err: any = new Error('relation "cash_sessions" does not exist');
+        err.code = '42P01';
+        throw err;
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      () =>
+        getDailyClosingReport(pool, {
+          organizationId: 'org-1',
+          branchId: 'branch-1',
+          date: '2026-06-15',
+        }),
+      (err: any) => err?.code === '42P01'
+    );
+  });
+
+  it('Test C: supports pre-Migration-076 42P01 fallback strictly on optional financial_period_closings', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM financial_period_closings')) {
+        const err: any = new Error('relation "financial_period_closings" does not exist');
+        err.code = '42P01';
+        throw err;
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    const daily = await getDailyClosingReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-06-15',
+    });
+    assert.equal(daily.closing_record, null);
+
+    const history = await listFinancialPeriodClosings(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+    });
+    assert.deepEqual(history, []);
+  });
+
+  it('Test D: propagates non-42P01 errors from optional financial_period_closings table', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM financial_period_closings')) {
+        const err: any = new Error('permission denied for table financial_period_closings');
+        err.code = '42501';
+        throw err;
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      () =>
+        listFinancialPeriodClosings(pool, {
+          organizationId: 'org-1',
+          branchId: 'branch-1',
+        }),
+      (err: any) => err?.code === '42501'
+    );
+  });
+
+  it('Test E: rejects monthly ledger report when an authoritative daily_breakdown query fails', async () => {
+    const { pool } = makeMockPool(async (sql: string) => {
+      if (sql.includes('FROM sales_returns sr') && sql.includes('GROUP BY 1')) {
+        const err: any = new Error('permission denied for table sales_returns');
+        err.code = '42501';
+        throw err;
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      () =>
+        getMonthlyLedgerReport(pool, {
+          organizationId: 'org-1',
+          branchId: 'branch-1',
+          year: 2026,
+          month: 12,
+        }),
+      (err: any) => err?.code === '42501'
+    );
   });
 });
