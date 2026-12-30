@@ -456,7 +456,7 @@ async function computePeriodFlows(
       [organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
     ),
     pool.query<{ total: string; cnt: string }>(
-      `SELECT COALESCE(SUM(sle.debit), 0)::BIGINT AS total, COUNT(*)::BIGINT AS cnt
+      `SELECT COALESCE(SUM(sle.credit), 0)::BIGINT AS total, COUNT(*)::BIGINT AS cnt
        FROM supplier_ledger_entries sle
        LEFT JOIN users u ON u.id = sle.performed_by
        LEFT JOIN branches b ON b.id = u.branch_id
@@ -558,7 +558,7 @@ async function computeBalanceSheetAsOf(
     ),
     pool.query<{ payables: string }>(
       `WITH per_supplier AS (
-         SELECT sle.supplier_id, COALESCE(SUM(sle.credit) - SUM(sle.debit), 0)::BIGINT AS bal
+         SELECT sle.supplier_id, COALESCE(SUM(sle.debit) - SUM(sle.credit), 0)::BIGINT AS bal
          FROM supplier_ledger_entries sle
          LEFT JOIN users u ON u.id = sle.performed_by
          LEFT JOIN branches b ON b.id = u.branch_id
@@ -905,7 +905,7 @@ export async function getMonthlyLedgerReport(
     ),
     pool.query<{ day: string; payments: string }>(
       `SELECT to_char((sle.created_at::timestamptz AT TIME ZONE 'Asia/Karachi'), 'YYYY-MM-DD') AS day,
-              COALESCE(SUM(sle.debit), 0)::BIGINT AS payments
+              COALESCE(SUM(sle.credit), 0)::BIGINT AS payments
        FROM supplier_ledger_entries sle
        LEFT JOIN users u ON u.id = sle.performed_by
        LEFT JOIN branches b ON b.id = u.branch_id

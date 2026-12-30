@@ -503,4 +503,165 @@ describe('Phase 1.1 — PKT Financial Closing Backend', () => {
       (err: any) => err?.code === '42501'
     );
   });
+
+  // ── Sub-Stage 1A (P-2): Supplier Ledger Sign Convention Regression Suite ───
+  // Authoritative NMM supplier convention:
+  //   PURCHASE = DEBIT (increases payable)
+  //   PAYMENT  = CREDIT (reduces payable)
+  //   PAYABLE  = SUM(debit) - SUM(credit)
+
+  it('Sub-Stage 1A: computes supplier payable (SUM(debit)-SUM(credit)) and supplier payments (SUM(credit)) accurately across all scenarios', async () => {
+    interface LedgerRow {
+      supplier_id: string;
+      branch_id: string;
+      entry_type: 'PURCHASE' | 'PAYMENT';
+      debit: number;
+      credit: number;
+      created_at: string;
+    }
+
+    function buildSupplierLedgerPool(rows: LedgerRow[]) {
+      const capturedSql: string[] = [];
+      const { pool } = makeMockPool(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM supplier_ledger_entries sle')) {
+          capturedSql.push(sql);
+
+          // Assert exact corrected SQL expressions (never reversed debit/credit)
+          if (sql.includes('WITH per_supplier')) {
+            assert.ok(
+              sql.includes('SUM(sle.debit) - SUM(sle.credit)'),
+              'Supplier payables query must compute SUM(sle.debit) - SUM(sle.credit)'
+            );
+            const branchFilter = (params?.[1] as string | null) ?? null;
+            const asOfIso = String(params?.[2] ?? '');
+            const bySupplier = new Map<string, number>();
+            for (const r of rows) {
+              if (branchFilter && r.branch_id !== branchFilter) continue;
+              if (r.created_at >= asOfIso) continue;
+              bySupplier.set(r.supplier_id, (bySupplier.get(r.supplier_id) ?? 0) + (r.debit - r.credit));
+            }
+            let payables = 0;
+            for (const bal of bySupplier.values()) {
+              if (bal > 0) payables += bal;
+            }
+            return { rows: [{ payables: String(payables) }], rowCount: 1 };
+          }
+
+          if (sql.includes("sle.entry_type = 'PAYMENT'") && sql.includes('GROUP BY 1')) {
+            assert.ok(
+              sql.includes('SUM(sle.credit)'),
+              'Monthly daily_breakdown supplier payments must sum sle.credit'
+            );
+            const branchFilter = (params?.[1] as string | null) ?? null;
+            const startIso = String(params?.[2] ?? '');
+            const nextStartIso = String(params?.[3] ?? '');
+            const byDay = new Map<string, number>();
+            for (const r of rows) {
+              if (r.entry_type !== 'PAYMENT') continue;
+              if (branchFilter && r.branch_id !== branchFilter) continue;
+              if (r.created_at < startIso || r.created_at >= nextStartIso) continue;
+              const pktDay = new Date(Date.parse(r.created_at) + 5 * 3600 * 1000).toISOString().slice(0, 10);
+              byDay.set(pktDay, (byDay.get(pktDay) ?? 0) + r.credit);
+            }
+            return {
+              rows: Array.from(byDay.entries()).map(([day, payments]) => ({ day, payments: String(payments) })),
+              rowCount: byDay.size,
+            };
+          }
+
+          if (sql.includes("sle.entry_type = 'PAYMENT'")) {
+            assert.ok(
+              sql.includes('SUM(sle.credit)'),
+              'Period flow supplier payments must sum sle.credit'
+            );
+            const branchFilter = (params?.[1] as string | null) ?? null;
+            const startIso = String(params?.[2] ?? '');
+            const nextStartIso = String(params?.[3] ?? '');
+            let total = 0;
+            let cnt = 0;
+            for (const r of rows) {
+              if (r.entry_type !== 'PAYMENT') continue;
+              if (branchFilter && r.branch_id !== branchFilter) continue;
+              if (r.created_at < startIso || r.created_at >= nextStartIso) continue;
+              total += r.credit;
+              cnt += 1;
+            }
+            return { rows: [{ total: String(total), cnt: String(cnt) }], rowCount: 1 };
+          }
+        }
+        return { rows: [{}], rowCount: 0 };
+      });
+      return { pool, capturedSql };
+    }
+
+    // 1. Canonical example: Purchase debit Rs 12,000 - Payment credit Rs 3,200 = Rs 8,800 payable
+    //    Plus branch isolation (branch-2 entry excluded) & date filtering (2026-12-20 excluded from 2026-12-15)
+    const rows: LedgerRow[] = [
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PURCHASE', debit: 12000, credit: 0, created_at: '2026-12-15T06:00:00.000Z' },
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PAYMENT', debit: 0, credit: 3200, created_at: '2026-12-15T08:00:00.000Z' },
+      // Different branch (must be excluded when branchId = 'branch-1')
+      { supplier_id: 'sup-2', branch_id: 'branch-2', entry_type: 'PURCHASE', debit: 50000, credit: 0, created_at: '2026-12-15T07:00:00.000Z' },
+      { supplier_id: 'sup-2', branch_id: 'branch-2', entry_type: 'PAYMENT', debit: 0, credit: 10000, created_at: '2026-12-15T09:00:00.000Z' },
+      // Future date relative to 2026-12-15 (must be excluded from 2026-12-15, included in Dec 2026 monthly)
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PAYMENT', debit: 0, credit: 2000, created_at: '2026-12-20T08:00:00.000Z' },
+    ];
+
+    const { pool } = buildSupplierLedgerPool(rows);
+    const daily = await getDailyClosingReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-12-15',
+    });
+    assert.equal(daily.flows.supplier_payments, 3200);
+    assert.equal(daily.flows.supplier_payments_count, 1);
+    assert.equal(daily.closing_balances.supplier_payables, 8800);
+
+    const monthly = await getMonthlyLedgerReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      year: 2026,
+      month: 12,
+    });
+    assert.equal(monthly.flows.supplier_payments, 5200);
+    assert.equal(monthly.closing_balances.supplier_payables, 6800);
+    const dec15Row = monthly.daily_breakdown.find((d) => d.date_pkt === '2026-12-15');
+    const dec20Row = monthly.daily_breakdown.find((d) => d.date_pkt === '2026-12-20');
+    assert.equal(dec15Row?.supplier_payments, 3200);
+    assert.equal(dec20Row?.supplier_payments, 2000);
+
+    // 2. No supplier payments: payable equals total purchase debit
+    const { pool: noPayPool } = buildSupplierLedgerPool([
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PURCHASE', debit: 15000, credit: 0, created_at: '2026-12-15T06:00:00.000Z' },
+    ]);
+    const noPayDaily = await getDailyClosingReport(noPayPool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-12-15',
+    });
+    assert.equal(noPayDaily.flows.supplier_payments, 0);
+    assert.equal(noPayDaily.closing_balances.supplier_payables, 15000);
+
+    // 3. Fully paid supplier: payable equals 0
+    const { pool: paidPool } = buildSupplierLedgerPool([
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PURCHASE', debit: 9000, credit: 0, created_at: '2026-12-15T06:00:00.000Z' },
+      { supplier_id: 'sup-1', branch_id: 'branch-1', entry_type: 'PAYMENT', debit: 0, credit: 9000, created_at: '2026-12-15T07:00:00.000Z' },
+    ]);
+    const paidDaily = await getDailyClosingReport(paidPool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-12-15',
+    });
+    assert.equal(paidDaily.flows.supplier_payments, 9000);
+    assert.equal(paidDaily.closing_balances.supplier_payables, 0);
+
+    // 4. Zero-entry supplier: payable equals 0
+    const { pool: emptyPool } = buildSupplierLedgerPool([]);
+    const emptyDaily = await getDailyClosingReport(emptyPool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-12-15',
+    });
+    assert.equal(emptyDaily.flows.supplier_payments, 0);
+    assert.equal(emptyDaily.closing_balances.supplier_payables, 0);
+  });
 });
