@@ -58,6 +58,27 @@ export interface CloseCashSessionDto {
   notes?: string | null;
 }
 
+export interface CashInBreakdownDto {
+  sale_payments: number;
+  customer_payments: number;
+  repair_advances: number;
+  repair_settlements: number;
+  cash_adjustments: number;
+  reversals_in: number;
+  other_in: number;
+}
+
+export interface CashOutBreakdownDto {
+  supplier_payments: number;
+  cash_expenses: number;
+  mobile_purchases: number;
+  return_refunds: number;
+  exchange_refunds: number;
+  cash_adjustments: number;
+  reversals_out: number;
+  other_out: number;
+}
+
 export interface DailyCashSummaryDto {
   session_id: string | null;
   session_status: string;
@@ -74,6 +95,8 @@ export interface DailyCashSummaryDto {
   expected_closing_cash: number;
   actual_closing_cash: number | null;
   cash_variance: number | null;
+  cash_in_breakdown: CashInBreakdownDto;
+  cash_out_breakdown: CashOutBreakdownDto;
 }
 
 export interface RecordCashMovementDto {
@@ -323,10 +346,244 @@ export async function closeCashSession(
   }
 }
 
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/**
+ * Returns the current calendar date (YYYY-MM-DD) in Pakistan Standard Time
+ * (Asia/Karachi, UTC+05:00). Never relies on server-local timezone.
+ */
+export function getPktTodayYmd(nowMs: number = Date.now()): string {
+  const pkt = new Date(nowMs + PKT_OFFSET_MS);
+  return `${pkt.getUTCFullYear()}-${pad2(pkt.getUTCMonth() + 1)}-${pad2(pkt.getUTCDate())}`;
+}
+
+/**
+ * Strictly validates a YYYY-MM-DD calendar date and computes its canonical
+ * Asia/Karachi (UTC+05:00) half-open UTC ISO-8601 bounds [start_iso, next_start_iso).
+ */
+export function getPktDayBounds(ymd: string): {
+  date: string;
+  start_iso: string;
+  next_start_iso: string;
+} {
+  const trimmed = String(ymd ?? '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) {
+    throw new CashRepoError(`Invalid date '${ymd}'. Expected YYYY-MM-DD.`, 400);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth) {
+    throw new CashRepoError(`Calendar date '${ymd}' is out of range.`, 400);
+  }
+
+  const startMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0) - PKT_OFFSET_MS;
+  const nextStartMs = startMs + 86_400_000;
+  return {
+    date: trimmed,
+    start_iso: new Date(startMs).toISOString(),
+    next_start_iso: new Date(nextStartMs).toISOString(),
+  };
+}
+
+export interface CashMovementAggregateRow {
+  movement_type?: unknown;
+  direction?: unknown;
+  total?: unknown;
+  amount?: unknown;
+}
+
+export interface CashMovementAggregationResult {
+  cash_sales: number;
+  customer_payments: number;
+  supplier_payments: number;
+  cash_expenses: number;
+  cash_in_adjustments: number;
+  cash_out_adjustments: number;
+  total_cash_in: number;
+  total_cash_out: number;
+  cash_in_breakdown: CashInBreakdownDto;
+  cash_out_breakdown: CashOutBreakdownDto;
+}
+
+/**
+ * Pure shared aggregation helper for both OPEN-session and historical/no-session
+ * daily cash summary paths.
+ *
+ * - Strictly partitions valid IN and OUT rows into non-negative gross directional
+ *   buckets (`cash_in_breakdown` / `cash_out_breakdown`) so:
+ *     total_cash_in  === sum(cash_in_breakdown)
+ *     total_cash_out === sum(cash_out_breakdown)
+ * - Preserves all legacy top-level net/category fields separately without altering
+ *   their established semantics.
+ * - Rejects rows whose direction is neither 'IN' nor 'OUT' with a fail-closed
+ *   CashRepoError(500) so malformed financial records can never be silently omitted
+ *   or hidden behind apparently reconciled totals.
+ */
+export function aggregateCashMovements(
+  rows: ReadonlyArray<CashMovementAggregateRow>
+): CashMovementAggregationResult {
+  let cashSales = 0;
+  let customerPayments = 0;
+  let supplierPayments = 0;
+  let cashExpenses = 0;
+  let cashInAdjustments = 0;
+  let cashOutAdjustments = 0;
+
+  const cashInBreakdown: CashInBreakdownDto = {
+    sale_payments: 0,
+    customer_payments: 0,
+    repair_advances: 0,
+    repair_settlements: 0,
+    cash_adjustments: 0,
+    reversals_in: 0,
+    other_in: 0,
+  };
+
+  const cashOutBreakdown: CashOutBreakdownDto = {
+    supplier_payments: 0,
+    cash_expenses: 0,
+    mobile_purchases: 0,
+    return_refunds: 0,
+    exchange_refunds: 0,
+    cash_adjustments: 0,
+    reversals_out: 0,
+    other_out: 0,
+  };
+
+  for (const row of rows) {
+    const mType = typeof row.movement_type === 'string' ? row.movement_type.trim() : '';
+    const dir = typeof row.direction === 'string' ? row.direction.trim() : '';
+    const amt = Number(row.total ?? row.amount ?? 0);
+
+    if (dir !== 'IN' && dir !== 'OUT') {
+      throw new CashRepoError(
+        `Invalid cash movement direction '${String(row.direction)}' for movement_type '${mType || 'UNKNOWN'}'. Expected 'IN' or 'OUT'.`,
+        500
+      );
+    }
+
+    if (dir === 'IN') {
+      switch (mType) {
+        case 'SALE_PAYMENT':
+          cashInBreakdown.sale_payments += amt;
+          break;
+        case 'CUSTOMER_PAYMENT':
+          cashInBreakdown.customer_payments += amt;
+          break;
+        case 'REPAIR_ADVANCE':
+          cashInBreakdown.repair_advances += amt;
+          break;
+        case 'REPAIR_SETTLEMENT':
+          cashInBreakdown.repair_settlements += amt;
+          break;
+        case 'CASH_ADJUSTMENT':
+          cashInBreakdown.cash_adjustments += amt;
+          break;
+        case 'EXPENSE':
+        case 'SUPPLIER_PAYMENT':
+        case 'MOBILE_PURCHASE':
+        case 'RETURN_REFUND':
+        case 'EXCHANGE_REFUND':
+          cashInBreakdown.reversals_in += amt;
+          break;
+        default:
+          cashInBreakdown.other_in += amt;
+          break;
+      }
+    } else {
+      switch (mType) {
+        case 'SUPPLIER_PAYMENT':
+          cashOutBreakdown.supplier_payments += amt;
+          break;
+        case 'EXPENSE':
+          cashOutBreakdown.cash_expenses += amt;
+          break;
+        case 'MOBILE_PURCHASE':
+          cashOutBreakdown.mobile_purchases += amt;
+          break;
+        case 'RETURN_REFUND':
+          cashOutBreakdown.return_refunds += amt;
+          break;
+        case 'EXCHANGE_REFUND':
+          cashOutBreakdown.exchange_refunds += amt;
+          break;
+        case 'CASH_ADJUSTMENT':
+          cashOutBreakdown.cash_adjustments += amt;
+          break;
+        case 'SALE_PAYMENT':
+        case 'CUSTOMER_PAYMENT':
+        case 'REPAIR_ADVANCE':
+        case 'REPAIR_SETTLEMENT':
+          cashOutBreakdown.reversals_out += amt;
+          break;
+        default:
+          cashOutBreakdown.other_out += amt;
+          break;
+      }
+    }
+
+    // Legacy top-level category fields (preserved separately from gross breakdowns)
+    if (mType === 'SALE_PAYMENT') {
+      if (dir === 'IN') cashSales += amt; else cashSales -= amt;
+    } else if (mType === 'CUSTOMER_PAYMENT') {
+      customerPayments += amt;
+    } else if (mType === 'SUPPLIER_PAYMENT') {
+      supplierPayments += amt;
+    } else if (mType === 'EXPENSE') {
+      // DEFECT-01 FIX: OUT = new expense (add), IN = compensating reversal (subtract).
+      // Append-only cash movement ledger: cancellations and cash→non-cash edits
+      // insert a direction=IN row to reverse the original OUT expense.
+      if (dir === 'OUT') cashExpenses += amt; else cashExpenses -= amt;
+    } else if (mType === 'CASH_ADJUSTMENT') {
+      if (dir === 'IN') cashInAdjustments += amt; else cashOutAdjustments += amt;
+    }
+  }
+
+  const totalCashIn =
+    cashInBreakdown.sale_payments +
+    cashInBreakdown.customer_payments +
+    cashInBreakdown.repair_advances +
+    cashInBreakdown.repair_settlements +
+    cashInBreakdown.cash_adjustments +
+    cashInBreakdown.reversals_in +
+    cashInBreakdown.other_in;
+
+  const totalCashOut =
+    cashOutBreakdown.supplier_payments +
+    cashOutBreakdown.cash_expenses +
+    cashOutBreakdown.mobile_purchases +
+    cashOutBreakdown.return_refunds +
+    cashOutBreakdown.exchange_refunds +
+    cashOutBreakdown.cash_adjustments +
+    cashOutBreakdown.reversals_out +
+    cashOutBreakdown.other_out;
+
+  return {
+    cash_sales: cashSales,
+    customer_payments: customerPayments,
+    supplier_payments: supplierPayments,
+    cash_expenses: cashExpenses,
+    cash_in_adjustments: cashInAdjustments,
+    cash_out_adjustments: cashOutAdjustments,
+    total_cash_in: totalCashIn,
+    total_cash_out: totalCashOut,
+    cash_in_breakdown: cashInBreakdown,
+    cash_out_breakdown: cashOutBreakdown,
+  };
+}
+
 export async function getDailySummary(
   pool: Pool,
   branchId: string,
-  targetDate?: string | null
+  targetDate?: string | null,
+  nowMs?: number
 ): Promise<DailyCashSummaryDto> {
   // CASH-2 FIX (P1): When no explicit historical date is requested, prioritise the
   // branch's current OPEN session regardless of its business_date.  The prior
@@ -352,65 +609,35 @@ export async function getDailySummary(
         [sessionId]
       );
 
-      let cashSales = 0;
-      let customerPayments = 0;
-      let supplierPayments = 0;
-      let cashExpenses = 0;
-      let cashInAdjustments = 0;
-      let cashOutAdjustments = 0;
-      let totalCashIn = 0;
-      let totalCashOut = 0;
-
-      for (const row of mvRes.rows) {
-        const mType = (row['movement_type'] as string) || '';
-        const dir = (row['direction'] as string) || '';
-        const amt = Number(row['total'] ?? 0);
-
-        if (dir === 'IN') { totalCashIn += amt; }
-        else if (dir === 'OUT') { totalCashOut += amt; }
-
-        if (mType === 'SALE_PAYMENT') {
-          if (dir === 'IN') cashSales += amt; else cashSales -= amt;
-        } else if (mType === 'CUSTOMER_PAYMENT') {
-          customerPayments += amt;
-        } else if (mType === 'SUPPLIER_PAYMENT') {
-          supplierPayments += amt;
-        } else if (mType === 'EXPENSE') {
-          // DEFECT-01 FIX: OUT = new expense (add), IN = compensating reversal (subtract).
-          // Append-only cash movement ledger: cancellations and cash→non-cash edits
-          // insert a direction=IN row to reverse the original OUT expense.
-          if (dir === 'OUT') cashExpenses += amt; else cashExpenses -= amt;
-        } else if (mType === 'CASH_ADJUSTMENT') {
-          if (dir === 'IN') cashInAdjustments += amt; else cashOutAdjustments += amt;
-        }
-      }
-
-      const expectedClosingCash = openingCash + totalCashIn - totalCashOut;
+      const agg = aggregateCashMovements(mvRes.rows as CashMovementAggregateRow[]);
+      const expectedClosingCash = openingCash + agg.total_cash_in - agg.total_cash_out;
 
       return {
         session_id: sessionId,
         session_status: sessionStatus,
         business_date: businessDate,
         opening_cash: openingCash,
-        cash_sales: cashSales,
-        customer_payments: customerPayments,
-        supplier_payments: supplierPayments,
-        cash_expenses: cashExpenses,
-        cash_in_adjustments: cashInAdjustments,
-        cash_out_adjustments: cashOutAdjustments,
-        total_cash_in: totalCashIn,
-        total_cash_out: totalCashOut,
+        cash_sales: agg.cash_sales,
+        customer_payments: agg.customer_payments,
+        supplier_payments: agg.supplier_payments,
+        cash_expenses: agg.cash_expenses,
+        cash_in_adjustments: agg.cash_in_adjustments,
+        cash_out_adjustments: agg.cash_out_adjustments,
+        total_cash_in: agg.total_cash_in,
+        total_cash_out: agg.total_cash_out,
         expected_closing_cash: expectedClosingCash,
         actual_closing_cash: actualClosingCash,
         cash_variance: variance != null ? variance : (actualClosingCash != null ? actualClosingCash - expectedClosingCash : null),
+        cash_in_breakdown: agg.cash_in_breakdown,
+        cash_out_breakdown: agg.cash_out_breakdown,
       };
     }
   }
 
-  // Historical date path: used when (a) an explicit targetDate is provided, or
-  // (b) no OPEN session exists for this branch.  Behaviour is unchanged from the
-  // original implementation so historical reports are unaffected.
-  const date = targetDate || new Date().toISOString().slice(0, 10);
+  // Historical / no-session path: uses strict Asia/Karachi (PKT, UTC+05:00)
+  // calendar dates and half-open [start_iso, next_start_iso) UTC ISO-8601 bounds.
+  const rawDate = targetDate ?? getPktTodayYmd(nowMs);
+  const { date, start_iso: startIso, next_start_iso: nextStartIso } = getPktDayBounds(rawDate);
 
   const sessRes = await pool.query(
     'SELECT * FROM cash_sessions WHERE branch_id = $1 AND business_date = $2 ORDER BY opened_at DESC LIMIT 1',
@@ -432,65 +659,34 @@ export async function getDailySummary(
     variance = s['cash_variance'] != null ? Number(s['cash_variance']) : null;
   }
 
-  const startTs = `${date}T00:00:00.000Z`;
-  const endTs = `${date}T23:59:59.999Z`;
-
   const mvQuery = sessionId
     ? 'SELECT movement_type, direction, COALESCE(SUM(amount), 0)::BIGINT AS total FROM cash_movements WHERE session_id = $1 GROUP BY movement_type, direction'
-    : 'SELECT movement_type, direction, COALESCE(SUM(amount), 0)::BIGINT AS total FROM cash_movements WHERE branch_id = $1 AND created_at >= $2 AND created_at <= $3 GROUP BY movement_type, direction';
+    : 'SELECT movement_type, direction, COALESCE(SUM(amount), 0)::BIGINT AS total FROM cash_movements WHERE branch_id = $1 AND created_at >= $2 AND created_at < $3 GROUP BY movement_type, direction';
 
-  const mvParams = sessionId ? [sessionId] : [branchId, startTs, endTs];
+  const mvParams = sessionId ? [sessionId] : [branchId, startIso, nextStartIso];
   const mvRes = await pool.query(mvQuery, mvParams);
 
-  let cashSales = 0;
-  let customerPayments = 0;
-  let supplierPayments = 0;
-  let cashExpenses = 0;
-  let cashInAdjustments = 0;
-  let cashOutAdjustments = 0;
-  let totalCashIn = 0;
-  let totalCashOut = 0;
-
-  for (const row of mvRes.rows) {
-    const mType = (row['movement_type'] as string) || '';
-    const dir = (row['direction'] as string) || '';
-    const amt = Number(row['total'] ?? 0);
-
-    if (dir === 'IN') { totalCashIn += amt; }
-    else if (dir === 'OUT') { totalCashOut += amt; }
-
-    if (mType === 'SALE_PAYMENT') {
-      if (dir === 'IN') cashSales += amt; else cashSales -= amt;
-    } else if (mType === 'CUSTOMER_PAYMENT') {
-      customerPayments += amt;
-    } else if (mType === 'SUPPLIER_PAYMENT') {
-      supplierPayments += amt;
-    } else if (mType === 'EXPENSE') {
-      // DEFECT-01 FIX: OUT = new expense (add), IN = compensating reversal (subtract).
-      if (dir === 'OUT') cashExpenses += amt; else cashExpenses -= amt;
-    } else if (mType === 'CASH_ADJUSTMENT') {
-      if (dir === 'IN') cashInAdjustments += amt; else cashOutAdjustments += amt;
-    }
-  }
-
-  const expectedClosingCash = openingCash + totalCashIn - totalCashOut;
+  const agg = aggregateCashMovements(mvRes.rows as CashMovementAggregateRow[]);
+  const expectedClosingCash = openingCash + agg.total_cash_in - agg.total_cash_out;
 
   return {
     session_id: sessionId,
     session_status: sessionStatus,
     business_date: date,
     opening_cash: openingCash,
-    cash_sales: cashSales,
-    customer_payments: customerPayments,
-    supplier_payments: supplierPayments,
-    cash_expenses: cashExpenses,
-    cash_in_adjustments: cashInAdjustments,
-    cash_out_adjustments: cashOutAdjustments,
-    total_cash_in: totalCashIn,
-    total_cash_out: totalCashOut,
+    cash_sales: agg.cash_sales,
+    customer_payments: agg.customer_payments,
+    supplier_payments: agg.supplier_payments,
+    cash_expenses: agg.cash_expenses,
+    cash_in_adjustments: agg.cash_in_adjustments,
+    cash_out_adjustments: agg.cash_out_adjustments,
+    total_cash_in: agg.total_cash_in,
+    total_cash_out: agg.total_cash_out,
     expected_closing_cash: expectedClosingCash,
     actual_closing_cash: actualClosingCash,
     cash_variance: variance != null ? variance : (actualClosingCash != null ? actualClosingCash - expectedClosingCash : null),
+    cash_in_breakdown: agg.cash_in_breakdown,
+    cash_out_breakdown: agg.cash_out_breakdown,
   };
 }
 
