@@ -440,7 +440,8 @@ async function computePeriodFlows(
        JOIN branches b ON b.id = p.branch_id
        WHERE b.organization_id = $1
          AND ($2::text IS NULL OR p.branch_id = $2)
-         AND p.status != 'CANCELLED'
+         AND p.status = 'COMPLETED'
+         AND COALESCE(p.invoice_stage, 'RECEIVED_INVENTORY') != 'DEMAND_DRAFT'
          AND p.created_at >= $3 AND p.created_at < $4`,
       [organizationId, branchId, bounds.start_iso, bounds.next_start_iso]
     ),
@@ -885,7 +886,8 @@ export async function getMonthlyLedgerReport(
        JOIN branches b ON b.id = p.branch_id
        WHERE b.organization_id = $1
          AND ($2::text IS NULL OR p.branch_id = $2)
-         AND p.status != 'CANCELLED'
+         AND p.status = 'COMPLETED'
+         AND COALESCE(p.invoice_stage, 'RECEIVED_INVENTORY') != 'DEMAND_DRAFT'
          AND p.created_at >= $3 AND p.created_at < $4
        GROUP BY 1 ORDER BY 1`,
       [params.organizationId, branchId, bounds.start_iso, bounds.next_start_iso]

@@ -9,6 +9,7 @@ import {
   reconcileAnnualFlowsFromMonths,
   getDailyClosingReport,
   getMonthlyLedgerReport,
+  getAnnualClosingReport,
   listFinancialPeriodClosings,
   getFinancialPeriodClosingDetail,
   approveFinancialPeriodClosing,
@@ -663,5 +664,123 @@ describe('Phase 1.1 — PKT Financial Closing Backend', () => {
     });
     assert.equal(emptyDaily.flows.supplier_payments, 0);
     assert.equal(emptyDaily.closing_balances.supplier_payables, 0);
+  });
+
+  // ── Stage 1E-1C Regression Tests: Financial Closing DRAFT Purchase Exclusion ──
+  it('Stage 1E-1C: excludes DRAFT, CANCELLED, and DEMAND_DRAFT purchases while including COMPLETED and legacy NULL-stage purchases across daily, monthly, and annual closing', async () => {
+    interface MockPurchaseRow {
+      id: string;
+      organization_id: string;
+      branch_id: string;
+      status: 'DRAFT' | 'COMPLETED' | 'CANCELLED';
+      invoice_stage: 'DEMAND_DRAFT' | 'RECEIVED_INVENTORY' | null;
+      total_amount: number;
+      paid_amount: number;
+      created_at: string;
+    }
+
+    const purchaseRows: MockPurchaseRow[] = [
+      // Dec 15 — valid COMPLETED + RECEIVED_INVENTORY (INCLUDED)
+      { id: 'p-1', organization_id: 'org-1', branch_id: 'branch-1', status: 'COMPLETED', invoice_stage: 'RECEIVED_INVENTORY', total_amount: 50000, paid_amount: 20000, created_at: '2026-12-15T06:00:00.000Z' },
+      // Dec 15 — DRAFT + DEMAND_DRAFT (EXCLUDED)
+      { id: 'p-2', organization_id: 'org-1', branch_id: 'branch-1', status: 'DRAFT', invoice_stage: 'DEMAND_DRAFT', total_amount: 120000, paid_amount: 0, created_at: '2026-12-15T07:00:00.000Z' },
+      // Dec 15 — CANCELLED (EXCLUDED)
+      { id: 'p-3', organization_id: 'org-1', branch_id: 'branch-1', status: 'CANCELLED', invoice_stage: 'RECEIVED_INVENTORY', total_amount: 40000, paid_amount: 0, created_at: '2026-12-15T08:00:00.000Z' },
+      // Dec 15 — defensive guard: COMPLETED carrying DEMAND_DRAFT stage (EXCLUDED)
+      { id: 'p-4', organization_id: 'org-1', branch_id: 'branch-1', status: 'COMPLETED', invoice_stage: 'DEMAND_DRAFT', total_amount: 35000, paid_amount: 0, created_at: '2026-12-15T09:00:00.000Z' },
+      // Dec 20 — legacy pre-057 COMPLETED row with NULL invoice_stage (INCLUDED)
+      { id: 'p-5', organization_id: 'org-1', branch_id: 'branch-1', status: 'COMPLETED', invoice_stage: null, total_amount: 25000, paid_amount: 25000, created_at: '2026-12-20T06:00:00.000Z' },
+      // Mar 10 — valid COMPLETED + RECEIVED_INVENTORY for Annual reconciliation (INCLUDED)
+      { id: 'p-6', organization_id: 'org-1', branch_id: 'branch-1', status: 'COMPLETED', invoice_stage: 'RECEIVED_INVENTORY', total_amount: 80000, paid_amount: 50000, created_at: '2026-03-10T06:00:00.000Z' },
+      // Mar 10 — DRAFT + DEMAND_DRAFT (EXCLUDED from March & Annual)
+      { id: 'p-7', organization_id: 'org-1', branch_id: 'branch-1', status: 'DRAFT', invoice_stage: 'DEMAND_DRAFT', total_amount: 90000, paid_amount: 0, created_at: '2026-03-10T07:00:00.000Z' },
+      // Dec 15 — different branch (EXCLUDED when branchId = 'branch-1')
+      { id: 'p-8', organization_id: 'org-1', branch_id: 'branch-2', status: 'COMPLETED', invoice_stage: 'RECEIVED_INVENTORY', total_amount: 70000, paid_amount: 70000, created_at: '2026-12-15T10:00:00.000Z' },
+    ];
+
+    function filterByEmittedSql(sql: string, params: unknown[]): MockPurchaseRow[] {
+      const orgId = String(params[0] ?? '');
+      const branchId = (params[1] as string | null) ?? null;
+      const startIso = String(params[2] ?? '');
+      const nextStartIso = String(params[3] ?? '');
+      const requiresCompleted = sql.includes("p.status = 'COMPLETED'");
+      const excludesCancelledOnly = sql.includes("p.status != 'CANCELLED'");
+      const excludesDemandDraftStage = sql.includes("COALESCE(p.invoice_stage, 'RECEIVED_INVENTORY') != 'DEMAND_DRAFT'");
+
+      return purchaseRows.filter((r) => {
+        if (r.organization_id !== orgId) return false;
+        if (branchId && r.branch_id !== branchId) return false;
+        if (r.created_at < startIso || r.created_at >= nextStartIso) return false;
+        if (requiresCompleted && r.status !== 'COMPLETED') return false;
+        if (excludesCancelledOnly && r.status === 'CANCELLED') return false;
+        if (excludesDemandDraftStage && (r.invoice_stage ?? 'RECEIVED_INVENTORY') === 'DEMAND_DRAFT') return false;
+        return true;
+      });
+    }
+
+    const { pool } = makeMockPool(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM purchases p')) {
+        const matched = filterByEmittedSql(sql, params);
+        if (sql.includes('GROUP BY 1')) {
+          const byDay = new Map<string, number>();
+          for (const r of matched) {
+            const pktDay = new Date(Date.parse(r.created_at) + 5 * 3600 * 1000).toISOString().slice(0, 10);
+            byDay.set(pktDay, (byDay.get(pktDay) ?? 0) + r.total_amount);
+          }
+          return {
+            rows: Array.from(byDay.entries()).map(([day, purchases]) => ({ day, purchases: String(purchases) })),
+            rowCount: byDay.size,
+          };
+        }
+        const total = matched.reduce((acc, r) => acc + r.total_amount, 0);
+        const paid = matched.reduce((acc, r) => acc + r.paid_amount, 0);
+        const credit = matched.reduce((acc, r) => acc + Math.max(r.total_amount - r.paid_amount, 0), 0);
+        return {
+          rows: [{ total: String(total), paid: String(paid), credit: String(credit), cnt: String(matched.length) }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [{}], rowCount: 0 };
+    });
+
+    // 1. Daily Closing (2026-12-15, branch-1): ONLY p-1 (50k total, 20k paid, 30k credit, count 1)
+    const daily = await getDailyClosingReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      date: '2026-12-15',
+    });
+    assert.equal(daily.flows.purchases_total, 50000);
+    assert.equal(daily.flows.purchases_paid_at_receipt, 20000);
+    assert.equal(daily.flows.purchases_credit_created, 30000);
+    assert.equal(daily.flows.purchases_count, 1);
+
+    // 2. Monthly Ledger (2026-12, branch-1): p-1 (50k) + legacy NULL-stage p-5 (25k) = 75k total, 45k paid, 30k credit, count 2
+    const monthly = await getMonthlyLedgerReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      year: 2026,
+      month: 12,
+    });
+    assert.equal(monthly.flows.purchases_total, 75000);
+    assert.equal(monthly.flows.purchases_paid_at_receipt, 45000);
+    assert.equal(monthly.flows.purchases_credit_created, 30000);
+    assert.equal(monthly.flows.purchases_count, 2);
+    assert.equal(monthly.daily_breakdown.find((d) => d.date_pkt === '2026-12-15')?.purchases_total, 50000);
+    assert.equal(monthly.daily_breakdown.find((d) => d.date_pkt === '2026-12-20')?.purchases_total, 25000);
+
+    // 3. Annual Summary (2026, branch-1): Mar p-6 (80k) + Dec p-1 (50k) + Dec p-5 (25k) = 155k total, 95k paid, 60k credit, count 3
+    const annual = await getAnnualClosingReport(pool, {
+      organizationId: 'org-1',
+      branchId: 'branch-1',
+      year: 2026,
+    });
+    assert.equal(annual.months[2].flows.purchases_total, 80000);
+    assert.equal(annual.months[2].flows.purchases_count, 1);
+    assert.equal(annual.months[11].flows.purchases_total, 75000);
+    assert.equal(annual.months[11].flows.purchases_count, 2);
+    assert.equal(annual.annual_flows.purchases_total, 155000);
+    assert.equal(annual.annual_flows.purchases_paid_at_receipt, 95000);
+    assert.equal(annual.annual_flows.purchases_credit_created, 60000);
+    assert.equal(annual.annual_flows.purchases_count, 3);
   });
 });
