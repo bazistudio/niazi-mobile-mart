@@ -23,6 +23,7 @@ import {
   executeMobileSale,
   MobileSaleRepoError,
   normalizeMobileSalePaymentAccountId,
+  normalizeMobileSalePaymentMethod,
 } from '../repositories/mobile_sale.repo';
 
 const ORG_ID = '00000000-0000-0000-0000-000000000001';
@@ -163,12 +164,12 @@ describe('Stage 1D-1 (M-1) — Mobile POS Digital Account Posting', () => {
   });
 
   for (const tc of [
-    { method: 'EASYPAISA' as const, acctId: ACCT_EASYPAISA, acctType: 'EASYPAISA', opening: 5000, lastBal: null, expectedAfter: 85000 },
-    { method: 'JAZZCASH' as const, acctId: ACCT_JAZZCASH, acctType: 'JAZZCASH', opening: 3000, lastBal: 12000, expectedAfter: 92000 },
-    { method: 'BANK_TRANSFER' as const, acctId: ACCT_BANK, acctType: 'BANK', opening: 50000, lastBal: null, expectedAfter: 130000 },
-    { method: 'BANK' as const, acctId: ACCT_BANK, acctType: 'BANK', opening: 10000, lastBal: 25000, expectedAfter: 105000 },
+    { method: 'EASYPAISA' as const, persistedMethod: 'EASYPAISA', acctId: ACCT_EASYPAISA, acctType: 'EASYPAISA', opening: 5000, lastBal: null, expectedAfter: 85000 },
+    { method: 'JAZZCASH' as const, persistedMethod: 'JAZZCASH', acctId: ACCT_JAZZCASH, acctType: 'JAZZCASH', opening: 3000, lastBal: 12000, expectedAfter: 92000 },
+    { method: 'BANK_TRANSFER' as const, persistedMethod: 'BANK_TRANSFER', acctId: ACCT_BANK, acctType: 'BANK', opening: 50000, lastBal: null, expectedAfter: 130000 },
+    { method: 'BANK' as const, persistedMethod: 'BANK_TRANSFER', acctId: ACCT_BANK, acctType: 'BANK', opening: 10000, lastBal: 25000, expectedAfter: 105000 },
   ]) {
-    test(`2. Digital method ${tc.method} posts POS_INFLOW IN ledger entry, persists account_id, and computes balance_after`, async () => {
+    test(`2. Digital method ${tc.method} posts POS_INFLOW IN ledger entry, persists ${tc.persistedMethod} & account_id, and computes balance_after`, async () => {
       const { pool, queries } = createMobileSaleMockPool({
         hasOpenCashSession: false, // Digital-only does not require cash session
         accounts: {
@@ -200,6 +201,7 @@ describe('Stage 1D-1 (M-1) — Mobile POS Digital Account Posting', () => {
       const cmInserts = queries.filter((q) => q.sql.includes('INSERT INTO cash_movements'));
 
       assert.equal(spInserts.length, 1);
+      assert.equal(spInserts[0]!.params?.[3], tc.persistedMethod, `sale_payments.payment_method must persist as ${tc.persistedMethod}`);
       assert.equal(spInserts[0]!.params?.[6], tc.acctId);
       assert.equal(cmInserts.length, 0);
       assert.equal(aleInserts.length, 1);
@@ -490,7 +492,11 @@ describe('Stage 1D-1 (M-1) — Mobile POS Digital Account Posting', () => {
     }
   });
 
-  test('8. Idempotency payload hash includes normalized accountId and normalizes CASH accountId to NULL', () => {
+  test('8. Idempotency payload hash includes normalized accountId, canonicalizes BANK == BANK_TRANSFER, and normalizes CASH accountId to NULL', () => {
+    assert.equal(normalizeMobileSalePaymentMethod('BANK'), 'BANK_TRANSFER');
+    assert.equal(normalizeMobileSalePaymentMethod('bank'), 'BANK_TRANSFER');
+    assert.equal(normalizeMobileSalePaymentMethod('BANK_TRANSFER'), 'BANK_TRANSFER');
+    assert.equal(normalizeMobileSalePaymentMethod('CASH'), 'CASH');
     assert.equal(normalizeMobileSalePaymentAccountId({ method: 'CASH', accountId: ACCT_BANK }), null);
     assert.equal(normalizeMobileSalePaymentAccountId({ method: 'JAZZCASH', account_id: ` ${ACCT_JAZZCASH} ` }), ACCT_JAZZCASH);
 
@@ -506,13 +512,30 @@ describe('Stage 1D-1 (M-1) — Mobile POS Digital Account Posting', () => {
       items: [{ deviceId: 'dev-1', salePrice: 80000 }],
       payments: [{ method: 'JAZZCASH' as const, amount: 80000, accountId: ACCT_EASYPAISA }],
     };
+    const diffAmountDto = {
+      items: [{ deviceId: 'dev-1', salePrice: 80000 }],
+      payments: [{ method: 'JAZZCASH' as const, amount: 75000, accountId: ACCT_JAZZCASH }],
+    };
 
     const h1 = computeMobilePayloadHash(baseDto, BRANCH_ID);
     const h2 = computeMobilePayloadHash(sameViaSnakeCase, BRANCH_ID);
     const h3 = computeMobilePayloadHash(diffAccountDto, BRANCH_ID);
+    const h4 = computeMobilePayloadHash(diffAmountDto, BRANCH_ID);
 
     assert.equal(h1, h2, 'camelCase and snake_case account IDs must hash identically');
     assert.notEqual(h1, h3, 'Different target account IDs must produce different payload hashes');
+    assert.notEqual(h1, h4, 'Different payment amounts must produce different payload hashes');
+
+    // Canonical equivalence: BANK and BANK_TRANSFER must hash identically
+    const bankHash = computeMobilePayloadHash(
+      { items: [{ deviceId: 'dev-1', salePrice: 80000 }], payments: [{ method: 'BANK', amount: 80000, accountId: ACCT_BANK }] },
+      BRANCH_ID
+    );
+    const bankTransferHash = computeMobilePayloadHash(
+      { items: [{ deviceId: 'dev-1', salePrice: 80000 }], payments: [{ method: 'BANK_TRANSFER', amount: 80000, accountId: ACCT_BANK }] },
+      BRANCH_ID
+    );
+    assert.equal(bankHash, bankTransferHash, 'BANK and BANK_TRANSFER must produce identical canonical payload hashes');
 
     const cash1 = computeMobilePayloadHash(
       { items: [{ deviceId: 'dev-1', salePrice: 80000 }], payments: [{ method: 'CASH', amount: 80000 }] },

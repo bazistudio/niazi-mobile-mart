@@ -57,6 +57,20 @@ const METHOD_TO_EXPECTED_ACCOUNT_TYPE: Record<string, string> = {
 };
 
 /**
+ * Canonicalizes a Mobile POS payment method to match the PostgreSQL
+ * `sale_payments_payment_method_check` constraint (matching sale.repo.ts):
+ *   BANK -> BANK_TRANSFER
+ * Business account type validation remains separate (`BANK_TRANSFER` -> `BANK`).
+ */
+export function normalizeMobileSalePaymentMethod(method: string | null | undefined): string {
+  const upper = String(method ?? '').trim().toUpperCase();
+  if (upper === 'BANK') {
+    return 'BANK_TRANSFER';
+  }
+  return upper;
+}
+
+/**
  * Normalizes a payment leg's target business account ID.
  * - Non-digital methods (including CASH, CREDIT, CARD, OTHER) always normalize to null.
  * - Digital methods (EASYPAISA, JAZZCASH, BANK_TRANSFER, BANK) accept camelCase `accountId`
@@ -65,7 +79,7 @@ const METHOD_TO_EXPECTED_ACCOUNT_TYPE: Record<string, string> = {
 export function normalizeMobileSalePaymentAccountId(
   p: Pick<MobileSalePaymentInput, 'method' | 'accountId' | 'account_id'>
 ): string | null {
-  const method = String(p.method ?? '').trim().toUpperCase();
+  const method = normalizeMobileSalePaymentMethod(p.method);
   if (!DIGITAL_MOBILE_SALE_METHODS.has(method)) {
     return null;
   }
@@ -194,7 +208,7 @@ export function computeMobilePayloadHash(dto: CompleteMobileSaleDto, authoritati
       })),
     payments: dto.payments
       ? dto.payments.map((p) => ({
-          method: String(p.method ?? '').trim().toUpperCase(),
+          method: normalizeMobileSalePaymentMethod(p.method),
           amount: p.amount,
           accountId: normalizeMobileSalePaymentAccountId(p),
         }))
@@ -749,7 +763,7 @@ export async function executeMobileSale(
         );
       }
       if (p.amount > 0) {
-        const normalizedMethod = String(p.method ?? '').trim().toUpperCase();
+        const normalizedMethod = normalizeMobileSalePaymentMethod(p.method);
         if (normalizedMethod === 'CREDIT') {
           // Handled via ledger allocation
           continue;
