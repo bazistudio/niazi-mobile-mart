@@ -1601,7 +1601,34 @@ export async function updateOrReceivePurchaseDraft(
       totalDiscount += Math.round(Number(line.discount ?? 0));
     }
     const totalAmount = Math.max(0, subtotal - totalDiscount);
-    const effectivePaid = targetStage === 'DEMAND_DRAFT' ? 0 : Math.min(paidAmount, totalAmount);
+    const digitalPurchaseMethods = new Set(['BANK', 'BANK_TRANSFER', 'EASYPAISA', 'JAZZCASH']);
+    const methodToExpectedAccountType: Record<string, string> = {
+      BANK: 'BANK',
+      BANK_TRANSFER: 'BANK',
+      EASYPAISA: 'EASYPAISA',
+      JAZZCASH: 'JAZZCASH',
+    };
+
+    // Resolve single-method or multi-leg payment breakdown when receiving inventory
+    const normalizedInputLegs =
+      targetStage === 'RECEIVED_INVENTORY' && Array.isArray(dto.payments) && dto.payments.length > 0
+        ? dto.payments
+            .map((p) => ({
+              method: String(p.payment_method || p.method || 'CASH').trim().toUpperCase(),
+              amount: Math.round(Number(p.amount || 0)),
+              account_id: p.account_id?.trim() || null,
+              reference_number: p.reference_number?.trim() || null,
+            }))
+            .filter((p) => p.amount > 0)
+        : [];
+
+    const rawEffectivePaid =
+      targetStage === 'DEMAND_DRAFT'
+        ? 0
+        : normalizedInputLegs.length > 0
+          ? normalizedInputLegs.reduce((sum, leg) => sum + leg.amount, 0)
+          : paidAmount;
+    const effectivePaid = Math.min(rawEffectivePaid, totalAmount);
     const effectiveCredit = totalAmount - effectivePaid;
     const paymentStatus: 'PAID' | 'PARTIALLY_PAID' | 'UNPAID' =
       targetStage === 'DEMAND_DRAFT'
@@ -1612,13 +1639,22 @@ export async function updateOrReceivePurchaseDraft(
             ? 'PARTIALLY_PAID'
             : 'UNPAID';
 
+    const resolvedHeaderPaymentMethod =
+      normalizedInputLegs.length > 0
+        ? normalizedInputLegs[0].method
+        : String(dto.payment_method ?? 'CASH').trim().toUpperCase();
+    const resolvedHeaderAccountId =
+      normalizedInputLegs.length > 0
+        ? normalizedInputLegs[0].account_id
+        : dto.account_id?.trim() || null;
+
     // Update the SAME purchase header (no duplicate header!)
     await client.query(
       `UPDATE purchases
        SET subtotal = $1, discount = $2, total_amount = $3,
            paid_amount = $4, credit_amount = $5, payment_status = $6,
            status = $7, invoice_stage = $8, notes = COALESCE($9, notes),
-           payment_method = $10, account_id = COALESCE($11, account_id),
+           payment_method = $10, account_id = $11,
            supplier_invoice_number = COALESCE($12, supplier_invoice_number),
            updated_at = $13
        WHERE id = $14`,
@@ -1628,8 +1664,8 @@ export async function updateOrReceivePurchaseDraft(
         targetStage === 'DEMAND_DRAFT' ? 'DRAFT' : 'COMPLETED',
         targetStage,
         dto.notes ?? null,
-        (dto.payment_method ?? 'CASH').toUpperCase(),
-        dto.account_id ?? null,
+        resolvedHeaderPaymentMethod,
+        resolvedHeaderPaymentMethod === 'CASH' ? null : resolvedHeaderAccountId,
         dto.supplier_invoice_ref?.trim() || null,
         now,
         purchaseId.trim(),
@@ -1730,31 +1766,148 @@ export async function updateOrReceivePurchaseDraft(
 
     let finalBalance = balanceAfterDebit;
     if (effectivePaid > 0) {
-      finalBalance = balanceAfterDebit - effectivePaid;
-      await client.query(
-        `INSERT INTO supplier_ledger_entries (
-           id, supplier_id, reference_id, reference_number, entry_type,
-           debit, credit, balance_after, description, performed_by, created_at
-         ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
-        [uuidv4(), supplierId, purchaseId.trim(), purchaseNumber, effectivePaid, finalBalance, `Purchase payment ${purchaseNumber}`, performedBy ?? null, now]
-      );
+      const paymentLegs =
+        normalizedInputLegs.length > 0
+          ? normalizedInputLegs
+          : [
+              {
+                method: resolvedHeaderPaymentMethod,
+                amount: effectivePaid,
+                account_id: resolvedHeaderAccountId,
+                reference_number: dto.payment_reference?.trim() || null,
+              },
+            ];
 
-      if ((dto.payment_method ?? 'CASH').toUpperCase() === 'CASH') {
-        const sessionRes = await client.query(
-          `SELECT id FROM cash_sessions WHERE status = 'OPEN' AND branch_id = $1 LIMIT 1`,
-          [branchId]
-        );
-        if (!sessionRes.rowCount || sessionRes.rowCount === 0) {
-          throw new PurchaseRepoError('No open cash session found for this branch.', 400);
-        }
+      const branchOrgRes = await client.query<{ organization_id: string }>(
+        `SELECT organization_id FROM branches WHERE id = $1`,
+        [branchId]
+      );
+      const branchOrgId = branchOrgRes.rows[0]?.organization_id ?? null;
+
+      let remainingToAllocate = effectivePaid;
+      let runningBal = balanceAfterDebit;
+
+      for (const leg of paymentLegs) {
+        if (remainingToAllocate <= 0) break;
+        const legAmount = Math.min(leg.amount, remainingToAllocate);
+        if (legAmount <= 0) continue;
+        remainingToAllocate -= legAmount;
+        runningBal -= legAmount;
+
+        const receiptRef = leg.reference_number || purchaseNumber;
+
         await client.query(
-          `INSERT INTO cash_movements (
-             id, session_id, branch_id, reference_id, movement_type,
-             direction, amount, description, performed_by, created_at
-           ) VALUES ($1,$2,$3,$4,'SUPPLIER_PAYMENT','OUT',$5,$6,$7,$8)`,
-          [uuidv4(), String(sessionRes.rows[0].id), branchId, purchaseId.trim(), effectivePaid, `Purchase payment ${purchaseNumber}`, performedBy ?? null, now]
+          `INSERT INTO supplier_ledger_entries (
+             id, supplier_id, reference_id, reference_number, entry_type,
+             debit, credit, balance_after, description, performed_by, created_at
+           ) VALUES ($1,$2,$3,$4,'PAYMENT',0,$5,$6,$7,$8,$9)`,
+          [
+            uuidv4(),
+            supplierId,
+            purchaseId.trim(),
+            receiptRef,
+            legAmount,
+            runningBal,
+            `Purchase payment ${purchaseNumber} (${leg.method})`,
+            performedBy ?? null,
+            now,
+          ]
         );
+
+        if (leg.method === 'CASH') {
+          const sessionRes = await client.query(
+            `SELECT id FROM cash_sessions WHERE status = 'OPEN' AND branch_id = $1 LIMIT 1`,
+            [branchId]
+          );
+          if (!sessionRes.rowCount || sessionRes.rowCount === 0) {
+            throw new PurchaseRepoError('No open cash session found for this branch.', 400);
+          }
+          await client.query(
+            `INSERT INTO cash_movements (
+               id, session_id, branch_id, reference_id, movement_type,
+               direction, amount, description, performed_by, created_at
+             ) VALUES ($1,$2,$3,$4,'SUPPLIER_PAYMENT','OUT',$5,$6,$7,$8)`,
+            [
+              uuidv4(),
+              String(sessionRes.rows[0].id),
+              branchId,
+              purchaseId.trim(),
+              legAmount,
+              `Purchase payment ${purchaseNumber}`,
+              performedBy ?? null,
+              now,
+            ]
+          );
+        } else if (digitalPurchaseMethods.has(leg.method)) {
+          if (!leg.account_id) {
+            throw new PurchaseRepoError(
+              `A valid business account (account_id) is required for ${leg.method} supplier purchase payments.`,
+              400
+            );
+          }
+          const acctRes = await client.query<{
+            id: string;
+            organization_id: string;
+            branch_id: string | null;
+            account_type: string | null;
+            is_active: boolean;
+          }>(
+            `SELECT id, organization_id, branch_id, account_type, is_active
+             FROM business_accounts
+             WHERE id = $1
+             FOR UPDATE`,
+            [leg.account_id]
+          );
+          if (!acctRes.rowCount || acctRes.rowCount === 0) {
+            throw new PurchaseRepoError('Selected business account not found', 404);
+          }
+          const acct = acctRes.rows[0]!;
+          if (!acct.is_active) {
+            throw new PurchaseRepoError('Selected business account is inactive', 400);
+          }
+          if (branchOrgId && acct.organization_id !== branchOrgId) {
+            throw new PurchaseRepoError('Selected business account belongs to a different organization', 403);
+          }
+          if (acct.branch_id && acct.branch_id !== branchId) {
+            throw new PurchaseRepoError('Selected business account is scoped to a different branch', 403);
+          }
+          const expectedType = methodToExpectedAccountType[leg.method];
+          const actualType = String(acct.account_type || '').trim().toUpperCase();
+          if (expectedType && actualType && actualType !== expectedType) {
+            throw new PurchaseRepoError(
+              `Selected business account type '${actualType}' does not match payment method '${leg.method}' (expected '${expectedType}').`,
+              400
+            );
+          }
+
+          const acctBalRes = await client.query<{ balance: string }>(
+            `SELECT COALESCE(SUM(CASE WHEN direction = 'IN' THEN amount ELSE -amount END), 0)::BIGINT AS balance
+             FROM account_ledger_entries WHERE account_id = $1`,
+            [acct.id]
+          );
+          const acctBalAfter = Number(acctBalRes.rows[0]?.balance ?? 0) - legAmount;
+          await client.query(
+            `INSERT INTO account_ledger_entries
+               (organization_id, account_id, branch_id, entry_type, direction,
+                amount, balance_after, reference_type, reference_number, description, performed_by)
+             VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'SUPPLIER_PAYMENT', $6, $7, $8)`,
+            [
+              acct.organization_id,
+              acct.id,
+              branchId,
+              legAmount,
+              acctBalAfter,
+              receiptRef,
+              `Purchase payment ${purchaseNumber} (${leg.method})`,
+              performedBy ?? null,
+            ]
+          );
+        } else {
+          throw new PurchaseRepoError(`Unsupported payment method '${leg.method}' for purchase receiving.`, 400);
+        }
       }
+
+      finalBalance = runningBal;
     }
 
     await client.query('COMMIT');
