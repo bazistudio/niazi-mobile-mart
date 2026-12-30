@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Search,
@@ -14,7 +14,11 @@ import {
   UserMinus,
 } from 'lucide-react';
 import { customerApi } from '@/services/customer.api';
+import { accountsApi, type SelectableAccount } from '@/services/accounts.api';
 import { queryKeys } from '@/lib/react-query/queryKeys';
+import { useAuthStore } from '@/lib/auth/core/auth.store';
+import { useOrganizationStore } from '@/store/useOrganizationStore';
+import { useBranches } from '@/features/hr/hooks/useBranches';
 import { usePrintStore } from '@/lib/printer';
 import { downloadHtmlAsPdf } from '@/lib/printer/pdfExport';
 import { NmmButton, NmmBadge, NmmKpiCard, NmmEmptyState } from '@/components/nmm-ui';
@@ -184,6 +188,105 @@ export const RecoveryListTab: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => loadPersistedSelectedIds());
   const [isExportingPdf, setIsExportingPdf] = useState(false);
 
+  // Batch recovery payment entry state
+  const { user } = useAuthStore();
+  const activeShopId = useOrganizationStore(
+    (s) => s.activeShopId || s.activeShop?._id || s.activeShop?.id || null
+  );
+  const { branches } = useBranches();
+  const normalizedRole = String(user?.role || '').toUpperCase();
+  const isOrgAdmin =
+    !user?.branch_id && ['ADMIN', 'OWNER', 'SUPER_ADMIN', 'MULTI_ADMIN'].includes(normalizedRole);
+
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(
+    () => user?.branch_id || activeShopId || ''
+  );
+  const [paymentAmounts, setPaymentAmounts] = useState<Record<string, string>>({});
+  const [paymentMethod, setPaymentMethod] = useState<'CASH' | 'BANK_TRANSFER' | 'EASYPAISA' | 'JAZZCASH'>('CASH');
+  const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [paymentNotes, setPaymentNotes] = useState('Recovery List Collection');
+  const [confirmModalOpen, setConfirmModalOpen] = useState(false);
+  const [batchErrorMessage, setBatchErrorMessage] = useState<string | null>(null);
+  const draftIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const submitLockRef = useRef<boolean>(false);
+  const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  // Sync default branch selection for Org Admin when activeShopId or branches load
+  useEffect(() => {
+    if (!isOrgAdmin) {
+      if (user?.branch_id) setSelectedBranchId(user.branch_id);
+      return;
+    }
+    if (!selectedBranchId && activeShopId && branches.some((b) => b.id === activeShopId)) {
+      setSelectedBranchId(activeShopId);
+    }
+  }, [isOrgAdmin, user?.branch_id, activeShopId, branches, selectedBranchId]);
+
+  // Authorized branch_id: Branch users are strictly locked to user.branch_id;
+  // Org Admins must choose an authorized branch from the organization's branch list.
+  const resolvedBranchId = useMemo(() => {
+    if (!isOrgAdmin) return user?.branch_id || '';
+    if (!selectedBranchId) return '';
+    return branches.some((b) => b.id === selectedBranchId) ? selectedBranchId : '';
+  }, [isOrgAdmin, user?.branch_id, selectedBranchId, branches]);
+
+  const resolvedBranchName = useMemo(() => {
+    if (!resolvedBranchId) return '';
+    return branches.find((b) => b.id === resolvedBranchId)?.name || resolvedBranchId;
+  }, [resolvedBranchId, branches]);
+
+  // Active business accounts for non-cash digital receipts
+  const {
+    data: selectableAccounts = [],
+    isLoading: isLoadingAccounts,
+    isFetching: isFetchingAccounts,
+    isError: isAccountsError,
+    error: accountsError,
+    refetch: refetchAccounts,
+  } = useQuery<SelectableAccount[]>({
+    queryKey: ['accounts', 'selectable'],
+    queryFn: () => accountsApi.listSelectableAccounts(),
+    enabled: activeListTab === 'selected',
+    staleTime: 60_000,
+  });
+
+  const requiredAccountType = useMemo(() => {
+    if (paymentMethod === 'BANK_TRANSFER') return 'BANK';
+    if (paymentMethod === 'EASYPAISA') return 'EASYPAISA';
+    if (paymentMethod === 'JAZZCASH') return 'JAZZCASH';
+    return null;
+  }, [paymentMethod]);
+
+  const eligibleAccounts = useMemo(() => {
+    if (!requiredAccountType) return [];
+    return selectableAccounts.filter(
+      (acc) => String(acc.account_type || '').toUpperCase() === requiredAccountType
+    );
+  }, [selectableAccounts, requiredAccountType]);
+
+  // Clear selected account if it is no longer valid for the active payment method
+  useEffect(() => {
+    if (!requiredAccountType) {
+      if (selectedAccountId) setSelectedAccountId('');
+      return;
+    }
+    if (selectedAccountId && !eligibleAccounts.some((a) => a.id === selectedAccountId)) {
+      setSelectedAccountId('');
+    }
+  }, [requiredAccountType, eligibleAccounts, selectedAccountId]);
+
+  const resolvedAccountId = useMemo(() => {
+    if (paymentMethod === 'CASH') return null;
+    if (!selectedAccountId) return null;
+    return eligibleAccounts.some((a) => a.id === selectedAccountId) ? selectedAccountId : null;
+  }, [paymentMethod, selectedAccountId, eligibleAccounts]);
+
+  const resolvedAccountLabel = useMemo(() => {
+    if (!resolvedAccountId) return '';
+    const acc = eligibleAccounts.find((a) => a.id === resolvedAccountId);
+    return acc ? `${acc.name} (${acc.account_type}) — ${acc.account_number_masked}` : '';
+  }, [resolvedAccountId, eligibleAccounts]);
+
   // Authoritative persistent recovery list from backend (marked + balance > 0)
   const {
     data: recoveryCustomers = [],
@@ -235,12 +338,64 @@ export const RecoveryListTab: React.FC = () => {
         savePersistedSelectedIds(next);
         return next;
       });
+      setPaymentAmounts((prev) => {
+        if (!(customerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[customerId];
+        return next;
+      });
       queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-list'] });
       queryClient.invalidateQueries({ queryKey: [...queryKeys.customers.all, 'recovery-candidates'] });
       toast.success('Customer moved to Non Selected list');
     },
     onError: (err: any) => {
       toast.error(err?.message || 'Failed to unmark customer');
+    },
+  });
+
+  const batchPaymentMutation = useMutation({
+    mutationFn: (payload: {
+      idempotency_key: string;
+      payment_method: string;
+      branch_id: string;
+      account_id?: string | null;
+      notes?: string;
+      items: Array<{ customer_id: string; amount: number }>;
+    }) => customerApi.recordBatchRecoveryPayments(payload),
+    onSuccess: (res, variables) => {
+      draftIdempotencyRef.current = null;
+      const submittedIds = new Set(variables.items.map((item) => item.customer_id));
+      setPaymentAmounts((prev) => {
+        const next: Record<string, string> = {};
+        for (const [cid, val] of Object.entries(prev)) {
+          if (!submittedIds.has(cid)) {
+            next[cid] = val;
+          }
+        }
+        return next;
+      });
+      setBatchErrorMessage(null);
+      setConfirmModalOpen(false);
+      queryClient.invalidateQueries({ queryKey: queryKeys.customers.all });
+      queryClient.invalidateQueries({ queryKey: ['cash'] });
+      queryClient.invalidateQueries({ queryKey: ['accounts'] });
+      queryClient.invalidateQueries({ queryKey: ['ledger'] });
+      toast.success(
+        `Received Rs ${res.total_amount.toLocaleString()} across ${res.batch_count} customer${res.batch_count === 1 ? '' : 's'}${res.replayed ? ' (already recorded)' : ''}`
+      );
+    },
+    onError: (err: any) => {
+      // Preserve draftIdempotencyRef so retries after ambiguous network failures
+      // reuse the exact same idempotency_key and payload (never silently rotate on error/409).
+      const msg =
+        err?.response?.data?.message ||
+        err?.message ||
+        'Failed to record batch recovery payments';
+      setBatchErrorMessage(msg);
+      toast.error(msg);
+    },
+    onSettled: () => {
+      submitLockRef.current = false;
     },
   });
 
@@ -399,13 +554,163 @@ export const RecoveryListTab: React.FC = () => {
     }
   };
 
+  // Entered recovery payments derived from visible selected recovery customers
+  const enteredPayments = useMemo(() => {
+    if (activeListTab !== 'selected') return [];
+    const list: Array<{ customer: DBCustomer; balance: number; amount: number; newBalance: number }> = [];
+    for (const c of filteredCustomers) {
+      const raw = (paymentAmounts[c.id] ?? '').trim();
+      if (!raw) continue;
+      const num = Math.round(Number(raw));
+      if (!Number.isFinite(num) || num <= 0) continue;
+      const bal = getCustomerBalance(c);
+      list.push({ customer: c, balance: bal, amount: num, newBalance: bal - num });
+    }
+    return list;
+  }, [activeListTab, filteredCustomers, paymentAmounts]);
+
+  // Entered recovery payments on selected recovery customers currently hidden by search/status filters
+  const hiddenEnteredPayments = useMemo(() => {
+    if (activeListTab !== 'selected') return [];
+    const visibleIds = new Set(filteredCustomers.map((c) => c.id));
+    const list: Array<{ customer: DBCustomer; amount: number }> = [];
+    for (const c of selectedRecoveryCustomers) {
+      if (visibleIds.has(c.id)) continue;
+      const raw = (paymentAmounts[c.id] ?? '').trim();
+      if (!raw) continue;
+      const num = Math.round(Number(raw));
+      if (!Number.isFinite(num) || num <= 0) continue;
+      list.push({ customer: c, amount: num });
+    }
+    return list;
+  }, [activeListTab, filteredCustomers, selectedRecoveryCustomers, paymentAmounts]);
+
+  const enteredTotalAmount = useMemo(
+    () => enteredPayments.reduce((sum, item) => sum + item.amount, 0),
+    [enteredPayments]
+  );
+
+  const handlePaymentInputChange = (customerId: string, val: string) => {
+    const cleaned = val.replace(/[^\d]/g, '');
+    setPaymentAmounts((prev) => {
+      if (!cleaned) {
+        const next = { ...prev };
+        delete next[customerId];
+        return next;
+      }
+      return { ...prev, [customerId]: cleaned };
+    });
+  };
+
+  const handlePaymentKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, idx: number) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const nextCustomer = filteredCustomers[idx + 1];
+      if (nextCustomer) {
+        inputRefs.current[nextCustomer.id]?.focus();
+        inputRefs.current[nextCustomer.id]?.select();
+      }
+    }
+  };
+
+  const normalizedNotes = paymentNotes.trim() || 'Recovery List Collection';
+
+  // Canonical draft fingerprint matching backend payload_hash fields:
+  // same draft keeps the exact same idempotency_key across modal close/reopen & retries;
+  // any material change (customers, amounts, method, branch, account, notes) produces a new key.
+  const draftFingerprint = useMemo(() => {
+    const sortedItems = enteredPayments
+      .map((p) => ({ customer_id: p.customer.id, amount: p.amount }))
+      .sort((a, b) => a.customer_id.localeCompare(b.customer_id));
+    return JSON.stringify({
+      branch_id: resolvedBranchId,
+      payment_method: paymentMethod,
+      account_id: resolvedAccountId,
+      notes: normalizedNotes,
+      items: sortedItems,
+    });
+  }, [enteredPayments, resolvedBranchId, paymentMethod, resolvedAccountId, normalizedNotes]);
+
+  const getOrCreateDraftIdempotencyKey = (fingerprint: string): string => {
+    if (draftIdempotencyRef.current && draftIdempotencyRef.current.fingerprint === fingerprint) {
+      return draftIdempotencyRef.current.key;
+    }
+    const nextKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `rec-batch-${crypto.randomUUID()}`
+        : `rec-batch-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    draftIdempotencyRef.current = { fingerprint, key: nextKey };
+    return nextKey;
+  };
+
+  const handleOpenConfirmBatch = () => {
+    if (enteredPayments.length === 0) {
+      toast.error('Enter at least one customer payment amount first');
+      return;
+    }
+    if (!resolvedBranchId) {
+      toast.error('Select a branch before recording batch recovery payments');
+      return;
+    }
+    if (paymentMethod !== 'CASH') {
+      if (isLoadingAccounts) {
+        toast.error(`Please wait while ${requiredAccountType} business accounts finish loading`);
+        return;
+      }
+      if (isAccountsError) {
+        toast.error(`Failed to load ${requiredAccountType} business accounts. Retry before submitting.`);
+        return;
+      }
+      if (!resolvedAccountId) {
+        toast.error(`Select an active ${requiredAccountType} business account for ${paymentMethod} receipts`);
+        return;
+      }
+    }
+    setBatchErrorMessage(null);
+    getOrCreateDraftIdempotencyKey(draftFingerprint);
+    setConfirmModalOpen(true);
+  };
+
+  const handleConfirmBatchSubmit = () => {
+    if (submitLockRef.current || batchPaymentMutation.isPending || enteredPayments.length === 0) return;
+    if (!resolvedBranchId) {
+      toast.error('Select a branch before recording batch recovery payments');
+      return;
+    }
+    if (paymentMethod !== 'CASH') {
+      if (isLoadingAccounts) {
+        toast.error(`Please wait while ${requiredAccountType} business accounts finish loading`);
+        return;
+      }
+      if (isAccountsError) {
+        toast.error(`Failed to load ${requiredAccountType} business accounts. Retry before submitting.`);
+        return;
+      }
+      if (!resolvedAccountId) {
+        toast.error(`Select an active ${requiredAccountType} business account for ${paymentMethod} receipts`);
+        return;
+      }
+    }
+    submitLockRef.current = true;
+    setBatchErrorMessage(null);
+    const key = getOrCreateDraftIdempotencyKey(draftFingerprint);
+    batchPaymentMutation.mutate({
+      idempotency_key: key,
+      payment_method: paymentMethod,
+      branch_id: resolvedBranchId,
+      account_id: paymentMethod === 'CASH' ? null : resolvedAccountId,
+      notes: normalizedNotes,
+      items: enteredPayments.map((p) => ({ customer_id: p.customer.id, amount: p.amount })),
+    });
+  };
+
   const activeOwingCount = owingCustomers.filter((c) => isCustomerActive(c)).length;
   const blockedOwingCount = owingCustomers.length - activeOwingCount;
 
   return (
-    <div className="space-y-4">
+    <div className="flex flex-col h-[calc(100vh-150px)] min-h-[500px] gap-4">
       {/* Live Summary KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
         <NmmKpiCard
           title="Owing Customers"
           value={owingCustomers.length}
@@ -437,7 +742,7 @@ export const RecoveryListTab: React.FC = () => {
       </div>
 
       {/* Controls Bar */}
-      <div className="bg-surface rounded-xl border border-border p-3.5 space-y-3">
+      <div className="bg-surface rounded-xl border border-border p-3.5 space-y-3 shrink-0">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           {/* Search + Filters */}
           <div className="flex flex-wrap items-center gap-2 flex-1">
@@ -556,6 +861,23 @@ export const RecoveryListTab: React.FC = () => {
           </p>
         )}
 
+        {activeListTab === 'selected' && paymentMethod !== 'CASH' && isAccountsError && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-danger/10 border border-danger/30 text-xs text-danger">
+            <span>
+              <strong>Business accounts unavailable:</strong>{' '}
+              {(accountsError as any)?.message || 'Failed to load active business accounts for digital receipts.'}
+            </span>
+            <NmmButton
+              variant="outline"
+              size="sm"
+              onClick={() => refetchAccounts()}
+              loading={isFetchingAccounts}
+            >
+              Retry
+            </NmmButton>
+          </div>
+        )}
+
         {activeListTab === 'selected' && selectedCustomers.length === 0 && filteredCustomers.length > 0 && (
           <p className="text-xs text-text-muted">
             Select customers using the checkboxes below to enable A4 Print and PDF Export (15 customers per A4 page / 30 per double-sided sheet).
@@ -568,8 +890,8 @@ export const RecoveryListTab: React.FC = () => {
         )}
       </div>
 
-      {/* Table */}
-      <div className="bg-surface rounded-xl border border-border overflow-hidden">
+      {/* Table — Dedicated Internal Scroll Container (Full Page Does Not Scroll) */}
+      <div className="bg-surface rounded-xl border border-border overflow-hidden flex-1 min-h-0 flex flex-col">
         {isLoading ? (
           <div className="p-10 text-center text-xs text-text-muted">Loading owing customers...</div>
         ) : filteredCustomers.length === 0 ? (
@@ -589,10 +911,11 @@ export const RecoveryListTab: React.FC = () => {
             />
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-border bg-surface-hover/60 text-[11px] font-bold uppercase tracking-wider text-text-secondary">
+          <>
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 z-10 bg-surface-hover shadow-[0_1px_0_0_var(--color-border)]">
+                  <tr className="border-b border-border text-[11px] font-bold uppercase tracking-wider text-text-secondary">
                   {activeListTab === 'selected' && (
                     <th className="py-2.5 px-3 w-10">
                       <input
@@ -609,6 +932,9 @@ export const RecoveryListTab: React.FC = () => {
                   <th className="py-2.5 px-3">Address</th>
                   <th className="py-2.5 px-3">Mobile Number</th>
                   <th className="py-2.5 px-3 text-right">Remaining Balance</th>
+                  {activeListTab === 'selected' && (
+                    <th className="py-2.5 px-3 text-right w-44">Recover Payment (Rs)</th>
+                  )}
                   <th className="py-2.5 px-3 text-center">Status</th>
                   <th className="py-2.5 px-3 text-right">Action</th>
                 </tr>
@@ -633,6 +959,7 @@ export const RecoveryListTab: React.FC = () => {
                         <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
+                            tabIndex={-1}
                             checked={checked}
                             onChange={() => handleToggleRow(c.id)}
                             aria-label={`Select ${c.name}`}
@@ -653,6 +980,37 @@ export const RecoveryListTab: React.FC = () => {
                       <td className="py-2.5 px-3 text-right font-extrabold text-amber-600 dark:text-amber-400 tabular-nums whitespace-nowrap">
                         Rs {bal.toLocaleString()} DR
                       </td>
+                      {activeListTab === 'selected' && (
+                        <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex flex-col items-end gap-0.5">
+                            <input
+                              ref={(el) => {
+                                inputRefs.current[c.id] = el;
+                              }}
+                              type="text"
+                              inputMode="numeric"
+                              value={paymentAmounts[c.id] ?? ''}
+                              onChange={(e) => handlePaymentInputChange(c.id, e.target.value)}
+                              onKeyDown={(e) => handlePaymentKeyDown(e, idx)}
+                              placeholder="0"
+                              aria-label={`Recover payment for ${c.name}`}
+                              className="w-32 px-2.5 py-1 text-right text-xs font-bold tabular-nums bg-surface border border-border rounded-md text-text-primary placeholder:text-text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary"
+                            />
+                            {Number(paymentAmounts[c.id] || 0) > 0 && (
+                              <span
+                                className={`text-[10px] font-semibold tabular-nums ${
+                                  bal - Number(paymentAmounts[c.id]) < 0
+                                    ? 'text-blue-600 dark:text-blue-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                New: Rs {Math.abs(bal - Number(paymentAmounts[c.id])).toLocaleString()}{' '}
+                                {bal - Number(paymentAmounts[c.id]) < 0 ? 'CR (Advance)' : 'DR'}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      )}
                       <td className="py-2.5 px-3 text-center">
                         <NmmBadge status={active ? 'success' : 'danger'} dot>
                           {active ? 'ACTIVE' : 'BLOCKED'}
@@ -662,6 +1020,7 @@ export const RecoveryListTab: React.FC = () => {
                         {activeListTab === 'selected' ? (
                           <button
                             type="button"
+                            tabIndex={-1}
                             disabled={unmarkMutation.isPending}
                             onClick={() => unmarkMutation.mutate(c.id)}
                             title="Move customer to Non Selected list"
@@ -686,11 +1045,233 @@ export const RecoveryListTab: React.FC = () => {
                     </tr>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
+                </tbody>
+              </table>
+            </div>
+            <div className="shrink-0 px-3.5 py-2.5 border-t border-border bg-surface-hover/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-3 text-[11px] text-text-muted">
+                <span>Showing all {filteredCustomers.length} customer{filteredCustomers.length === 1 ? '' : 's'}</span>
+                {activeListTab === 'selected' && (
+                  <span>• {selectedCustomers.length} checked for A4 Print</span>
+                )}
+              </div>
+
+              {activeListTab === 'selected' && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {isOrgAdmin && (
+                    <select
+                      value={resolvedBranchId}
+                      onChange={(e) => setSelectedBranchId(e.target.value)}
+                      aria-label="Batch recovery branch"
+                      className="px-2 py-1 text-xs font-semibold bg-surface border border-border rounded-md text-text-primary focus:outline-none focus:border-primary"
+                    >
+                      <option value="">-- Select Branch --</option>
+                      {branches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <select
+                    value={paymentMethod}
+                    onChange={(e) => setPaymentMethod(e.target.value as any)}
+                    aria-label="Batch recovery payment method"
+                    className="px-2 py-1 text-xs font-semibold bg-surface border border-border rounded-md text-text-primary focus:outline-none focus:border-primary"
+                  >
+                    <option value="CASH">CASH</option>
+                    <option value="BANK_TRANSFER">BANK TRANSFER</option>
+                    <option value="EASYPAISA">EASYPAISA</option>
+                    <option value="JAZZCASH">JAZZCASH</option>
+                  </select>
+                  {paymentMethod !== 'CASH' && (
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={resolvedAccountId ?? ''}
+                        onChange={(e) => setSelectedAccountId(e.target.value)}
+                        disabled={isLoadingAccounts || isAccountsError}
+                        aria-label="Batch recovery business account"
+                        className="px-2 py-1 text-xs font-semibold bg-surface border border-border rounded-md text-text-primary focus:outline-none focus:border-primary max-w-[240px] disabled:opacity-60"
+                      >
+                        <option value="">
+                          {isLoadingAccounts
+                            ? `Loading ${requiredAccountType} accounts...`
+                            : isAccountsError
+                              ? `Failed to load ${requiredAccountType} accounts`
+                              : eligibleAccounts.length === 0
+                                ? `-- No Active ${requiredAccountType} Account --`
+                                : `-- Select ${requiredAccountType} Account --`}
+                        </option>
+                        {!isLoadingAccounts &&
+                          !isAccountsError &&
+                          eligibleAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.name} — {acc.account_number_masked}
+                            </option>
+                          ))}
+                      </select>
+                      {isAccountsError && (
+                        <NmmButton
+                          variant="outline"
+                          size="sm"
+                          onClick={() => refetchAccounts()}
+                          loading={isFetchingAccounts}
+                          title={(accountsError as any)?.message || 'Failed to load business accounts'}
+                        >
+                          Retry
+                        </NmmButton>
+                      )}
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    value={paymentNotes}
+                    onChange={(e) => setPaymentNotes(e.target.value)}
+                    placeholder="Collection note..."
+                    aria-label="Recovery collection note"
+                    className="w-44 px-2 py-1 text-xs bg-surface border border-border rounded-md text-text-primary placeholder:text-text-muted focus:outline-none focus:border-primary"
+                  />
+                  {hiddenEnteredPayments.length > 0 && (
+                    <span
+                      className="font-semibold text-amber-700 dark:text-amber-400 tabular-nums px-2 py-1 rounded bg-amber-500/10"
+                      title="Entered payments on customers hidden by active search/status filters are preserved and will not be lost when submitting visible rows."
+                    >
+                      +{hiddenEnteredPayments.length} hidden by filter (preserved)
+                    </span>
+                  )}
+                  {enteredPayments.length > 0 && (
+                    <>
+                      <span className="font-bold text-primary tabular-nums px-2 py-1 rounded bg-primary/10">
+                        {enteredPayments.length} paid • Rs {enteredTotalAmount.toLocaleString()}
+                      </span>
+                      <NmmButton
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          draftIdempotencyRef.current = null;
+                          const visibleEnteredIds = new Set(enteredPayments.map((p) => p.customer.id));
+                          setPaymentAmounts((prev) => {
+                            const next: Record<string, string> = {};
+                            for (const [cid, val] of Object.entries(prev)) {
+                              if (!visibleEnteredIds.has(cid)) {
+                                next[cid] = val;
+                              }
+                            }
+                            return next;
+                          });
+                        }}
+                        disabled={batchPaymentMutation.isPending}
+                      >
+                        Clear
+                      </NmmButton>
+                    </>
+                  )}
+                  <NmmButton
+                    variant="primary"
+                    size="sm"
+                    onClick={handleOpenConfirmBatch}
+                    disabled={
+                      enteredPayments.length === 0 ||
+                      !resolvedBranchId ||
+                      (paymentMethod !== 'CASH' &&
+                        (isLoadingAccounts || isAccountsError || !resolvedAccountId)) ||
+                      batchPaymentMutation.isPending
+                    }
+                    leadingIcon={<DollarSign className="w-3.5 h-3.5" />}
+                  >
+                    Receive All Payments ({enteredPayments.length})
+                  </NmmButton>
+                </div>
+              )}
+            </div>
+          </>
         )}
       </div>
+
+      {/* Batch Recovery Confirmation Modal */}
+      {confirmModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="bg-surface border border-border rounded-xl shadow-xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-border flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-text-primary">Confirm Batch Recovery Payments</h3>
+                <p className="text-xs text-text-muted mt-0.5">
+                  Branch: <strong>{resolvedBranchName || resolvedBranchId}</strong> • Method:{' '}
+                  <strong>{paymentMethod}</strong>
+                  {resolvedAccountLabel ? (
+                    <>
+                      {' '}• Account: <strong>{resolvedAccountLabel}</strong>
+                    </>
+                  ) : null}{' '}
+                  • Note: <strong>{normalizedNotes}</strong>
+                </p>
+              </div>
+              <span className="text-sm font-extrabold text-primary tabular-nums">
+                Total: Rs {enteredTotalAmount.toLocaleString()}
+              </span>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
+              {hiddenEnteredPayments.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300">
+                  <strong>Note:</strong> {hiddenEnteredPayments.length} additional entered payment
+                  {hiddenEnteredPayments.length === 1 ? ' is' : 's are'} currently hidden by active filters and will{' '}
+                  <strong>not</strong> be submitted here; {hiddenEnteredPayments.length === 1 ? 'it' : 'they'} will remain preserved after this batch completes.
+                </div>
+              )}
+              {batchErrorMessage && (
+                <div className="p-2.5 rounded-lg bg-danger/10 border border-danger/30 text-xs text-danger">
+                  <strong>Submission Error:</strong> {batchErrorMessage}
+                </div>
+              )}
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-border text-[11px] font-bold uppercase text-text-secondary">
+                    <th className="py-2 px-2">Customer</th>
+                    <th className="py-2 px-2 text-right">Outstanding</th>
+                    <th className="py-2 px-2 text-right">Payment Entered</th>
+                    <th className="py-2 px-2 text-right">New Balance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {enteredPayments.map((p) => (
+                    <tr key={p.customer.id}>
+                      <td className="py-2 px-2 font-semibold text-text-primary">{p.customer.name}</td>
+                      <td className="py-2 px-2 text-right tabular-nums text-text-secondary">
+                        Rs {p.balance.toLocaleString()} DR
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums font-bold text-emerald-600 dark:text-emerald-400">
+                        Rs {p.amount.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-2 text-right tabular-nums font-semibold">
+                        Rs {Math.abs(p.newBalance).toLocaleString()} {p.newBalance < 0 ? 'CR' : 'DR'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="px-5 py-3.5 border-t border-border bg-surface-hover/40 flex items-center justify-end gap-2">
+              <NmmButton
+                variant="outline"
+                size="sm"
+                onClick={() => setConfirmModalOpen(false)}
+                disabled={batchPaymentMutation.isPending}
+              >
+                Cancel
+              </NmmButton>
+              <NmmButton
+                variant="primary"
+                size="sm"
+                onClick={handleConfirmBatchSubmit}
+                loading={batchPaymentMutation.isPending}
+                disabled={batchPaymentMutation.isPending}
+              >
+                Confirm &amp; Receive All Payments
+              </NmmButton>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -285,4 +285,15 @@ export const customerApi = {
   unmarkFromRecovery: async (customerId: string) => {
     return await tauriClient.customerRecoveryUnmark(customerId);
   },
+
+  recordBatchRecoveryPayments: async (payload: {
+    idempotency_key: string;
+    payment_method: string;
+    branch_id?: string;
+    account_id?: string | null;
+    notes?: string | null;
+    items: Array<{ customer_id: string; amount: number }>;
+  }) => {
+    return await tauriClient.customerRecoveryBatchPayments(payload);
+  },
 };

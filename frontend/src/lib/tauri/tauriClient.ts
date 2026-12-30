@@ -1363,6 +1363,36 @@ export const tauriClient = {
     throw new Error('API endpoint required');
   },
 
+  async customerRecoveryBatchPayments(payload: {
+    idempotency_key: string;
+    payment_method: string;
+    branch_id?: string;
+    account_id?: string | null;
+    notes?: string | null;
+    items: Array<{ customer_id: string; amount: number }>;
+  }): Promise<{
+    idempotency_key: string;
+    batch_count: number;
+    total_amount: number;
+    payment_method: string;
+    replayed?: boolean;
+    results: Array<{
+      customer_id: string;
+      amount: number;
+      payment_id: string;
+      reference_number: string;
+      new_balance: number;
+    }>;
+  }> {
+    if (getApiBaseUrl()) {
+      return await httpFetch(`/api/customers/recovery-list/batch-payments`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    }
+    throw new Error('API endpoint required');
+  },
+
   async customerSearch(
     query: string,
     options?: { includeInactive?: boolean }
