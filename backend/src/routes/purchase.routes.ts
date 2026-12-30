@@ -29,6 +29,7 @@ import {
   completePurchase,
   updateOrReceivePurchaseDraft,
   listPurchases,
+  getPurchaseAccessScope,
   getPurchase,
   getPurchaseLines,
   saveDemand,
@@ -38,6 +39,7 @@ import {
   PurchaseRepoError,
   type CompletePurchaseDto,
   type SaveDemandDto,
+  type PurchaseAccessScope,
   type PurchaseListFilters,
   type DemandListFilters,
 } from '../repositories/purchase.repo';
@@ -93,6 +95,28 @@ export function buildPurchaseRouter(pool: Pool): Router {
       return null;
     }
     return identity.branch_id;
+  }
+
+  // Verify existing purchase belongs to the caller's organization and authorized branch (Stage 1E-1D)
+  async function requirePurchaseAccess(
+    req: Request,
+    res: Response,
+    purchaseId: string
+  ): Promise<PurchaseAccessScope | null> {
+    const identity = req.identity!;
+    const scope = await getPurchaseAccessScope(pool, purchaseId);
+    if (!scope) {
+      res.status(404).json({ error: `Purchase '${purchaseId}' not found` });
+      return null;
+    }
+    if (!canAccessBranch(identity, scope.branch_id, scope.organization_id)) {
+      res.status(403).json({
+        error: 'FORBIDDEN',
+        message: 'You do not have access to this purchase.',
+      });
+      return null;
+    }
+    return scope;
   }
 
   // ─── Error handler ──────────────────────────────────────────────────────────
@@ -247,10 +271,19 @@ export function buildPurchaseRouter(pool: Pool): Router {
     if (!requireInventoryPermission(req, res)) return;
     const identity = req.identity!;
 
+    if (!identity.organization_id || !identity.organization_id.trim()) {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Organization scope is required.' });
+      return;
+    }
+
     // Non-org-admins can only see purchases for their own branch
     let branchFilter: string | null = (req.query.branch_id as string) ?? null;
     if (!isOrgAdmin(identity)) {
-      branchFilter = identity.branch_id ?? null;
+      if (!identity.branch_id) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'No branch assigned to your account.' });
+        return;
+      }
+      branchFilter = identity.branch_id;
     } else if (branchFilter && !canAccessBranch(identity, branchFilter)) {
       res.status(403).json({ error: 'FORBIDDEN', message: 'Branch access denied.' });
       return;
@@ -258,6 +291,7 @@ export function buildPurchaseRouter(pool: Pool): Router {
 
     try {
       const filters: PurchaseListFilters = {
+        organization_id: identity.organization_id.trim(),
         supplier_id:     (req.query.supplier_id as string) ?? null,
         branch_id:       branchFilter,
         payment_status:  (req.query.payment_status as string) ?? null,
@@ -281,19 +315,28 @@ export function buildPurchaseRouter(pool: Pool): Router {
       return;
     }
 
-    const branchId = resolveEffectiveBranch(req, res);
-    if (!branchId) return;
-
-    const rawLines = req.body.lines ?? req.body.items ?? [];
-    if (!Array.isArray(rawLines) || rawLines.length === 0) {
-      res.status(400).json({ error: 'At least one purchase line is required' });
-      return;
-    }
-
     try {
+      // Stage 1E-1D-2: Enforce ownership authorization BEFORE any body/lines validation
+      const scope = await requirePurchaseAccess(req, res, purchaseId);
+      if (!scope) return;
+
+      // Reject branch reassignment attempts; always pin mutations to verified scope.branch_id
+      const requestedBranchId =
+        typeof req.body?.branch_id === 'string' ? req.body.branch_id.trim() : '';
+      if (requestedBranchId && requestedBranchId !== scope.branch_id) {
+        res.status(400).json({ error: 'Branch cannot be changed on an existing purchase draft' });
+        return;
+      }
+
+      const rawLines = req.body.lines ?? req.body.items ?? [];
+      if (!Array.isArray(rawLines) || rawLines.length === 0) {
+        res.status(400).json({ error: 'At least one purchase line is required (use lines or items field)' });
+        return;
+      }
+
       const dto: CompletePurchaseDto = {
         supplier_id:          req.body.supplier_id,
-        branch_id:            branchId,
+        branch_id:            scope.branch_id,
         lines:                rawLines,
         discount:             req.body.discount ?? null,
         paid_amount:          req.body.paid_amount ?? 0,
@@ -319,6 +362,7 @@ export function buildPurchaseRouter(pool: Pool): Router {
     if (!requireInventoryPermission(req, res)) return;
     try {
       const purchaseId1 = typeof req.params.id === 'string' ? req.params.id : String(req.params.id ?? '');
+      if (!(await requirePurchaseAccess(req, res, purchaseId1))) return;
       const purchase = await getPurchase(pool, purchaseId1);
       res.json(purchase);
     } catch (err) {
@@ -331,6 +375,7 @@ export function buildPurchaseRouter(pool: Pool): Router {
     if (!requireInventoryPermission(req, res)) return;
     try {
       const purchaseId2 = typeof req.params.id === 'string' ? req.params.id : String(req.params.id ?? '');
+      if (!(await requirePurchaseAccess(req, res, purchaseId2))) return;
       const lines = await getPurchaseLines(pool, purchaseId2);
       res.json(lines);
     } catch (err) {

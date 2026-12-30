@@ -1016,6 +1016,7 @@ export async function completePurchase(
 // ─── listPurchases ────────────────────────────────────────────────────────────
 
 export interface PurchaseListFilters {
+  organization_id?: string | null;
   supplier_id?: string | null;
   branch_id?: string | null;
   payment_status?: string | null;
@@ -1029,7 +1030,13 @@ export async function listPurchases(
 ): Promise<Purchase[]> {
   const params: unknown[] = [];
   const clauses: string[] = [];
+  let branchJoin = '';
 
+  if (filters.organization_id) {
+    branchJoin = 'JOIN branches b ON b.id = p.branch_id';
+    params.push(filters.organization_id);
+    clauses.push(`b.organization_id = $${params.length}`);
+  }
   if (filters.supplier_id) {
     params.push(filters.supplier_id);
     clauses.push(`p.supplier_id = $${params.length}`);
@@ -1050,6 +1057,7 @@ export async function listPurchases(
   const result = await pool.query(
     `SELECT p.*, s.name AS supplier_name
      FROM purchases p
+     ${branchJoin}
      LEFT JOIN suppliers s ON s.id = p.supplier_id
      ${where}
      ORDER BY p.created_at DESC
@@ -1099,6 +1107,40 @@ export async function listPurchases(
       items: pLines,
     };
   });
+}
+
+// ─── getPurchaseAccessScope (Stage 1E-1D) ─────────────────────────────────────
+
+export interface PurchaseAccessScope {
+  id: string;
+  branch_id: string;
+  organization_id: string;
+}
+
+export async function getPurchaseAccessScope(
+  pool: Pool,
+  purchaseId: string
+): Promise<PurchaseAccessScope | null> {
+  const result = await pool.query<{
+    id: string;
+    branch_id: string;
+    organization_id: string;
+  }>(
+    `SELECT p.id, p.branch_id, b.organization_id
+     FROM purchases p
+     JOIN branches b ON b.id = p.branch_id
+     WHERE p.id = $1`,
+    [purchaseId]
+  );
+  if (result.rowCount === 0 || !result.rows[0]) {
+    return null;
+  }
+  const row = result.rows[0];
+  return {
+    id: String(row.id),
+    branch_id: String(row.branch_id),
+    organization_id: String(row.organization_id),
+  };
 }
 
 // ─── getPurchase ──────────────────────────────────────────────────────────────
