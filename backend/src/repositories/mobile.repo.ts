@@ -217,12 +217,45 @@ export interface RegisterPaperworkInput {
   seller_id?: string | null;    // Phase 2: optional FK to mobile_sellers.id (same org, validated in tx)
 }
 
-export type MobilePurchasePaymentMethod = 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
+export type MobilePurchasePaymentMethod = 'CASH' | 'BANK' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
+export type CanonicalMobilePurchasePaymentMethod = 'CASH' | 'BANK_TRANSFER' | 'JAZZCASH' | 'EASYPAISA' | 'CREDIT';
 
 export interface MobilePurchasePaymentLeg {
   method: MobilePurchasePaymentMethod;
   amount: number;
   account_id?: string | null;
+}
+
+const MOBILE_PURCHASE_ACCOUNT_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const MOBILE_PURCHASE_DIGITAL_METHOD_TO_ACCOUNT_TYPE: Record<string, string> = {
+  BANK_TRANSFER: 'BANK',
+  EASYPAISA: 'EASYPAISA',
+  JAZZCASH: 'JAZZCASH',
+};
+
+/**
+ * Normalizes a mobile procurement payment method to its canonical form.
+ * Maps BANK -> BANK_TRANSFER consistently with purchasing and mobile POS flows.
+ */
+export function normalizeMobilePurchasePaymentMethod(
+  rawMethod: unknown
+): CanonicalMobilePurchasePaymentMethod {
+  const normalized = String(rawMethod ?? '').trim().toUpperCase();
+  if (normalized === 'BANK') {
+    return 'BANK_TRANSFER';
+  }
+  if (
+    normalized === 'CASH' ||
+    normalized === 'BANK_TRANSFER' ||
+    normalized === 'JAZZCASH' ||
+    normalized === 'EASYPAISA' ||
+    normalized === 'CREDIT'
+  ) {
+    return normalized;
+  }
+  throw new MobileRepoError(`Unsupported payment method: ${String(rawMethod ?? '')}`, 400);
 }
 
 export interface RegisterMobileDeviceInput {
@@ -822,7 +855,7 @@ export class MobileRepo {
 
       // Option A CREDIT business rule: USED buybacks cannot use CREDIT
       if (acquisitionType === 'BUYBACK' && Array.isArray(input.payments)) {
-        if (input.payments.some((leg) => leg.method === 'CREDIT')) {
+        if (input.payments.some((leg) => String(leg.method ?? '').trim().toUpperCase() === 'CREDIT')) {
           throw new MobileRepoError(
             'CREDIT payment method is not supported for USED mobile buybacks. Use CASH, BANK_TRANSFER, JAZZCASH, or EASYPAISA.',
             400
@@ -1063,18 +1096,30 @@ export class MobileRepo {
         ]
       );
 
-      // ── Batch A Item #7: Atomic Split-Leg Mobile Purchase Payment Posting ───
+      // ── Batch A Item #7 + Stage 1E-1A: Atomic Split-Leg Mobile Purchase Payment Posting ───
       if (Array.isArray(input.payments) && input.payments.length > 0) {
-        const VALID_METHODS = new Set(['CASH', 'BANK_TRANSFER', 'JAZZCASH', 'EASYPAISA', 'CREDIT']);
+        interface NormalizedPaymentLeg {
+          method: CanonicalMobilePurchasePaymentMethod;
+          amount: number;
+          account_id: string | null;
+        }
+
+        const normalizedLegs: NormalizedPaymentLeg[] = [];
         let totalAllocated = 0;
+
         for (const leg of input.payments) {
-          if (!VALID_METHODS.has(leg.method)) {
-            throw new MobileRepoError(`Unsupported payment method: ${leg.method}`, 400);
-          }
+          const canonicalMethod = normalizeMobilePurchasePaymentMethod(leg.method);
           if (typeof leg.amount !== 'number' || !Number.isFinite(leg.amount) || leg.amount <= 0) {
             throw new MobileRepoError('Each payment leg must have a positive amount', 400);
           }
           totalAllocated = Math.round((totalAllocated + leg.amount) * 100) / 100;
+          normalizedLegs.push({
+            method: canonicalMethod,
+            amount: leg.amount,
+            account_id: typeof leg.account_id === 'string' && leg.account_id.trim()
+              ? leg.account_id.trim()
+              : null,
+          });
         }
         if (totalAllocated > Math.round(input.cost_price * 100) / 100) {
           throw new MobileRepoError(
@@ -1083,19 +1128,135 @@ export class MobileRepo {
           );
         }
 
-        for (const leg of input.payments) {
-          if (leg.method === 'CASH') {
-            const sessRes = await client.query<{ id: string }>(
-              `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' LIMIT 1`,
-              [input.branch_id]
-            );
-            const openSession = sessRes.rows[0];
-            if (!openSession) {
+        // ── Pass 1: Validate & lock ALL payment legs BEFORE writing any financial records ──
+        let openCashSessionId: string | null = null;
+        const validatedAccountsById = new Map<
+          string,
+          {
+            id: string;
+            organization_id: string;
+            branch_id: string | null;
+            account_type: string | null;
+            is_active: boolean;
+            opening_balance: number;
+          }
+        >();
+        let supplierLocked = false;
+
+        // Validate basic shape and collect unique digital account IDs in deterministic sorted order
+        // (prevents deadlocks when split legs reference multiple accounts).
+        const digitalAccountIdsToLock = new Set<string>();
+        for (const leg of normalizedLegs) {
+          if (leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA') {
+            if (!leg.account_id) {
               throw new MobileRepoError(
-                'An open branch cash session is required to record a CASH mobile purchase payout',
+                `account_id is required for ${leg.method} mobile purchase payment`,
                 400
               );
             }
+            if (!MOBILE_PURCHASE_ACCOUNT_UUID_RE.test(leg.account_id)) {
+              throw new MobileRepoError(
+                `Invalid business account ID format for ${leg.method} mobile purchase payment`,
+                400
+              );
+            }
+            digitalAccountIdsToLock.add(leg.account_id);
+          } else if (leg.method === 'CREDIT' && !input.supplier_id) {
+            throw new MobileRepoError(
+              'supplier_id is required when recording a CREDIT mobile purchase payment leg',
+              400
+            );
+          }
+        }
+
+        for (const acctId of Array.from(digitalAccountIdsToLock).sort()) {
+          const accRes = await client.query<{
+            id: string;
+            organization_id: string;
+            branch_id: string | null;
+            account_type: string | null;
+            is_active: boolean;
+            opening_balance: string | number | null;
+          }>(
+            `SELECT id, organization_id, branch_id, account_type, is_active, opening_balance
+             FROM business_accounts
+             WHERE id = $1
+             FOR UPDATE`,
+            [acctId]
+          );
+          const acc = accRes.rows[0];
+          if (!acc) {
+            throw new MobileRepoError('Selected business account not found', 404);
+          }
+          if (!acc.is_active) {
+            throw new MobileRepoError('Selected business account is inactive', 400);
+          }
+          if (acc.organization_id !== orgId) {
+            throw new MobileRepoError('Selected business account belongs to a different organization', 403);
+          }
+          if (acc.branch_id && acc.branch_id !== input.branch_id) {
+            throw new MobileRepoError('Selected business account is scoped to a different branch', 403);
+          }
+          validatedAccountsById.set(acc.id, {
+            id: acc.id,
+            organization_id: acc.organization_id,
+            branch_id: acc.branch_id,
+            account_type: acc.account_type,
+            is_active: Boolean(acc.is_active),
+            opening_balance: Number(acc.opening_balance ?? 0),
+          });
+        }
+
+        // Validate every leg independently (account_type match, open cash session, supplier lock)
+        for (const leg of normalizedLegs) {
+          if (leg.method === 'CASH') {
+            if (!openCashSessionId) {
+              const sessRes = await client.query<{ id: string }>(
+                `SELECT id FROM cash_sessions WHERE branch_id = $1 AND status = 'OPEN' LIMIT 1`,
+                [input.branch_id]
+              );
+              const openSession = sessRes.rows[0];
+              if (!openSession) {
+                throw new MobileRepoError(
+                  'An open branch cash session is required to record a CASH mobile purchase payout',
+                  400
+                );
+              }
+              openCashSessionId = openSession.id;
+            }
+          } else if (leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA') {
+            const acc = validatedAccountsById.get(leg.account_id!);
+            if (!acc) {
+              throw new MobileRepoError('Selected business account not found', 404);
+            }
+            const expectedType = MOBILE_PURCHASE_DIGITAL_METHOD_TO_ACCOUNT_TYPE[leg.method];
+            const actualType = String(acc.account_type ?? '').trim().toUpperCase();
+            if (!actualType || actualType !== expectedType) {
+              throw new MobileRepoError(
+                `Selected business account type '${actualType || 'UNKNOWN'}' does not match payment method '${leg.method}' (expected '${expectedType}')`,
+                400
+              );
+            }
+          } else if (leg.method === 'CREDIT') {
+            if (!supplierLocked) {
+              const supRes = await client.query<{ id: string }>(
+                `SELECT id FROM suppliers WHERE id = $1 FOR UPDATE`,
+                [input.supplier_id]
+              );
+              if (!supRes.rows[0]) {
+                throw new MobileRepoError('Selected supplier not found', 404);
+              }
+              supplierLocked = true;
+            }
+          }
+        }
+
+        // ── Pass 2: Execute financial writes ONLY after every leg passed validation ──
+        const runningBalanceByAccount = new Map<string, number>();
+        let runningSupplierPayable: number | null = null;
+
+        for (const leg of normalizedLegs) {
+          if (leg.method === 'CASH') {
             const cmId = this.newId();
             await client.query(
               `INSERT INTO cash_movements (
@@ -1104,7 +1265,7 @@ export class MobileRepo {
                ) VALUES ($1, $2, $3, 'MOBILE_PURCHASE', 'OUT', $4, $5, $6, $7, $8)`,
               [
                 cmId,
-                openSession.id,
+                openCashSessionId,
                 input.branch_id,
                 leg.amount,
                 deviceId,
@@ -1114,78 +1275,57 @@ export class MobileRepo {
               ]
             );
           } else if (leg.method === 'BANK_TRANSFER' || leg.method === 'JAZZCASH' || leg.method === 'EASYPAISA') {
-            if (!leg.account_id) {
-              throw new MobileRepoError(
-                `account_id is required for ${leg.method} mobile purchase payment`,
-                400
+            const acc = validatedAccountsById.get(leg.account_id!)!;
+            let currentBalance = runningBalanceByAccount.get(acc.id);
+            if (currentBalance === undefined) {
+              const lastLed = await client.query<{ balance_after: string | number }>(
+                `SELECT balance_after
+                 FROM account_ledger_entries
+                 WHERE account_id = $1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1`,
+                [acc.id]
               );
+              currentBalance = lastLed.rows[0]
+                ? parseFloat(String(lastLed.rows[0].balance_after))
+                : acc.opening_balance;
             }
-            const accRes = await client.query<{ id: string; opening_balance: string }>(
-              `SELECT id, opening_balance
-               FROM business_accounts
-               WHERE id = $1 AND organization_id = $2
-               FOR UPDATE`,
-              [leg.account_id, orgId]
-            );
-            const acc = accRes.rows[0];
-            if (!acc) {
-              throw new MobileRepoError(
-                'Selected business account not found in this organization',
-                404
-              );
-            }
-            const lastLed = await client.query<{ balance_after: string }>(
-              `SELECT balance_after
-               FROM account_ledger_entries
-               WHERE account_id = $1
-               ORDER BY created_at DESC, id DESC
-               LIMIT 1`,
-              [acc.id]
-            );
-            const currentBalance = lastLed.rows[0]
-              ? parseFloat(lastLed.rows[0].balance_after)
-              : parseFloat(acc.opening_balance);
             const balanceAfter = Math.round((currentBalance - leg.amount) * 100) / 100;
+            runningBalanceByAccount.set(acc.id, balanceAfter);
+
             await client.query(
               `INSERT INTO account_ledger_entries (
                  organization_id, account_id, branch_id, entry_type, direction,
-                 amount, balance_after, reference_type, description, performed_by
-               ) VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'MOBILE_PURCHASE', $6, $7)`,
+                 amount, balance_after, reference_type, reference_number, description, performed_by
+               ) VALUES ($1, $2, $3, 'PURCHASE_PAYMENT', 'OUT', $4, $5, 'MOBILE_PURCHASE', $6, $7, $8)`,
               [
                 orgId,
                 acc.id,
                 input.branch_id,
                 leg.amount,
                 balanceAfter,
+                deviceId,
                 `Mobile Purchase (${input.brand} ${input.model}) [${deviceId}] via ${leg.method}`,
                 input.created_by,
               ]
             );
           } else if (leg.method === 'CREDIT') {
-            // F-BA-AUDIT-01: CREDIT leg requires a valid supplier and persists a supplier payable
-            if (!input.supplier_id) {
-              throw new MobileRepoError(
-                'supplier_id is required when recording a CREDIT mobile purchase payment leg',
-                400
+            if (runningSupplierPayable === null) {
+              const lastSupLed = await client.query<{ balance_after: string | number }>(
+                `SELECT balance_after
+                 FROM supplier_ledger_entries
+                 WHERE supplier_id = $1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1`,
+                [input.supplier_id]
               );
+              runningSupplierPayable = lastSupLed.rows[0]
+                ? parseFloat(String(lastSupLed.rows[0].balance_after))
+                : 0;
             }
-            const supRes = await client.query<{ id: string }>(
-              `SELECT id FROM suppliers WHERE id = $1 FOR UPDATE`,
-              [input.supplier_id]
-            );
-            if (!supRes.rows[0]) {
-              throw new MobileRepoError('Selected supplier not found', 404);
-            }
-            const lastSupLed = await client.query<{ balance_after: string }>(
-              `SELECT balance_after
-               FROM supplier_ledger_entries
-               WHERE supplier_id = $1
-               ORDER BY created_at DESC, id DESC
-               LIMIT 1`,
-              [input.supplier_id]
-            );
-            const currentPayable = lastSupLed.rows[0] ? parseFloat(lastSupLed.rows[0].balance_after) : 0;
-            const payableAfter = Math.round((currentPayable + leg.amount) * 100) / 100;
+            const currentSupplierPayable: number = runningSupplierPayable;
+            const payableAfter: number = Math.round((currentSupplierPayable + leg.amount) * 100) / 100;
+            runningSupplierPayable = payableAfter;
             const supLedId = this.newId();
             const refNum = `MOB-${deviceId.slice(0, 8).toUpperCase()}`;
             await client.query(
