@@ -264,10 +264,11 @@ describe('Mobile POS Sales Integration Tests (Phase 6)', () => {
   });
 
   test('Executes successful transaction with multi-payment split, invoice generation, status transition & movements', async () => {
-    const queriesIssued: string[] = [];
+    const JAZZCASH_ACCT_ID = '33333333-3333-4333-8333-333333333333';
+    const queriesIssued: Array<{ sql: string; params?: any[] }> = [];
     const mockClient = {
       query: async (sql: string, params?: any[]) => {
-        queriesIssued.push(sql);
+        queriesIssued.push({ sql, params });
         if (sql.includes('BEGIN') || sql.includes('COMMIT')) return {};
         if (sql.includes('FROM mobile_devices')) {
           return {
@@ -301,6 +302,23 @@ describe('Mobile POS Sales Integration Tests (Phase 6)', () => {
         if (sql.includes('INSERT INTO user_invoice_counters')) {
           return { rows: [{ next_value: 43 }] };
         }
+        if (sql.includes('FROM business_accounts')) {
+          return {
+            rows: [
+              {
+                id: JAZZCASH_ACCT_ID,
+                organization_id: dummyIdentity.organizationId,
+                branch_id: dummyIdentity.branchId,
+                account_type: 'JAZZCASH',
+                is_active: true,
+                opening_balance: 5000,
+              },
+            ],
+          };
+        }
+        if (sql.includes('SELECT balance_after') && sql.includes('FROM account_ledger_entries')) {
+          return { rows: [{ balance_after: '12000' }] };
+        }
         if (sql.includes('FROM cash_sessions')) {
           return { rows: [{ id: 'sess-active-01' }] };
         }
@@ -319,7 +337,7 @@ describe('Mobile POS Sales Integration Tests (Phase 6)', () => {
         items: [{ deviceId: 'dev-1', salePrice: 30000 }],
         payments: [
           { method: 'CASH', amount: 10000 },
-          { method: 'JAZZCASH', amount: 20000, referenceNumber: 'JC-998877' },
+          { method: 'JAZZCASH', amount: 20000, referenceNumber: 'JC-998877', accountId: JAZZCASH_ACCT_ID },
         ],
         notes: 'Customer warranty note 7 days',
       },
@@ -336,20 +354,26 @@ describe('Mobile POS Sales Integration Tests (Phase 6)', () => {
     assert.match(res.invoiceNumber, /^NMM-MAIN-U[0-9A-Z]+-\d{6}-\d{6}$/);
 
     // Verify critical SQL commands executed inside transaction
-    const hasSalesInsert = queriesIssued.some((q) => q.includes('INSERT INTO sales'));
-    const hasMobileSaleItemsInsert = queriesIssued.some((q) => q.includes('INSERT INTO mobile_sale_items'));
-    const hasDeviceStatusUpdate = queriesIssued.some((q) => q.includes("UPDATE mobile_devices\n         SET status = 'SOLD'"));
-    const hasMovementsInsert = queriesIssued.some((q) => q.includes("INSERT INTO mobile_device_movements"));
-    const hasCashMovementsInsert = queriesIssued.some((q) => q.includes("INSERT INTO cash_movements"));
-    const hasSalePaymentsInsert = queriesIssued.some((q) => q.includes("INSERT INTO sale_payments"));
-    const hasCommit = queriesIssued.some((q) => q.includes('COMMIT'));
+    const hasSalesInsert = queriesIssued.some((q) => q.sql.includes('INSERT INTO sales'));
+    const hasMobileSaleItemsInsert = queriesIssued.some((q) => q.sql.includes('INSERT INTO mobile_sale_items'));
+    const hasDeviceStatusUpdate = queriesIssued.some((q) => q.sql.includes("UPDATE mobile_devices\n         SET status = 'SOLD'"));
+    const hasMovementsInsert = queriesIssued.some((q) => q.sql.includes("INSERT INTO mobile_device_movements"));
+    const hasCashMovementsInsert = queriesIssued.some((q) => q.sql.includes("INSERT INTO cash_movements"));
+    const salePaymentInserts = queriesIssued.filter((q) => q.sql.includes("INSERT INTO sale_payments"));
+    const accountLedgerInserts = queriesIssued.filter((q) => q.sql.includes("INSERT INTO account_ledger_entries"));
+    const hasCommit = queriesIssued.some((q) => q.sql.includes('COMMIT'));
 
     assert.ok(hasSalesInsert, 'Core sales record must be inserted');
     assert.ok(hasMobileSaleItemsInsert, 'mobile_sale_items record must be inserted with snapshots');
     assert.ok(hasDeviceStatusUpdate, 'mobile_devices.status must be updated to SOLD');
     assert.ok(hasMovementsInsert, 'mobile_device_movements audit record must be inserted');
     assert.ok(hasCashMovementsInsert, 'cash_movements record must be inserted for cash tender');
-    assert.ok(hasSalePaymentsInsert, 'sale_payments must be inserted for each split method');
+    assert.strictEqual(salePaymentInserts.length, 2, 'sale_payments must be inserted for each split method');
+    assert.strictEqual(salePaymentInserts[0]?.params?.[6], null, 'CASH leg account_id must be NULL');
+    assert.strictEqual(salePaymentInserts[1]?.params?.[6], JAZZCASH_ACCT_ID, 'JAZZCASH leg account_id must be persisted');
+    assert.strictEqual(accountLedgerInserts.length, 1, 'One account_ledger_entries row must be inserted for JAZZCASH leg');
+    assert.strictEqual(accountLedgerInserts[0]?.params?.[3], 20000, 'Posted digital amount must be 20000');
+    assert.strictEqual(accountLedgerInserts[0]?.params?.[4], 32000, 'Running balance_after must be 12000 + 20000 = 32000');
     assert.ok(hasCommit, 'Transaction must be committed');
   });
 });

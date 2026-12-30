@@ -39,10 +39,42 @@ export interface MobileSaleItemInput {
 }
 
 export interface MobileSalePaymentInput {
-  method: 'CASH' | 'CARD' | 'BANK_TRANSFER' | 'EASYPAISA' | 'JAZZCASH' | 'OTHER' | 'CREDIT';
+  method: 'CASH' | 'CARD' | 'BANK_TRANSFER' | 'BANK' | 'EASYPAISA' | 'JAZZCASH' | 'OTHER' | 'CREDIT';
   amount: number;
   referenceNumber?: string | null;
   notes?: string | null;
+  accountId?: string | null;
+  account_id?: string | null;
+}
+
+const DIGITAL_MOBILE_SALE_METHODS = new Set(['EASYPAISA', 'JAZZCASH', 'BANK_TRANSFER', 'BANK']);
+const ACCOUNT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const METHOD_TO_EXPECTED_ACCOUNT_TYPE: Record<string, string> = {
+  EASYPAISA: 'EASYPAISA',
+  JAZZCASH: 'JAZZCASH',
+  BANK_TRANSFER: 'BANK',
+  BANK: 'BANK',
+};
+
+/**
+ * Normalizes a payment leg's target business account ID.
+ * - Non-digital methods (including CASH, CREDIT, CARD, OTHER) always normalize to null.
+ * - Digital methods (EASYPAISA, JAZZCASH, BANK_TRANSFER, BANK) accept camelCase `accountId`
+ *   or snake_case `account_id`, trimmed to a non-empty string or null.
+ */
+export function normalizeMobileSalePaymentAccountId(
+  p: Pick<MobileSalePaymentInput, 'method' | 'accountId' | 'account_id'>
+): string | null {
+  const method = String(p.method ?? '').trim().toUpperCase();
+  if (!DIGITAL_MOBILE_SALE_METHODS.has(method)) {
+    return null;
+  }
+  const raw = p.accountId ?? p.account_id ?? null;
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export interface CompleteMobileSaleDto {
@@ -150,7 +182,7 @@ export function validateMobileIdempotencyKey(key?: string | null): string | null
  * Payments preserve exact submission order because order dictates allocation.
  * Informational metadata (notes, references) is excluded.
  */
-function computeMobilePayloadHash(dto: CompleteMobileSaleDto, authoritativeBranchId: string): string {
+export function computeMobilePayloadHash(dto: CompleteMobileSaleDto, authoritativeBranchId: string): string {
   const canonical = {
     branch_id: authoritativeBranchId,
     customer_id: dto.customerId ?? null,
@@ -162,8 +194,9 @@ function computeMobilePayloadHash(dto: CompleteMobileSaleDto, authoritativeBranc
       })),
     payments: dto.payments
       ? dto.payments.map((p) => ({
-          method: p.method,
+          method: String(p.method ?? '').trim().toUpperCase(),
           amount: p.amount,
+          accountId: normalizeMobileSalePaymentAccountId(p),
         }))
       : [],
   };
@@ -701,6 +734,7 @@ export async function executeMobileSale(
       amount: number;
       reference_number: string | null;
       notes: string | null;
+      account_id: string | null;
     }> = [];
 
     for (const p of paymentsList) {
@@ -715,7 +749,8 @@ export async function executeMobileSale(
         );
       }
       if (p.amount > 0) {
-        if (p.method === 'CREDIT') {
+        const normalizedMethod = String(p.method ?? '').trim().toUpperCase();
+        if (normalizedMethod === 'CREDIT') {
           // Handled via ledger allocation
           continue;
         }
@@ -725,10 +760,11 @@ export async function executeMobileSale(
         }
         cleanPayments.push({
           id: uuidv4(),
-          method: p.method,
+          method: normalizedMethod,
           amount: p.amount,
           reference_number: p.referenceNumber ?? null,
           notes: p.notes ?? null,
+          account_id: normalizeMobileSalePaymentAccountId(p),
         });
       }
     }
@@ -998,19 +1034,134 @@ export async function executeMobileSale(
       });
     }
 
-    // 9. Insert sale_payments
+    // 9. Insert sale_payments & 9b. Atomic Digital Account Ledger Posting (Stage 1D-1 / M-1)
     let remainingAllocation = recordedPaid;
     const finalPaymentsList: Array<{ id: string; method: string; amount: number }> = [];
+    const runningBalanceByAccount = new Map<string, number>();
 
     for (const p of cleanPayments) {
       if (remainingAllocation <= 0) break;
       const allocated = Math.min(p.amount, remainingAllocation);
       if (allocated > 0) {
+        const isDigital = DIGITAL_MOBILE_SALE_METHODS.has(p.method);
+        let validatedAccount: {
+          id: string;
+          organization_id: string;
+          branch_id: string | null;
+          account_type: string | null;
+          is_active: boolean;
+          opening_balance: number;
+        } | null = null;
+
+        if (isDigital) {
+          const acctId = p.account_id;
+          if (!acctId) {
+            throw new MobileSaleRepoError(
+              `A valid business account (account_id) is required for ${p.method} mobile POS payments.`,
+              400
+            );
+          }
+          if (!ACCOUNT_UUID_RE.test(acctId)) {
+            throw new MobileSaleRepoError(
+              `Invalid business account ID format for ${p.method} mobile POS payment.`,
+              400
+            );
+          }
+
+          const acctRes = await client.query<{
+            id: string;
+            organization_id: string;
+            branch_id: string | null;
+            account_type: string | null;
+            is_active: boolean;
+            opening_balance: string | number | null;
+          }>(
+            `SELECT id, organization_id, branch_id, account_type, is_active, opening_balance
+             FROM business_accounts
+             WHERE id = $1
+             FOR UPDATE`,
+            [acctId]
+          );
+
+          if (!acctRes.rows || acctRes.rows.length === 0) {
+            throw new MobileSaleRepoError('Selected business account not found.', 404);
+          }
+          const acctRow = acctRes.rows[0]!;
+          if (!acctRow.is_active) {
+            throw new MobileSaleRepoError('Selected business account is inactive.', 400);
+          }
+          if (acctRow.organization_id !== organizationId) {
+            throw new MobileSaleRepoError('Selected business account belongs to a different organization.', 403);
+          }
+          if (acctRow.branch_id && acctRow.branch_id !== branchId) {
+            throw new MobileSaleRepoError('Selected business account is scoped to a different branch.', 403);
+          }
+
+          const expectedType = METHOD_TO_EXPECTED_ACCOUNT_TYPE[p.method];
+          const actualType = String(acctRow.account_type ?? '').trim().toUpperCase();
+          if (expectedType && actualType && actualType !== expectedType) {
+            throw new MobileSaleRepoError(
+              `Selected business account type '${actualType}' does not match payment method '${p.method}' (expected '${expectedType}').`,
+              400
+            );
+          }
+
+          validatedAccount = {
+            id: acctRow.id,
+            organization_id: acctRow.organization_id,
+            branch_id: acctRow.branch_id,
+            account_type: acctRow.account_type,
+            is_active: acctRow.is_active,
+            opening_balance: Number(acctRow.opening_balance ?? 0),
+          };
+        }
+
+        const persistedAccountId = validatedAccount ? validatedAccount.id : null;
+
         await client.query(
-          `INSERT INTO sale_payments (id, sale_id, amount, payment_method, reference_number, notes, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [p.id, saleId, allocated, p.method, p.reference_number, p.notes, now]
+          `INSERT INTO sale_payments (id, sale_id, amount, payment_method, reference_number, notes, account_id, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [p.id, saleId, allocated, p.method, p.reference_number, p.notes, persistedAccountId, now]
         );
+
+        if (validatedAccount) {
+          let currentBalance = runningBalanceByAccount.get(validatedAccount.id);
+          if (currentBalance === undefined) {
+            const lastLedRes = await client.query<{ balance_after: string | number }>(
+              `SELECT balance_after
+               FROM account_ledger_entries
+               WHERE account_id = $1
+               ORDER BY created_at DESC, id DESC
+               LIMIT 1`,
+              [validatedAccount.id]
+            );
+            currentBalance =
+              lastLedRes.rows && lastLedRes.rows.length > 0
+                ? Number(lastLedRes.rows[0]!.balance_after)
+                : validatedAccount.opening_balance;
+          }
+
+          const balanceAfter = currentBalance + allocated;
+          runningBalanceByAccount.set(validatedAccount.id, balanceAfter);
+
+          await client.query(
+            `INSERT INTO account_ledger_entries
+               (organization_id, account_id, branch_id, entry_type, direction,
+                amount, balance_after, reference_type, reference_number, description, performed_by)
+             VALUES ($1, $2, $3, 'POS_INFLOW', 'IN', $4, $5, 'SALE_PAYMENT', $6, $7, $8)`,
+            [
+              validatedAccount.organization_id,
+              validatedAccount.id,
+              branchId,
+              allocated,
+              balanceAfter,
+              invoiceNumber,
+              `Mobile Sale Payment ${invoiceNumber} (${p.method}) [Payment ${p.id}]`,
+              uid,
+            ]
+          );
+        }
+
         finalPaymentsList.push({
           id: p.id,
           method: p.method,
