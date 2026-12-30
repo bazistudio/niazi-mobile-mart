@@ -31,6 +31,20 @@ function parseDateEnd(d: string): string {
   return d;
 }
 
+/**
+ * Computes the exclusive next-day PKT midnight boundary in UTC ISO for YYYY-MM-DD dates,
+ * enabling half-open interval filtering: start <= event_timestamp < next_period_start.
+ */
+function parseDateEndExclusive(d: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const dt = new Date(`${d}T00:00:00.000+05:00`);
+    if (!isNaN(dt.getTime())) {
+      return new Date(dt.getTime() + 86_400_000).toISOString();
+    }
+  }
+  return d;
+}
+
 function buildSalesWhere(f: SaFilters, pIdx: number, tablePrefix = ''): { clause: string; params: unknown[]; nextIdx: number } {
   const p = tablePrefix ? `${tablePrefix}.` : '';
   let clause = `WHERE ${p}sale_status != 'VOIDED'`;
@@ -676,39 +690,96 @@ export async function getRepairAnalytics(pool: Pool, f: SaFilters): Promise<SaRe
   };
 }
 
-// ─── Mobile profitability ─────────────────────────────────────────────────────
+// ─── Mobile profitability (Stage 1E-1B: org-isolated, sale-date & return-safe) ─
 
-export async function getMobileAnalytics(pool: Pool, f: SaFilters): Promise<SaMobileSummary> {
-  let where = 'WHERE 1=1';
-  const params: unknown[] = [];
-  let pIdx = 1;
+export async function getMobileAnalytics(
+  pool: Pool,
+  organizationId: string,
+  f: SaFilters
+): Promise<SaMobileSummary> {
+  const orgId = String(organizationId || '').trim();
+  if (!orgId) {
+    throw new Error('organizationId is required for mobile sales analytics');
+  }
+
+  const params: unknown[] = [orgId];
+  let pIdx = 2;
+
+  let branchParamIdx: number | null = null;
   if (f.branch_id) {
-    where += ` AND md.branch_id = $${pIdx++}`;
+    branchParamIdx = pIdx++;
     params.push(f.branch_id);
   }
+
+  let startParamIdx: number | null = null;
   if (f.start_date) {
-    where += ` AND md.created_at >= $${pIdx++}`;
+    startParamIdx = pIdx++;
     params.push(f.start_date.length === 10 ? parseDateStart(f.start_date) : f.start_date);
   }
+
+  let endParamIdx: number | null = null;
+  let endIsExclusive = false;
   if (f.end_date) {
-    where += ` AND md.created_at <= $${pIdx++}`;
-    params.push(f.end_date.length === 10 ? parseDateEnd(f.end_date) : f.end_date);
+    endParamIdx = pIdx++;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(f.end_date)) {
+      endIsExclusive = true;
+      params.push(parseDateEndExclusive(f.end_date));
+    } else {
+      params.push(f.end_date);
+    }
   }
 
+  const endOp = endIsExclusive ? '<' : '<=';
+
+  const invWhereParts = ['md.organization_id = $1'];
+  if (branchParamIdx !== null) invWhereParts.push(`md.branch_id = $${branchParamIdx}`);
+  if (startParamIdx !== null) invWhereParts.push(`md.created_at >= $${startParamIdx}`);
+  if (endParamIdx !== null) invWhereParts.push(`md.created_at ${endOp} $${endParamIdx}`);
+
+  const soldWhereParts = [
+    'msi.organization_id = $1',
+    'md.organization_id = $1',
+    "s.sale_status != 'VOIDED'",
+    'msi.is_return = FALSE',
+    'NOT EXISTS (SELECT 1 FROM mobile_returns mr WHERE mr.mobile_sale_item_id = msi.id AND mr.organization_id = $1)',
+  ];
+  if (branchParamIdx !== null) soldWhereParts.push(`msi.branch_id = $${branchParamIdx}`);
+  if (startParamIdx !== null) soldWhereParts.push(`s.created_at >= $${startParamIdx}`);
+  if (endParamIdx !== null) soldWhereParts.push(`s.created_at ${endOp} $${endParamIdx}`);
+
+  // Two independent CTEs prevent one-to-many joins (payments, returns, movements, resales)
+  // from multiplying inventory counts or monetary totals, while filtering sold metrics strictly
+  // by authoritative sale date (sales.created_at) and inventory metrics by md.created_at.
   const q = `
+    WITH inventory_agg AS (
+      SELECT
+        COUNT(*)::BIGINT                                       AS total_devices,
+        COUNT(*) FILTER (WHERE md.status = 'IN_STOCK')::BIGINT AS devices_in_stock
+      FROM mobile_devices md
+      WHERE ${invWhereParts.join(' AND ')}
+    ),
+    sold_agg AS (
+      SELECT
+        COUNT(*)::BIGINT                                 AS devices_sold,
+        COALESCE(SUM(msi.sale_price), 0)::BIGINT         AS total_sale_revenue,
+        COALESCE(SUM(msi.cost_price_snapshot), 0)::BIGINT AS total_cogs
+      FROM mobile_sale_items msi
+      INNER JOIN sales s ON s.id = msi.sale_id
+      INNER JOIN mobile_devices md ON md.id = msi.device_id
+      WHERE ${soldWhereParts.join(' AND ')}
+    )
     SELECT
-      COUNT(*)::BIGINT                                                                              AS total_devices,
-      COUNT(CASE WHEN md.status = 'SOLD'     THEN 1 END)::BIGINT                                  AS devices_sold,
-      COUNT(CASE WHEN md.status = 'IN_STOCK' THEN 1 END)::BIGINT                                  AS devices_in_stock,
-      COALESCE(SUM(CASE WHEN md.status = 'SOLD' THEN msi.sale_price         ELSE 0 END), 0)::BIGINT AS total_sale_revenue,
-      COALESCE(SUM(CASE WHEN md.status = 'SOLD' THEN msi.cost_price_snapshot ELSE 0 END), 0)::BIGINT AS total_cogs
-    FROM mobile_devices md
-    LEFT JOIN mobile_sale_items msi ON msi.device_id = md.id AND msi.is_return = FALSE
-    ${where}
+      ia.total_devices,
+      sa.devices_sold,
+      ia.devices_in_stock,
+      sa.total_sale_revenue,
+      sa.total_cogs
+    FROM inventory_agg ia
+    CROSS JOIN sold_agg sa
   `;
 
   const res = await pool.query(q, params);
-  const row = res.rows[0] as Record<string, unknown>;
+  const row = (res.rows[0] ?? {}) as Record<string, unknown>;
 
   const totalDevices    = Number(row['total_devices']     ?? 0);
   const devicesSold     = Number(row['devices_sold']      ?? 0);
@@ -881,7 +952,7 @@ export async function getFullReport(
     getAnalyticsOverview(pool, f),
     getProductAnalytics(pool, f),
     getRepairAnalytics(pool, f),
-    getMobileAnalytics(pool, f),
+    getMobileAnalytics(pool, organizationId, f),
     getReconciliationAnomalies(pool, f),
     listExceptions(pool, organizationId, f),
   ]);

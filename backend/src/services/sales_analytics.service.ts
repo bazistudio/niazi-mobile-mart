@@ -97,7 +97,8 @@ export async function saGetMobiles(
   raw: SaFilters
 ): Promise<SaMobileSummary> {
   const f = resolveFilters(identity, raw);
-  return getMobileAnalytics(pool, f);
+  const orgId = getOrgId(identity);
+  return getMobileAnalytics(pool, orgId, f);
 }
 
 export async function saGetReconciliation(
